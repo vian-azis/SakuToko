@@ -1,0 +1,2989 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  Archive,
+  ArrowRight,
+  Banknote,
+  Calculator,
+  CheckCircle2,
+  Clock,
+  CreditCard,
+  FileText,
+  History,
+  Keyboard,
+  Layers,
+  Minus,
+  Package,
+  PauseCircle,
+  Plus,
+  Printer,
+  QrCode,
+  Receipt,
+  RotateCcw,
+  Search,
+  ShoppingCart,
+  Smartphone,
+  Sparkles,
+  Tag,
+  Trash2,
+  UserPlus,
+  Users,
+  Wallet,
+  XCircle,
+} from 'lucide-react';
+import {
+  ApiError,
+  api,
+  downloadBlob,
+  isTauri,
+  printHtmlDocument,
+  resolveMediaUrl,
+  useRealtimeEvents,
+} from '../lib/api';
+import {
+  formatDateTimeIndo,
+  formatNumber,
+  formatRupiah,
+  formatTimeIndo,
+  parseCurrencyInput,
+  playBeep,
+  toIsoDateInput,
+} from '../lib/format';
+import { useAppStore } from '../lib/store';
+import { cn } from '../lib/cn';
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Dialog,
+  EmptyState,
+  Input,
+  PinPad,
+  Select,
+  Skeleton,
+  Spinner,
+  TableContainer,
+} from '../components/ui';
+import type {
+  CashierShift,
+  Category,
+  CheckoutItemInput,
+  CheckoutPaymentInput,
+  Customer,
+  DiscountType,
+  NavRoute,
+  PaymentMethod,
+  PriceTier,
+  Product,
+  ProductDetail,
+  ProductUnit,
+  RealtimeEvent,
+  Sale,
+  SaleDetail,
+} from '../types';
+
+interface CartLine {
+  key: string;
+  productId: string;
+  sku: string;
+  name: string;
+  baseUnit: string;
+  baseSellPrice: number;
+  stockQty: number;
+  thumbUrl: string | null;
+  unitName: string;
+  conversionFactor: number;
+  unitBasePrice: number;
+  units: ProductUnit[];
+  priceTiers: PriceTier[];
+  qty: number;
+  discountAmount: number;
+  notes: string;
+  showNote: boolean;
+}
+
+interface PaymentDraft {
+  id: string;
+  method: PaymentMethod;
+  amount: number;
+  reference: string;
+}
+
+function resolveCartLinePrice(line: CartLine): {
+  resolvedPrice: number;
+  tierLabel: string | null;
+  lineGross: number;
+  lineTotal: number;
+} {
+  const isBase = line.unitName.toLowerCase() === line.baseUnit.toLowerCase();
+  const candidates = line.priceTiers
+    .filter((t) => {
+      const unitMatch = isBase
+        ? !t.unit_name || t.unit_name.trim() === '' || t.unit_name.toLowerCase() === line.unitName.toLowerCase()
+        : Boolean(t.unit_name && t.unit_name.toLowerCase() === line.unitName.toLowerCase());
+      return unitMatch && line.qty >= t.min_qty;
+    })
+    .sort((a, b) => b.min_qty - a.min_qty);
+
+  const matched = candidates[0];
+  const resolvedPrice = matched ? matched.price : line.unitBasePrice;
+  const tierLabel = matched ? (matched.label.trim() || 'Harga Grosir') : null;
+  const lineGross = Math.round(line.qty * resolvedPrice);
+  const clampedDisc = Math.min(Math.max(0, line.discountAmount), lineGross);
+  return {
+    resolvedPrice,
+    tierLabel,
+    lineGross,
+    lineTotal: Math.max(0, lineGross - clampedDisc),
+  };
+}
+
+function makeLineFromProduct(
+  detail: ProductDetail,
+  matchedUnit?: ProductUnit | null,
+  initialQty = 1,
+): CartLine {
+  const unitName = matchedUnit ? matchedUnit.unit_name : detail.base_unit;
+  const conversionFactor = matchedUnit ? matchedUnit.conversion_factor : 1;
+  const unitBasePrice = matchedUnit ? matchedUnit.sell_price : detail.sell_price;
+  return {
+    key: `${detail.id}::${unitName.toLowerCase()}`,
+    productId: detail.id,
+    sku: detail.sku,
+    name: detail.name,
+    baseUnit: detail.base_unit,
+    baseSellPrice: detail.sell_price,
+    stockQty: detail.stock_qty,
+    thumbUrl: resolveMediaUrl(detail.thumb_path || detail.image_path),
+    unitName,
+    conversionFactor,
+    unitBasePrice,
+    units: detail.units ?? [],
+    priceTiers: detail.price_tiers ?? [],
+    qty: initialQty,
+    discountAmount: 0,
+    notes: '',
+    showNote: false,
+  };
+}
+
+function paymentMethodLabel(method: string): string {
+  switch (method.toUpperCase()) {
+    case 'CASH':
+      return 'Tunai';
+    case 'TRANSFER':
+      return 'Transfer';
+    case 'QRIS':
+      return 'QRIS';
+    case 'DEBT':
+      return 'Kasbon';
+    default:
+      return method;
+  }
+}
+
+function saleStatusBadge(status: string): { label: string; tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral' } {
+  switch (status.toUpperCase()) {
+    case 'COMPLETED':
+      return { label: 'Lunas / Selesai', tone: 'success' };
+    case 'HOLD':
+      return { label: 'Ditahan', tone: 'warning' };
+    case 'VOID':
+      return { label: 'Dibatalkan (Void)', tone: 'danger' };
+    case 'PARTIAL_RETURN':
+      return { label: 'Retur Sebagian', tone: 'info' };
+    case 'RETURNED':
+      return { label: 'Diretur Penuh', tone: 'neutral' };
+    default:
+      return { label: status, tone: 'neutral' };
+  }
+}
+
+function buildShiftZReportHtml(shift: CashierShift, storeName: string): string {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const expected = shift.expected_cash ?? 0;
+  const closing = shift.closing_cash ?? 0;
+  const diff = shift.discrepancy ?? closing - expected;
+  const diffText = diff === 0 ? 'PAS' : diff > 0 ? `+${formatRupiah(diff)} (Lebih)` : `${formatRupiah(diff)} (Kurang)`;
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<title>Laporan Z Shift Kasir</title>
+<style>
+  body { font-family: "Courier New", monospace; font-size: 12px; color: #000; width: 72mm; margin: 0 auto; padding: 6px; }
+  h1 { font-size: 15px; text-align: center; margin: 0 0 2px; }
+  .sub { text-align: center; font-size: 11px; margin-bottom: 8px; }
+  .sep { border-top: 1px dashed #000; margin: 6px 0; }
+  .row { display: flex; justify-content: space-between; gap: 8px; margin: 2px 0; }
+  .bold { font-weight: bold; }
+  .center { text-align: center; margin-top: 8px; font-size: 11px; }
+</style>
+</head>
+<body>
+  <h1>${esc(storeName)}</h1>
+  <div class="sub">LAPORAN TUTUP SHIFT (Z-REPORT)</div>
+  <div class="sep"></div>
+  <div class="row"><span>Kasir</span><span>${esc(shift.user_name)}</span></div>
+  <div class="row"><span>Buka</span><span>${esc(formatDateTimeIndo(shift.opened_at))}</span></div>
+  <div class="row"><span>Tutup</span><span>${esc(formatDateTimeIndo(shift.closed_at))}</span></div>
+  <div class="sep"></div>
+  <div class="row"><span>Total Nota</span><span>${shift.total_sales_count}</span></div>
+  <div class="row"><span>Penjualan Total</span><span>${formatRupiah(shift.total_sales_amount)}</span></div>
+  <div class="row"><span>Tunai</span><span>${formatRupiah(shift.total_cash_sales)}</span></div>
+  <div class="row"><span>Non-Tunai</span><span>${formatRupiah(shift.total_non_cash_sales)}</span></div>
+  <div class="row"><span>Kasbon</span><span>${formatRupiah(shift.total_debt_sales)}</span></div>
+  <div class="row"><span>Retur</span><span>-${formatRupiah(shift.total_returns_amount)}</span></div>
+  <div class="row"><span>Kas Masuk Lain</span><span>${formatRupiah(shift.total_cash_in)}</span></div>
+  <div class="row"><span>Kas Keluar Lain</span><span>-${formatRupiah(shift.total_cash_out)}</span></div>
+  <div class="sep"></div>
+  <div class="row"><span>Modal Awal</span><span>${formatRupiah(shift.opening_cash)}</span></div>
+  <div class="row bold"><span>Ekspektasi Kas</span><span>${formatRupiah(expected)}</span></div>
+  <div class="row bold"><span>Uang Fisik</span><span>${formatRupiah(closing)}</span></div>
+  <div class="row bold"><span>Selisih Kas</span><span>${esc(diffText)}</span></div>
+  ${shift.notes ? `<div class="sep"></div><div>Catatan: ${esc(shift.notes)}</div>` : ''}
+  <div class="sep"></div>
+  <div class="center">Dicetak dari TokoLoka POS</div>
+</body>
+</html>`;
+}
+
+export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+  const queryClient = useQueryClient();
+  const user = useAppStore((s) => s.user);
+  const store = useAppStore((s) => s.store);
+  const activeShift = useAppStore((s) => s.activeShift);
+  const setActiveShift = useAppStore((s) => s.setActiveShift);
+  const addToast = useAppStore((s) => s.addToast);
+  const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
+  const wsConnected = useAppStore((s) => s.wsConnected);
+
+  // Catalog & filter state
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [categoryId, setCategoryId] = useState('');
+  const [page, setPage] = useState(1);
+  const [mobilePane, setMobilePane] = useState<'catalog' | 'cart'>('catalog');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const detailCacheRef = useRef<Map<string, ProductDetail>>(new Map());
+
+  // Cart state
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
+  const [cartDiscountType, setCartDiscountType] = useState<DiscountType>('AMOUNT');
+  const [cartDiscountValue, setCartDiscountValue] = useState<number>(0);
+  const [applyTax, setApplyTax] = useState<boolean>(Boolean(store?.tax_enabled));
+  const [activeHoldId, setActiveHoldId] = useState<string | null>(null);
+  const [cartNotes, setCartNotes] = useState('');
+
+  // Modal states
+  const [openShiftModal, setOpenShiftModal] = useState(false);
+  const [openingCashInput, setOpeningCashInput] = useState('200000');
+  const [openingNotes, setOpeningNotes] = useState('');
+  const [shiftSubmitting, setShiftSubmitting] = useState(false);
+
+  const [closeShiftModal, setCloseShiftModal] = useState(false);
+  const [closingCashInput, setClosingCashInput] = useState('');
+  const [closingNotes, setClosingNotes] = useState('');
+  const [lastClosedShift, setLastClosedShift] = useState<CashierShift | null>(null);
+
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [splitMode, setSplitMode] = useState(false);
+  const [singleMethod, setSingleMethod] = useState<PaymentMethod>('CASH');
+  const [singleAmountInput, setSingleAmountInput] = useState('');
+  const [singleRef, setSingleRef] = useState('');
+  const [debtDueDate, setDebtDueDate] = useState('');
+  const [splitPayments, setSplitPayments] = useState<PaymentDraft[]>([]);
+  const [checkingOut, setCheckingOut] = useState(false);
+
+  const [holdModalOpen, setHoldModalOpen] = useState(false);
+  const [holdLabel, setHoldLabel] = useState('');
+  const [holdNotes, setHoldNotes] = useState('');
+  const [holding, setHolding] = useState(false);
+
+  const [heldListOpen, setHeldListOpen] = useState(false);
+  const [deleteHoldTarget, setDeleteHoldTarget] = useState<Sale | null>(null);
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [selectedHistorySaleId, setSelectedHistorySaleId] = useState<string | null>(null);
+  const [voidTarget, setVoidTarget] = useState<SaleDetail | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voidPin, setVoidPin] = useState('');
+  const [voidError, setVoidError] = useState('');
+  const [voiding, setVoiding] = useState(false);
+
+  const [returnTarget, setReturnTarget] = useState<SaleDetail | null>(null);
+  const [returnQtys, setReturnQtys] = useState<Record<string, number>>({});
+  const [returnRestock, setReturnRestock] = useState<Record<string, boolean>>({});
+  const [returnMethod, setReturnMethod] = useState<'CASH' | 'TRANSFER' | 'DEBT_REDUCE'>('CASH');
+  const [returnReason, setReturnReason] = useState('');
+  const [returnPin, setReturnPin] = useState('');
+  const [returnError, setReturnError] = useState('');
+  const [returning, setReturning] = useState(false);
+
+  const [receiptOpen, setReceiptOpen] = useState(false);
+  const [receiptSaleId, setReceiptSaleId] = useState<string | null>(null);
+  const [receiptInvoiceNo, setReceiptInvoiceNo] = useState<string>('');
+  const [receiptPaper, setReceiptPaper] = useState<'58mm' | '80mm'>(
+    store?.receipt_paper_width === '58mm' ? '58mm' : '80mm',
+  );
+  const [receiptHtml, setReceiptHtml] = useState<string>('');
+  const [receiptLoading, setReceiptLoading] = useState(false);
+  const [lastSaleId, setLastSaleId] = useState<string | null>(null);
+  const [lastSaleChange, setLastSaleChange] = useState<number>(0);
+
+  const [customerQuickModal, setCustomerQuickModal] = useState(false);
+  const [newCustomerName, setNewCustomerName] = useState('');
+  const [newCustomerPhone, setNewCustomerPhone] = useState('');
+  const [newCustomerLimit, setNewCustomerLimit] = useState('500000');
+
+  const [clearCartConfirm, setClearCartConfirm] = useState(false);
+  const [scanFlash, setScanFlash] = useState<string | null>(null);
+
+  // Sync store defaults
+  useEffect(() => {
+    if (store) {
+      setApplyTax(store.tax_enabled);
+      setReceiptPaper(store.receipt_paper_width === '58mm' ? '58mm' : '80mm');
+    }
+  }, [store?.tax_enabled, store?.receipt_paper_width]);
+
+  // Debounce search
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  // Fetch active shift
+  const shiftQuery = useQuery({
+    queryKey: ['active-shift'],
+    queryFn: () => api.shifts.active(),
+  });
+  useEffect(() => {
+    if (shiftQuery.data !== undefined) {
+      setActiveShift(shiftQuery.data);
+    }
+  }, [shiftQuery.data, setActiveShift]);
+
+  // Fetch categories
+  const categoriesQuery = useQuery({
+    queryKey: ['categories', false],
+    queryFn: () => api.categories.list(false),
+    staleTime: 60_000,
+  });
+
+  // Fetch products
+  const productsQuery = useQuery({
+    queryKey: ['pos-products', debouncedSearch, categoryId, page],
+    queryFn: () =>
+      api.products.list({
+        search: debouncedSearch || undefined,
+        category_id: categoryId || undefined,
+        include_inactive: false,
+        page,
+        page_size: 24,
+      }),
+  });
+
+  // Fetch customers
+  const customersQuery = useQuery({
+    queryKey: ['customers', ''],
+    queryFn: () => api.customers.list('', false),
+    staleTime: 30_000,
+  });
+
+  // Fetch held sales
+  const heldQuery = useQuery({
+    queryKey: ['held-sales'],
+    queryFn: () => api.sales.listHolds(),
+    refetchInterval: 30_000,
+  });
+
+  // Fetch today sales history (when modal open)
+  const todayIso = toIsoDateInput();
+  const historyQuery = useQuery({
+    queryKey: ['today-sales', todayIso],
+    queryFn: () => api.sales.list({ date_from: todayIso, date_to: todayIso, page_size: 40 }),
+    enabled: historyOpen,
+  });
+
+  const historyDetailQuery = useQuery({
+    queryKey: ['sale-detail', selectedHistorySaleId],
+    queryFn: () => api.sales.get(selectedHistorySaleId!),
+    enabled: Boolean(selectedHistorySaleId && historyOpen),
+  });
+
+  const selectedCustomer: Customer | undefined = useMemo(
+    () => (customersQuery.data ?? []).find((c) => c.id === selectedCustomerId),
+    [customersQuery.data, selectedCustomerId],
+  );
+
+  // Compute cart totals
+  const cartSummary = useMemo(() => {
+    let subtotal = 0;
+    let itemDiscountTotal = 0;
+    let totalItems = 0;
+    const computedLines = cart.map((line) => {
+      const calc = resolveCartLinePrice(line);
+      subtotal += calc.lineGross;
+      itemDiscountTotal += Math.min(Math.max(0, line.discountAmount), calc.lineGross);
+      totalItems += line.qty;
+      return { line, calc };
+    });
+
+    const afterItemDisc = Math.max(0, subtotal - itemDiscountTotal);
+    const cartDiscountAmount =
+      cartDiscountType === 'PERCENT'
+        ? Math.min(afterItemDisc, Math.round((afterItemDisc * Math.max(0, Math.min(100, cartDiscountValue))) / 100))
+        : Math.min(afterItemDisc, Math.max(0, Math.round(cartDiscountValue)));
+
+    const taxableBase = Math.max(0, afterItemDisc - cartDiscountAmount);
+    const taxPercent = applyTax ? (store?.tax_percent ?? 11) : 0;
+    const taxAmount = applyTax ? Math.round((taxableBase * taxPercent) / 100) : 0;
+    const grandTotal = taxableBase + taxAmount;
+
+    return {
+      computedLines,
+      subtotal,
+      itemDiscountTotal,
+      cartDiscountAmount,
+      taxPercent,
+      taxAmount,
+      grandTotal,
+      totalItems,
+    };
+  }, [cart, cartDiscountType, cartDiscountValue, applyTax, store?.tax_percent]);
+
+  // Add product detail to cart
+  const addDetailToCart = useCallback(
+    (detail: ProductDetail, matchedUnit?: ProductUnit | null, qtyToAdd = 1, source?: string) => {
+      detailCacheRef.current.set(detail.id, detail);
+      const unitName = matchedUnit ? matchedUnit.unit_name : detail.base_unit;
+      const lineKey = `${detail.id}::${unitName.toLowerCase()}`;
+      setCart((prev) => {
+        const idx = prev.findIndex((item) => item.key === lineKey);
+        if (idx >= 0) {
+          const next = [...prev];
+          const existing = next[idx];
+          if (existing) {
+            next[idx] = { ...existing, qty: Number((existing.qty + qtyToAdd).toFixed(3)) };
+          }
+          return next;
+        }
+        return [...prev, makeLineFromProduct(detail, matchedUnit, qtyToAdd)];
+      });
+      if (source) {
+        setScanFlash(`${detail.name}${matchedUnit ? ` (${matchedUnit.unit_name})` : ''}`);
+        setTimeout(() => setScanFlash((cur) => (cur ? null : cur)), 2400);
+        addToast({
+          title: `Discan dari ${source}`,
+          description: `${detail.name}${matchedUnit ? ` — ${matchedUnit.unit_name}` : ''} ditambahkan ke keranjang.`,
+          tone: 'success',
+          durationMs: 2600,
+        });
+      }
+    },
+    [addToast],
+  );
+
+  // Add product card click (loads full detail for multi-unit & price tiers)
+  const handleAddProductCard = useCallback(
+    async (p: Product) => {
+      if (!p.is_active) {
+        playBeep('error');
+        addToast({ title: 'Produk nonaktif', description: p.name, tone: 'warning' });
+        return;
+      }
+      playBeep('click');
+      const cached = detailCacheRef.current.get(p.id);
+      if (cached) {
+        addDetailToCart(cached);
+        return;
+      }
+      try {
+        const detail = await api.products.get(p.id);
+        addDetailToCart(detail);
+      } catch (err) {
+        playBeep('error');
+        const msg = err instanceof ApiError ? err.message : 'Gagal memuat detail produk.';
+        addToast({ title: 'Gagal menambahkan produk', description: msg, tone: 'error' });
+      }
+    },
+    [addDetailToCart, addToast],
+  );
+
+  // Lookup barcode (USB/BT scanner, Enter in search, or WiFi phone)
+  const lookupAndAddBarcode = useCallback(
+    async (rawCode: string, sourceLabel: string) => {
+      const code = rawCode.trim();
+      if (!code) return;
+      try {
+        const res = await api.products.lookupBarcode(code);
+        playBeep('scan');
+        addDetailToCart(res.product, res.matched_unit, 1, sourceLabel);
+      } catch (err) {
+        playBeep('error');
+        const msg =
+          err instanceof ApiError ? err.message : `Barcode "${code}" tidak ditemukan di katalog.`;
+        addToast({ title: 'Barcode tidak ditemukan', description: `${code} — ${msg}`, tone: 'warning' });
+      }
+    },
+    [addDetailToCart, addToast],
+  );
+
+  // Live WiFi Phone Barcode Scanner listener
+  const handleRealtime = useCallback(
+    (ev: RealtimeEvent) => {
+      if (ev.event === 'barcode_scanned' && ev.barcode) {
+        if (ev.mode === 'opname' || ev.mode === 'lookup') return;
+        const deviceLabel = ev.device_name ? `HP ${ev.device_name}` : 'HP WiFi';
+        const evProduct = ev.product as ProductDetail | undefined;
+        if (evProduct && evProduct.id && evProduct.name) {
+          playBeep('scan');
+          addDetailToCart(evProduct, null, 1, deviceLabel);
+        } else {
+          void lookupAndAddBarcode(ev.barcode, deviceLabel);
+        }
+      }
+    },
+    [addDetailToCart, lookupAndAddBarcode],
+  );
+  useRealtimeEvents(handleRealtime, { enabled: true });
+
+  // Open Receipt Preview
+  const openReceiptPreview = useCallback(
+    async (saleId: string, invoiceNo: string, changeAmt = 0) => {
+      setReceiptSaleId(saleId);
+      setReceiptInvoiceNo(invoiceNo);
+      setLastSaleChange(changeAmt);
+      setReceiptOpen(true);
+      setReceiptLoading(true);
+      try {
+        const html = await api.printer.receiptHtml(saleId, receiptPaper);
+        setReceiptHtml(html);
+      } catch (err) {
+        const msg = err instanceof ApiError ? err.message : 'Gagal memuat preview struk.';
+        addToast({ title: 'Gagal memuat struk', description: msg, tone: 'error' });
+        setReceiptHtml('');
+      } finally {
+        setReceiptLoading(false);
+      }
+    },
+    [receiptPaper, addToast],
+  );
+
+  // Refresh receipt html when paper width toggles
+  useEffect(() => {
+    if (!receiptOpen || !receiptSaleId) return;
+    let cancelled = false;
+    setReceiptLoading(true);
+    api.printer
+      .receiptHtml(receiptSaleId, receiptPaper)
+      .then((html) => {
+        if (!cancelled) setReceiptHtml(html);
+      })
+      .catch(() => {
+        if (!cancelled) setReceiptHtml('');
+      })
+      .finally(() => {
+        if (!cancelled) setReceiptLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [receiptPaper, receiptOpen, receiptSaleId]);
+
+  const anyModalOpen =
+    openShiftModal ||
+    closeShiftModal ||
+    checkoutOpen ||
+    holdModalOpen ||
+    heldListOpen ||
+    historyOpen ||
+    Boolean(voidTarget) ||
+    Boolean(returnTarget) ||
+    receiptOpen ||
+    customerQuickModal ||
+    clearCartConfirm ||
+    Boolean(deleteHoldTarget);
+
+  const openCheckoutDialog = useCallback(() => {
+    if (cart.length === 0) {
+      addToast({ title: 'Keranjang masih kosong', description: 'Pilih atau scan produk terlebih dahulu.', tone: 'warning' });
+      return;
+    }
+    if (!activeShift) {
+      addToast({ title: 'Shift kasir belum dibuka', description: 'Buka shift terlebih dahulu untuk mulai menerima pembayaran.', tone: 'warning' });
+      setOpenShiftModal(true);
+      return;
+    }
+    setSplitMode(false);
+    setSingleMethod('CASH');
+    setSingleAmountInput(String(cartSummary.grandTotal));
+    setSingleRef('');
+    const d = new Date();
+    d.setDate(d.getDate() + 14);
+    setDebtDueDate(toIsoDateInput(d));
+    setSplitPayments([
+      {
+        id: 'p-1',
+        method: 'CASH',
+        amount: cartSummary.grandTotal,
+        reference: '',
+      },
+    ]);
+    setCheckoutOpen(true);
+  }, [cart.length, activeShift, addToast, cartSummary.grandTotal]);
+
+  const handleReprintLast = useCallback(async () => {
+    if (lastSaleId) {
+      await openReceiptPreview(lastSaleId, receiptInvoiceNo || 'Terakhir', 0);
+      return;
+    }
+    try {
+      const res = await api.sales.list({ page: 1, page_size: 1 });
+      const latest = res.items[0];
+      if (!latest) {
+        addToast({ title: 'Belum ada transaksi', description: 'Belum ditemukan struk untuk dicetak ulang.', tone: 'info' });
+        return;
+      }
+      setLastSaleId(latest.id);
+      await openReceiptPreview(latest.id, latest.invoice_no, 0);
+    } catch {
+      addToast({ title: 'Gagal mengambil transaksi terakhir', tone: 'error' });
+    }
+  }, [lastSaleId, receiptInvoiceNo, openReceiptPreview, addToast]);
+
+  // Global keyboard shortcuts + USB/BT Barcode HID burst listener
+  useEffect(() => {
+    let buffer = '';
+    let lastKeyTime = 0;
+    let maxGap = 0;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Function keys
+      if (e.key === 'F1') {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+      if (e.key === 'F2') {
+        e.preventDefault();
+        setMobilePane('catalog');
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+      if (e.key === 'F4') {
+        e.preventDefault();
+        if (cart.length > 0) setHoldModalOpen(true);
+        else addToast({ title: 'Keranjang kosong', description: 'Tidak ada item untuk ditahan.', tone: 'info' });
+        return;
+      }
+      if (e.key === 'F6') {
+        e.preventDefault();
+        setHeldListOpen(true);
+        return;
+      }
+      if (e.key === 'F8') {
+        e.preventDefault();
+        if (!anyModalOpen) openCheckoutDialog();
+        return;
+      }
+      if (e.key === 'F9') {
+        e.preventDefault();
+        if (!anyModalOpen) void handleReprintLast();
+        return;
+      }
+
+      // Skip HID burst detection while a modal is open (e.g., PIN pad, checkout inputs)
+      if (anyModalOpen) return;
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isSearchFocused = activeEl === searchInputRef.current;
+      const isEditable =
+        !isSearchFocused &&
+        Boolean(
+          activeEl &&
+            (activeEl.tagName === 'INPUT' ||
+              activeEl.tagName === 'TEXTAREA' ||
+              activeEl.tagName === 'SELECT' ||
+              activeEl.isContentEditable),
+        );
+      if (isEditable) return;
+
+      const now = performance.now();
+      if (e.key === 'Enter') {
+        if (buffer.length >= 4 && maxGap <= 80 && !isSearchFocused) {
+          e.preventDefault();
+          const code = buffer;
+          buffer = '';
+          maxGap = 0;
+          void lookupAndAddBarcode(code, 'Scanner USB/BT');
+        } else {
+          buffer = '';
+          maxGap = 0;
+        }
+        return;
+      }
+
+      if (e.key.length === 1) {
+        const gap = lastKeyTime > 0 ? now - lastKeyTime : 0;
+        if (gap > 110) {
+          buffer = e.key;
+          maxGap = 0;
+        } else {
+          buffer += e.key;
+          if (gap > maxGap) maxGap = gap;
+        }
+        lastKeyTime = now;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [anyModalOpen, cart.length, addToast, lookupAndAddBarcode, openCheckoutDialog, handleReprintLast, setShortcutsOpen]);
+
+  // Cart manipulation helpers
+  const updateLineQty = (key: string, nextQty: number) => {
+    const clean = Math.max(0, Number(nextQty.toFixed(3)));
+    if (clean <= 0) {
+      setCart((prev) => prev.filter((item) => item.key !== key));
+      return;
+    }
+    setCart((prev) => prev.map((item) => (item.key === key ? { ...item, qty: clean } : item)));
+  };
+
+  const changeLineUnit = (key: string, nextUnitName: string) => {
+    setCart((prev) => {
+      const target = prev.find((i) => i.key === key);
+      if (!target) return prev;
+      const isBase = nextUnitName.toLowerCase() === target.baseUnit.toLowerCase();
+      const matched = isBase
+        ? null
+        : target.units.find((u) => u.unit_name.toLowerCase() === nextUnitName.toLowerCase()) ?? null;
+      const unitBasePrice = matched ? matched.sell_price : target.baseSellPrice;
+      const conversionFactor = matched ? matched.conversion_factor : 1;
+      const newKey = `${target.productId}::${nextUnitName.toLowerCase()}`;
+      const existingIdx = prev.findIndex((i) => i.key === newKey && i.key !== key);
+      if (existingIdx >= 0) {
+        return prev
+          .filter((i) => i.key !== key)
+          .map((i) => (i.key === newKey ? { ...i, qty: Number((i.qty + target.qty).toFixed(3)) } : i));
+      }
+      return prev.map((i) =>
+        i.key === key
+          ? { ...i, key: newKey, unitName: nextUnitName, unitBasePrice, conversionFactor }
+          : i,
+      );
+    });
+  };
+
+  const updateLineDiscount = (key: string, amount: number) => {
+    setCart((prev) =>
+      prev.map((item) => (item.key === key ? { ...item, discountAmount: Math.max(0, Math.round(amount)) } : item)),
+    );
+  };
+
+  const updateLineNote = (key: string, notes: string) => {
+    setCart((prev) => prev.map((item) => (item.key === key ? { ...item, notes } : item)));
+  };
+
+  const toggleLineNote = (key: string) => {
+    setCart((prev) => prev.map((item) => (item.key === key ? { ...item, showNote: !item.showNote } : item)));
+  };
+
+  const removeLine = (key: string) => {
+    setCart((prev) => prev.filter((item) => item.key !== key));
+  };
+
+  const resetCart = () => {
+    setCart([]);
+    setSelectedCustomerId('');
+    setCartDiscountType('AMOUNT');
+    setCartDiscountValue(0);
+    setApplyTax(Boolean(store?.tax_enabled));
+    setActiveHoldId(null);
+    setCartNotes('');
+  };
+
+  // Search Enter triggers barcode lookup or adds single match
+  const handleSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = search.trim();
+    if (!q) return;
+    try {
+      const res = await api.products.lookupBarcode(q);
+      playBeep('scan');
+      addDetailToCart(res.product, res.matched_unit);
+      setSearch('');
+      return;
+    } catch {
+      const list = productsQuery.data?.items ?? [];
+      if (list.length === 1 && list[0]) {
+        await handleAddProductCard(list[0]);
+        setSearch('');
+      } else {
+        addToast({
+          title: 'Pilih produk dari daftar',
+          description: `Ditemukan ${list.length} produk untuk "${q}".`,
+          tone: 'info',
+          durationMs: 2200,
+        });
+      }
+    }
+  };
+
+  // Checkout payment calculations
+  const checkoutCalc = useMemo(() => {
+    const total = cartSummary.grandTotal;
+    const payments: CheckoutPaymentInput[] = splitMode
+      ? splitPayments
+          .filter((p) => p.amount > 0)
+          .map((p) => ({
+            method: p.method,
+            amount: Math.round(p.amount),
+            reference: p.reference.trim() || undefined,
+          }))
+      : [
+          {
+            method: singleMethod,
+            amount:
+              singleMethod === 'CASH'
+                ? parseCurrencyInput(singleAmountInput)
+                : singleMethod === 'DEBT'
+                  ? parseCurrencyInput(singleAmountInput) || total
+                  : total,
+            reference: singleRef.trim() || undefined,
+          },
+        ];
+
+    const paidTotal = payments.reduce((acc, p) => acc + Math.max(0, p.amount), 0);
+    const cashPaid = payments.filter((p) => p.method === 'CASH').reduce((acc, p) => acc + p.amount, 0);
+    const debtAdded = payments.filter((p) => p.method === 'DEBT').reduce((acc, p) => acc + p.amount, 0);
+    const nonCashNonDebt = payments
+      .filter((p) => p.method === 'TRANSFER' || p.method === 'QRIS')
+      .reduce((acc, p) => acc + p.amount, 0);
+
+    const remaining = Math.max(0, total - paidTotal);
+    const overpaid = Math.max(0, paidTotal - total);
+    const changeAmount = Math.min(overpaid, cashPaid);
+    const hasDebt = debtAdded > 0;
+    const projectedCustomerDebt = (selectedCustomer?.total_debt ?? 0) + debtAdded;
+    const exceedsCreditLimit =
+      hasDebt &&
+      selectedCustomer &&
+      selectedCustomer.credit_limit > 0 &&
+      projectedCustomerDebt > selectedCustomer.credit_limit;
+
+    return {
+      payments,
+      paidTotal,
+      cashPaid,
+      debtAdded,
+      nonCashNonDebt,
+      remaining,
+      changeAmount,
+      hasDebt,
+      projectedCustomerDebt,
+      exceedsCreditLimit,
+    };
+  }, [cartSummary.grandTotal, splitMode, splitPayments, singleMethod, singleAmountInput, singleRef, selectedCustomer]);
+
+  const handleCheckoutSubmit = async () => {
+    if (cart.length === 0) return;
+    if (checkoutCalc.remaining > 0) {
+      playBeep('error');
+      addToast({
+        title: 'Pembayaran belum cukup',
+        description: `Masih kurang ${formatRupiah(checkoutCalc.remaining)}.`,
+        tone: 'warning',
+      });
+      return;
+    }
+    if (checkoutCalc.hasDebt && !selectedCustomerId) {
+      playBeep('error');
+      addToast({
+        title: 'Pilih pelanggan untuk kasbon',
+        description: 'Transaksi piutang/kasbon wajib terhubung ke data pelanggan.',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    const items: CheckoutItemInput[] = cart.map((line) => ({
+      product_id: line.productId,
+      unit_name: line.unitName,
+      qty: line.qty,
+      discount_amount: line.discountAmount > 0 ? line.discountAmount : undefined,
+      notes: line.notes.trim() || undefined,
+    }));
+
+    setCheckingOut(true);
+    try {
+      const detail = await api.sales.checkout({
+        items,
+        payments: checkoutCalc.payments,
+        customer_id: selectedCustomerId || null,
+        cart_discount_type: cartDiscountValue > 0 ? cartDiscountType : undefined,
+        cart_discount_value: cartDiscountValue > 0 ? cartDiscountValue : undefined,
+        apply_tax: applyTax,
+        tax_percent: applyTax ? (store?.tax_percent ?? 11) : 0,
+        due_date: checkoutCalc.hasDebt && debtDueDate ? debtDueDate : null,
+        hold_sale_id: activeHoldId,
+        notes: cartNotes.trim() || undefined,
+      });
+
+      playBeep('success');
+      setCheckoutOpen(false);
+      resetCart();
+      setLastSaleId(detail.sale.id);
+      setMobilePane('catalog');
+
+      void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+      void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['products'] });
+      void queryClient.invalidateQueries({ queryKey: ['customers'] });
+      void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+
+      addToast({
+        title: `Transaksi ${detail.sale.invoice_no} berhasil!`,
+        description:
+          detail.sale.change_amount > 0
+            ? `Kembalian: ${formatRupiah(detail.sale.change_amount)}`
+            : `Total: ${formatRupiah(detail.sale.grand_total)}`,
+        tone: 'success',
+      });
+
+      await openReceiptPreview(detail.sale.id, detail.sale.invoice_no, detail.sale.change_amount);
+    } catch (err) {
+      playBeep('error');
+      const msg = err instanceof ApiError ? err.message : 'Transaksi gagal diproses.';
+      addToast({ title: 'Checkout gagal', description: msg, tone: 'error' });
+    } finally {
+      setCheckingOut(false);
+    }
+  };
+
+  // Shift handlers
+  const handleOpenShift = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cash = parseCurrencyInput(openingCashInput);
+    if (cash < 0) return;
+    setShiftSubmitting(true);
+    try {
+      const shift = await api.shifts.open({ opening_cash: cash, notes: openingNotes.trim() || undefined });
+      setActiveShift(shift);
+      setOpenShiftModal(false);
+      setOpeningNotes('');
+      playBeep('success');
+      addToast({
+        title: 'Shift kasir dibuka',
+        description: `Modal awal ${formatRupiah(shift.opening_cash)} siap digunakan.`,
+        tone: 'success',
+      });
+      void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal membuka shift.';
+      addToast({ title: 'Gagal membuka shift', description: msg, tone: 'error' });
+    } finally {
+      setShiftSubmitting(false);
+    }
+  };
+
+  const handleCloseShift = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeShift) return;
+    const physical = parseCurrencyInput(closingCashInput);
+    setShiftSubmitting(true);
+    try {
+      const closed = await api.shifts.close(activeShift.id, {
+        closing_cash: physical,
+        notes: closingNotes.trim() || undefined,
+      });
+      setLastClosedShift(closed);
+      setActiveShift(null);
+      setClosingNotes('');
+      playBeep('success');
+      addToast({
+        title: 'Shift kasir ditutup',
+        description: `Selisih kas: ${formatRupiah(closed.discrepancy ?? 0)}`,
+        tone: 'success',
+      });
+      void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal menutup shift.';
+      addToast({ title: 'Gagal menutup shift', description: msg, tone: 'error' });
+    } finally {
+      setShiftSubmitting(false);
+    }
+  };
+
+  // Hold handlers
+  const handleHoldSale = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (cart.length === 0) return;
+    setHolding(true);
+    try {
+      await api.sales.hold({
+        items: cart.map((l) => ({
+          product_id: l.productId,
+          unit_name: l.unitName,
+          qty: l.qty,
+          discount_amount: l.discountAmount > 0 ? l.discountAmount : undefined,
+          notes: l.notes.trim() || undefined,
+        })),
+        customer_id: selectedCustomerId || null,
+        hold_label: holdLabel.trim() || undefined,
+        cart_discount_type: cartDiscountValue > 0 ? cartDiscountType : undefined,
+        cart_discount_value: cartDiscountValue > 0 ? cartDiscountValue : undefined,
+        notes: holdNotes.trim() || undefined,
+      });
+      resetCart();
+      setHoldLabel('');
+      setHoldNotes('');
+      setHoldModalOpen(false);
+      playBeep('success');
+      addToast({ title: 'Transaksi diparkir', description: 'Bisa dipanggil kembali kapan saja via F6.', tone: 'info' });
+      void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal menahan transaksi.';
+      addToast({ title: 'Gagal parkir nota', description: msg, tone: 'error' });
+    } finally {
+      setHolding(false);
+    }
+  };
+
+  const handleRecallHold = async (sale: Sale) => {
+    try {
+      const detail = await api.sales.get(sale.id);
+      const nextCart: CartLine[] = [];
+      for (const item of detail.items) {
+        let prodDetail = detailCacheRef.current.get(item.product_id);
+        if (!prodDetail) {
+          try {
+            prodDetail = await api.products.get(item.product_id);
+            detailCacheRef.current.set(item.product_id, prodDetail);
+          } catch {
+            // Fallback minimal line if product was deleted
+          }
+        }
+        const matchedUnit = prodDetail?.units.find(
+          (u) => u.unit_name.toLowerCase() === item.unit_name.toLowerCase(),
+        );
+        nextCart.push({
+          key: `${item.product_id}::${item.unit_name.toLowerCase()}`,
+          productId: item.product_id,
+          sku: item.product_sku,
+          name: item.product_name,
+          baseUnit: prodDetail?.base_unit ?? item.unit_name,
+          baseSellPrice: prodDetail?.sell_price ?? item.unit_price,
+          stockQty: prodDetail?.stock_qty ?? 0,
+          thumbUrl: resolveMediaUrl(prodDetail?.thumb_path || prodDetail?.image_path),
+          unitName: item.unit_name,
+          conversionFactor: item.conversion_factor,
+          unitBasePrice: matchedUnit ? matchedUnit.sell_price : prodDetail?.sell_price ?? item.unit_price,
+          units: prodDetail?.units ?? [],
+          priceTiers: prodDetail?.price_tiers ?? [],
+          qty: item.qty,
+          discountAmount: item.discount_amount,
+          notes: item.notes,
+          showNote: Boolean(item.notes),
+        });
+      }
+      setCart(nextCart);
+      setSelectedCustomerId(detail.sale.customer_id ?? '');
+      setCartDiscountType(detail.sale.cart_discount_type === 'PERCENT' ? 'PERCENT' : 'AMOUNT');
+      setCartDiscountValue(detail.sale.cart_discount_value);
+      setCartNotes(detail.sale.notes);
+      setActiveHoldId(detail.sale.id);
+      setHeldListOpen(false);
+      setMobilePane('cart');
+      addToast({ title: 'Nota dipanggil', description: sale.hold_label || sale.invoice_no, tone: 'success' });
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal memuat nota tertahan.';
+      addToast({ title: 'Gagal memanggil hold', description: msg, tone: 'error' });
+    }
+  };
+
+  const handleConfirmDeleteHold = async () => {
+    if (!deleteHoldTarget) return;
+    try {
+      await api.sales.deleteHold(deleteHoldTarget.id);
+      setDeleteHoldTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
+      addToast({ title: 'Nota tertahan dihapus', tone: 'info' });
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal menghapus nota.';
+      addToast({ title: 'Gagal menghapus hold', description: msg, tone: 'error' });
+    }
+  };
+
+  // Void & Return handlers
+  const handleVoidSubmit = async () => {
+    if (!voidTarget) return;
+    if (!voidReason.trim()) {
+      setVoidError('Alasan pembatalan wajib diisi.');
+      return;
+    }
+    if (voidPin.length < 4) {
+      setVoidError('Masukkan PIN Pemilik / Manajer (4–6 digit).');
+      return;
+    }
+    setVoiding(true);
+    setVoidError('');
+    try {
+      await api.sales.void(voidTarget.sale.id, {
+        reason: voidReason.trim(),
+        supervisor_pin: voidPin,
+      });
+      setVoidTarget(null);
+      setVoidReason('');
+      setVoidPin('');
+      playBeep('success');
+      addToast({ title: 'Transaksi berhasil di-void', description: 'Stok telah dikembalikan otomatis.', tone: 'success' });
+      void queryClient.invalidateQueries({ queryKey: ['today-sales'] });
+      void queryClient.invalidateQueries({ queryKey: ['sale-detail'] });
+      void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+    } catch (err) {
+      playBeep('error');
+      setVoidError(err instanceof ApiError ? err.message : 'Gagal membatalkan transaksi.');
+    } finally {
+      setVoiding(false);
+    }
+  };
+
+  const openReturnDialog = (detail: SaleDetail) => {
+    const qtyMap: Record<string, number> = {};
+    const restockMap: Record<string, boolean> = {};
+    for (const item of detail.items) {
+      qtyMap[item.id] = 0;
+      restockMap[item.id] = true;
+    }
+    setReturnQtys(qtyMap);
+    setReturnRestock(restockMap);
+    setReturnMethod(detail.sale.debt_amount > 0 ? 'DEBT_REDUCE' : 'CASH');
+    setReturnReason('');
+    setReturnPin('');
+    setReturnError('');
+    setReturnTarget(detail);
+  };
+
+  const handleReturnSubmit = async () => {
+    if (!returnTarget) return;
+    const selectedItems = returnTarget.items
+      .filter((item) => (returnQtys[item.id] ?? 0) > 0)
+      .map((item) => ({
+        sale_item_id: item.id,
+        qty: returnQtys[item.id] ?? 0,
+        restock: returnRestock[item.id] ?? true,
+      }));
+    if (selectedItems.length === 0) {
+      setReturnError('Pilih minimal 1 barang dengan jumlah retur > 0.');
+      return;
+    }
+    if (!returnReason.trim()) {
+      setReturnError('Alasan retur wajib diisi.');
+      return;
+    }
+    if (returnPin.length < 4) {
+      setReturnError('Masukkan PIN Pemilik / Manajer.');
+      return;
+    }
+    setReturning(true);
+    setReturnError('');
+    try {
+      await api.sales.createReturn({
+        sale_id: returnTarget.sale.id,
+        items: selectedItems,
+        refund_method: returnMethod,
+        reason: returnReason.trim(),
+        supervisor_pin: returnPin,
+      });
+      setReturnTarget(null);
+      setReturnPin('');
+      playBeep('success');
+      addToast({ title: 'Retur penjualan berhasil', description: 'Saldo & stok telah diperbarui.', tone: 'success' });
+      void queryClient.invalidateQueries({ queryKey: ['today-sales'] });
+      void queryClient.invalidateQueries({ queryKey: ['sale-detail'] });
+      void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+      void queryClient.invalidateQueries({ queryKey: ['customers'] });
+    } catch (err) {
+      playBeep('error');
+      setReturnError(err instanceof ApiError ? err.message : 'Gagal memproses retur.');
+    } finally {
+      setReturning(false);
+    }
+  };
+
+  // ESC/POS & A4 Print handlers
+  const handleSendEscpos = async () => {
+    if (!receiptSaleId) return;
+    try {
+      if (isTauri()) {
+        const res = await api.printer.printEscpos(receiptSaleId, Boolean(store?.open_cash_drawer));
+        addToast({
+          title: 'Dikirim ke printer thermal',
+          description: res.message || `${res.bytes_len ?? 0} byte ESC/POS dikirim.`,
+          tone: 'success',
+        });
+      } else {
+        const blob = await api.printer.getEscposBytes(receiptSaleId);
+        downloadBlob(blob, `struk-${receiptInvoiceNo || receiptSaleId}.bin`);
+        addToast({
+          title: 'File raw ESC/POS diunduh',
+          description: 'Untuk cetak USB langsung tanpa download, jalankan lewat aplikasi desktop TokoLoka.',
+          tone: 'info',
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal mengirim perintah ESC/POS.';
+      addToast({ title: 'ESC/POS gagal', description: msg, tone: 'error' });
+    }
+  };
+
+  const handlePrintA4 = async (saleId: string) => {
+    try {
+      const html = await api.printer.invoiceA4Html(saleId);
+      printHtmlDocument(html, 'a4');
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal memuat invoice A4.';
+      addToast({ title: 'Gagal cetak invoice', description: msg, tone: 'error' });
+    }
+  };
+
+  // Quick customer add
+  const handleQuickAddCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCustomerName.trim()) return;
+    try {
+      const created = await api.customers.create({
+        name: newCustomerName.trim(),
+        phone: newCustomerPhone.trim() || undefined,
+        credit_limit: parseCurrencyInput(newCustomerLimit),
+      });
+      setSelectedCustomerId(created.id);
+      setNewCustomerName('');
+      setNewCustomerPhone('');
+      setCustomerQuickModal(false);
+      void queryClient.invalidateQueries({ queryKey: ['customers'] });
+      addToast({ title: 'Pelanggan ditambahkan', description: created.name, tone: 'success' });
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal menyimpan pelanggan.';
+      addToast({ title: 'Gagal menambah pelanggan', description: msg, tone: 'error' });
+    }
+  };
+
+  const categories: Category[] = categoriesQuery.data ?? [];
+  const products: Product[] = productsQuery.data?.items ?? [];
+  const heldCount = heldQuery.data?.length ?? 0;
+
+  return (
+    <div className="flex flex-col h-[calc(100dvh-5.5rem)] min-h-[580px] gap-3">
+      {/* Top POS Status & Action Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
+          {activeShift ? (
+            <button
+              type="button"
+              onClick={() => {
+                setLastClosedShift(null);
+                setClosingCashInput(String(activeShift.expected_cash ?? activeShift.opening_cash));
+                setCloseShiftModal(true);
+              }}
+              className="inline-flex items-center gap-2 rounded-full border border-[var(--success)]/35 bg-[var(--success-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--success)] hover:opacity-90 cursor-pointer transition-opacity"
+            >
+              <span className="h-2 w-2 rounded-full bg-[var(--success)] animate-pulse" aria-hidden="true" />
+              <span>Shift Aktif: {activeShift.user_name}</span>
+              <span className="hidden sm:inline tabular-nums opacity-85">
+                · Kas: {formatRupiah(activeShift.expected_cash ?? activeShift.opening_cash)}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setOpenShiftModal(true)}
+              className="inline-flex items-center gap-2 rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3.5 py-1.5 text-xs font-bold text-[var(--warning)] hover:opacity-90 cursor-pointer transition-opacity"
+            >
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Shift Belum Dibuka — Klik untuk Buka Shift</span>
+            </button>
+          )}
+
+          {wsConnected && (
+            <Badge tone="info" dot className="hidden md:inline-flex">
+              <Smartphone className="h-3 w-3" aria-hidden="true" />
+              Scanner HP Siap
+            </Badge>
+          )}
+          {scanFlash && (
+            <Badge tone="success" className="animate-pulse">
+              + {scanFlash}
+            </Badge>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setHeldListOpen(true)}
+            leftIcon={<Archive className="h-3.5 w-3.5" aria-hidden="true" />}
+          >
+            Hold (F6)
+            {heldCount > 0 && (
+              <span className="ml-1 rounded-full bg-[var(--warning)] px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+                {heldCount}
+              </span>
+            )}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setSelectedHistorySaleId(null);
+              setHistoryOpen(true);
+            }}
+            leftIcon={<History className="h-3.5 w-3.5" aria-hidden="true" />}
+          >
+            Riwayat
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void handleReprintLast()}
+            leftIcon={<Printer className="h-3.5 w-3.5" aria-hidden="true" />}
+            className="hidden sm:inline-flex"
+          >
+            Struk (F9)
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setShortcutsOpen(true)}
+            leftIcon={<Keyboard className="h-3.5 w-3.5" aria-hidden="true" />}
+            aria-label="Panduan tombol pintas"
+            className="hidden md:inline-flex"
+          >
+            F1
+          </Button>
+        </div>
+      </div>
+
+      {/* Mobile pane toggle */}
+      <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-1 lg:hidden shrink-0">
+        <button
+          type="button"
+          onClick={() => setMobilePane('catalog')}
+          className={cn(
+            'min-h-10 rounded-lg text-sm font-bold cursor-pointer transition-colors',
+            mobilePane === 'catalog'
+              ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+              : 'text-[var(--ink-muted)]',
+          )}
+        >
+          Katalog Produk
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('cart')}
+          className={cn(
+            'min-h-10 rounded-lg text-sm font-bold cursor-pointer transition-colors inline-flex items-center justify-center gap-2',
+            mobilePane === 'cart'
+              ? 'bg-[var(--brand)] text-[var(--brand-ink)] shadow-xs'
+              : 'text-[var(--ink-muted)]',
+          )}
+        >
+          <ShoppingCart className="h-4 w-4" aria-hidden="true" />
+          <span>Keranjang ({formatNumber(cartSummary.totalItems)})</span>
+        </button>
+      </div>
+
+      {/* Main Split-Screen Workspace */}
+      <div className="grid flex-1 min-h-0 grid-cols-1 lg:grid-cols-12 gap-3">
+        {/* LEFT: Product Search & Grid */}
+        <section
+          aria-label="Katalog produk kasir"
+          className={cn(
+            'lg:col-span-7 xl:col-span-8 flex flex-col min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden',
+            mobilePane !== 'catalog' && 'hidden lg:flex',
+          )}
+        >
+          {/* Search + Category Pills */}
+          <div className="p-3 border-b border-[var(--border)] space-y-2.5 shrink-0">
+            <search>
+              <form onSubmit={handleSearchSubmit} className="flex gap-2">
+                <Input
+                  ref={searchInputRef}
+                  type="search"
+                  name="pos-search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Cari nama, SKU, atau scan barcode produk... (F2)"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  leftAddon={<Search className="h-4 w-4" aria-hidden="true" />}
+                  wrapperClassName="flex-1"
+                  className="min-h-11 text-sm"
+                />
+                <Button type="submit" variant="secondary" className="min-h-11 shrink-0">
+                  Scan / Cari
+                </Button>
+              </form>
+            </search>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
+              <button
+                type="button"
+                onClick={() => {
+                  setCategoryId('');
+                  setPage(1);
+                }}
+                className={cn(
+                  'shrink-0 min-h-9 rounded-full px-3.5 text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap',
+                  categoryId === ''
+                    ? 'bg-[var(--brand)] text-[var(--brand-ink)] border-[var(--brand)]'
+                    : 'bg-[var(--surface-muted)] text-[var(--ink-muted)] border-[var(--border)] hover:text-[var(--ink)]',
+                )}
+              >
+                Semua
+              </button>
+              {categories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => {
+                    setCategoryId(cat.id);
+                    setPage(1);
+                  }}
+                  className={cn(
+                    'shrink-0 min-h-9 rounded-full px-3.5 text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap',
+                    categoryId === cat.id
+                      ? 'bg-[var(--brand)] text-[var(--brand-ink)] border-[var(--brand)]'
+                      : 'bg-[var(--surface-muted)] text-[var(--ink-muted)] border-[var(--border)] hover:text-[var(--ink)]',
+                  )}
+                >
+                  {cat.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Product Grid */}
+          <div className="flex-1 overflow-y-auto p-3">
+            {productsQuery.isLoading ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
+                {Array.from({ length: 8 }).map((_, i) => (
+                  <Skeleton key={i} className="h-44 rounded-xl" />
+                ))}
+              </div>
+            ) : products.length === 0 ? (
+              <EmptyState
+                icon={<Package className="h-6 w-6" />}
+                title="Produk tidak ditemukan"
+                description="Coba kata kunci lain, pilih kategori Semua, atau tambahkan produk baru."
+                action={
+                  onNavigate && user?.role !== 'CASHIER' ? (
+                    <Button variant="outline" size="sm" onClick={() => onNavigate('products')}>
+                      Buka Katalog Produk
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
+                {products.map((p) => {
+                  const thumb = resolveMediaUrl(p.thumb_path || p.image_path);
+                  const outOfStock = p.stock_qty <= 0;
+                  const lowStock = !outOfStock && p.stock_qty <= p.min_stock;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => void handleAddProductCard(p)}
+                      className={cn(
+                        'group flex flex-col rounded-xl border bg-[var(--surface)] text-left overflow-hidden transition-all cursor-pointer active:scale-[0.98] hover:border-[var(--brand)] hover:shadow-sm',
+                        outOfStock ? 'border-[var(--danger)]/35 opacity-80' : 'border-[var(--border)]',
+                      )}
+                    >
+                      <div className="relative h-24 w-full bg-[var(--surface-muted)] flex items-center justify-center overflow-hidden">
+                        {thumb ? (
+                          <img
+                            src={thumb}
+                            alt={p.name}
+                            loading="lazy"
+                            className="h-full w-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                        ) : (
+                          <Package className="h-8 w-8 text-[var(--ink-subtle)]/50" aria-hidden="true" />
+                        )}
+                        <span
+                          className={cn(
+                            'absolute top-1.5 right-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums shadow-xs',
+                            outOfStock
+                              ? 'bg-[var(--danger)] text-white'
+                              : lowStock
+                                ? 'bg-[var(--warning)] text-white'
+                                : 'bg-[var(--surface)]/92 text-[var(--ink)] border border-[var(--border)]',
+                          )}
+                        >
+                          {outOfStock ? 'Habis' : `${formatNumber(p.stock_qty)} ${p.base_unit}`}
+                        </span>
+                      </div>
+                      <div className="flex-1 flex flex-col p-2.5 gap-1">
+                        <p className="text-xs font-bold text-[var(--ink)] leading-snug line-clamp-2 min-h-[2.1rem]">
+                          {p.name}
+                        </p>
+                        <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--ink-subtle)]">
+                          <span className="font-mono truncate">{p.sku}</span>
+                          {p.rack_location && <span className="shrink-0">Rak {p.rack_location}</span>}
+                        </div>
+                        <div className="mt-auto pt-1 flex items-baseline justify-between gap-1">
+                          <span className="text-sm font-extrabold text-[var(--brand)] tabular-nums">
+                            {formatRupiah(p.sell_price)}
+                          </span>
+                          <span className="text-[10px] text-[var(--ink-subtle)]">/{p.base_unit}</span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Simple Grid Pagination */}
+          {productsQuery.data && productsQuery.data.total_pages > 1 && (
+            <div className="flex items-center justify-between border-t border-[var(--border)] px-3 py-2 text-xs text-[var(--ink-muted)] shrink-0">
+              <span className="tabular-nums">
+                Hal {productsQuery.data.page} / {productsQuery.data.total_pages} ({productsQuery.data.total} produk)
+              </span>
+              <div className="flex gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={page <= 1}
+                  onClick={() => setPage((x) => Math.max(1, x - 1))}
+                >
+                  Sebelumnya
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={page >= productsQuery.data.total_pages}
+                  onClick={() => setPage((x) => x + 1)}
+                >
+                  Berikutnya
+                </Button>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* RIGHT: Cart & Payment Panel */}
+        <section
+          aria-label="Keranjang belanja"
+          className={cn(
+            'lg:col-span-5 xl:col-span-4 flex flex-col min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden',
+            mobilePane !== 'cart' && 'hidden lg:flex',
+          )}
+        >
+          {/* Cart Header & Customer Picker */}
+          <div className="p-3 border-b border-[var(--border)] space-y-2 shrink-0 bg-[var(--surface-muted)]/35">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShoppingCart className="h-4.5 w-4.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                <h2 className="text-sm font-extrabold text-[var(--ink)] truncate">
+                  Keranjang Belanja
+                </h2>
+                {activeHoldId && <Badge tone="warning">Dari Hold</Badge>}
+              </div>
+              {cart.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setClearCartConfirm(true)}
+                  className="text-xs font-semibold text-[var(--danger)] hover:underline cursor-pointer"
+                >
+                  Kosongkan
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <div className="flex-1 min-w-0">
+                <Select
+                  aria-label="Pilih pelanggan"
+                  value={selectedCustomerId}
+                  onChange={(e) => setSelectedCustomerId(e.target.value)}
+                  className="min-h-9 text-xs py-1.5"
+                >
+                  <option value="">Pelanggan Umum (Eceran)</option>
+                  {(customersQuery.data ?? []).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                      {c.total_debt > 0 ? ` (Kasbon ${formatRupiah(c.total_debt)})` : ''}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <Button
+                variant="outline"
+                size="icon"
+                className="min-h-9 min-w-9"
+                title="Tambah pelanggan cepat"
+                aria-label="Tambah pelanggan cepat"
+                onClick={() => setCustomerQuickModal(true)}
+              >
+                <UserPlus className="h-4 w-4" aria-hidden="true" />
+              </Button>
+            </div>
+
+            {selectedCustomer && (
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] px-1">
+                <span className="text-[var(--ink-muted)] inline-flex items-center gap-1">
+                  <Users className="h-3 w-3" aria-hidden="true" />
+                  Limit: <strong className="tabular-nums">{formatRupiah(selectedCustomer.credit_limit)}</strong>
+                </span>
+                <span
+                  className={cn(
+                    'font-semibold tabular-nums',
+                    selectedCustomer.total_debt > 0 ? 'text-[var(--warning)]' : 'text-[var(--success)]',
+                  )}
+                >
+                  Kasbon: {formatRupiah(selectedCustomer.total_debt)}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Cart Items */}
+          <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
+            {cartSummary.computedLines.length === 0 ? (
+              <div className="flex flex-col items-center justify-center h-full text-center px-6 py-10">
+                <div className="h-12 w-12 rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)] flex items-center justify-center mb-2.5">
+                  <ShoppingCart className="h-6 w-6" aria-hidden="true" />
+                </div>
+                <p className="text-sm font-bold text-[var(--ink)]">Keranjang masih kosong</p>
+                <p className="text-xs text-[var(--ink-muted)] mt-1 max-w-[240px]">
+                  Klik produk di sebelah kiri, scan barcode USB, atau kirim scan langsung dari HP lewat WiFi!
+                </p>
+              </div>
+            ) : (
+              cartSummary.computedLines.map(({ line, calc }) => {
+                const unitOptions = [
+                  { unit_name: line.baseUnit, factor: 1 },
+                  ...line.units.map((u) => ({ unit_name: u.unit_name, factor: u.conversion_factor })),
+                ];
+                return (
+                  <div key={line.key} className="p-2.5 space-y-2 hover:bg-[var(--surface-muted)]/30">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold text-[var(--ink)] leading-snug">
+                          {line.name}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span className="text-[11px] font-semibold text-[var(--ink-muted)] tabular-nums">
+                            {formatRupiah(calc.resolvedPrice)}/{line.unitName}
+                          </span>
+                          {calc.tierLabel && (
+                            <Badge tone="success" className="px-1.5 py-0 text-[10px]">
+                              <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+                              {calc.tierLabel}
+                            </Badge>
+                          )}
+                          {calc.tierLabel && calc.resolvedPrice < line.unitBasePrice && (
+                            <span className="text-[10px] line-through text-[var(--ink-subtle)] tabular-nums">
+                              {formatRupiah(line.unitBasePrice)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p className="text-xs font-extrabold text-[var(--ink)] tabular-nums">
+                          {formatRupiah(calc.lineTotal)}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => removeLine(line.key)}
+                          aria-label={`Hapus ${line.name}`}
+                          className="mt-0.5 inline-flex items-center justify-center rounded p-1 text-[var(--ink-subtle)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {/* Qty Stepper */}
+                      <div className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => updateLineQty(line.key, line.qty - 1)}
+                          aria-label="Kurangi jumlah"
+                          className="flex h-8 w-8 items-center justify-center text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
+                        >
+                          <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          aria-label={`Jumlah ${line.name}`}
+                          value={line.qty}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            updateLineQty(line.key, Number.isFinite(v) ? v : 0);
+                          }}
+                          className="h-8 w-13 bg-transparent text-center text-xs font-bold tabular-nums text-[var(--ink)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => updateLineQty(line.key, line.qty + 1)}
+                          aria-label="Tambah jumlah"
+                          className="flex h-8 w-8 items-center justify-center text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+
+                      {/* Unit Switcher */}
+                      {unitOptions.length > 1 ? (
+                        <select
+                          aria-label={`Satuan ${line.name}`}
+                          value={line.unitName}
+                          onChange={(e) => changeLineUnit(line.key, e.target.value)}
+                          className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-xs font-semibold text-[var(--ink)] cursor-pointer"
+                        >
+                          {unitOptions.map((u) => (
+                            <option key={u.unit_name} value={u.unit_name}>
+                              {u.unit_name} {u.factor !== 1 ? `(${u.factor})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-[11px] font-medium text-[var(--ink-subtle)] px-1">
+                          {line.unitName}
+                        </span>
+                      )}
+
+                      {/* Item discount */}
+                      <div className="ml-auto flex items-center gap-1">
+                        <Tag className="h-3 w-3 text-[var(--ink-subtle)]" aria-hidden="true" />
+                        <input
+                          type="number"
+                          min="0"
+                          aria-label={`Diskon item ${line.name}`}
+                          placeholder="Disc Rp"
+                          value={line.discountAmount || ''}
+                          onChange={(e) => updateLineDiscount(line.key, parseFloat(e.target.value) || 0)}
+                          className="h-8 w-20 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2 text-right text-[11px] tabular-nums text-[var(--ink)] placeholder:text-[var(--ink-subtle)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => toggleLineNote(line.key)}
+                          title="Tambah catatan item"
+                          className={cn(
+                            'flex h-8 w-7 items-center justify-center rounded-lg border text-xs cursor-pointer',
+                            line.showNote || line.notes
+                              ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]'
+                              : 'border-[var(--border)] text-[var(--ink-subtle)] hover:text-[var(--ink)]',
+                          )}
+                        >
+                          <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {line.showNote && (
+                      <input
+                        type="text"
+                        placeholder="Catatan item (mis: potong tipis, tanpa kantong)..."
+                        value={line.notes}
+                        onChange={(e) => updateLineNote(line.key, e.target.value)}
+                        className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-[11px] text-[var(--ink)]"
+                      />
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Cart Totals & Checkout Controls */}
+          <div className="border-t border-[var(--border)] bg-[var(--surface-muted)]/45 p-3 space-y-2.5 shrink-0">
+            <div className="space-y-1.5 text-xs">
+              <div className="flex justify-between text-[var(--ink-muted)]">
+                <span>Subtotal ({formatNumber(cartSummary.totalItems)} item)</span>
+                <span className="font-semibold tabular-nums">{formatRupiah(cartSummary.subtotal)}</span>
+              </div>
+              {cartSummary.itemDiscountTotal > 0 && (
+                <div className="flex justify-between text-[var(--success)]">
+                  <span>Diskon Item</span>
+                  <span className="font-semibold tabular-nums">-{formatRupiah(cartSummary.itemDiscountTotal)}</span>
+                </div>
+              )}
+
+              {/* Cart discount input */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--ink-muted)]">Diskon Nota</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setCartDiscountType((t) => (t === 'AMOUNT' ? 'PERCENT' : 'AMOUNT'))}
+                    className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[11px] font-bold text-[var(--ink)] cursor-pointer hover:border-[var(--brand)]"
+                  >
+                    {cartDiscountType === 'AMOUNT' ? 'Rp' : '%'}
+                  </button>
+                  <input
+                    type="number"
+                    min="0"
+                    max={cartDiscountType === 'PERCENT' ? 100 : undefined}
+                    aria-label="Diskon nota"
+                    value={cartDiscountValue || ''}
+                    onChange={(e) => setCartDiscountValue(Math.max(0, parseFloat(e.target.value) || 0))}
+                    className="h-7 w-24 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-right text-xs font-semibold tabular-nums text-[var(--ink)]"
+                    placeholder="0"
+                  />
+                </div>
+              </div>
+
+              {/* Tax toggle */}
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[var(--ink-muted)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyTax}
+                    onChange={(e) => setApplyTax(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded"
+                  />
+                  <span>PPN / Pajak ({store?.tax_percent ?? 11}%)</span>
+                </label>
+                <span className="font-semibold tabular-nums text-[var(--ink)]">
+                  {formatRupiah(cartSummary.taxAmount)}
+                </span>
+              </div>
+
+              <div className="flex items-baseline justify-between border-t border-[var(--border)] pt-2">
+                <span className="text-sm font-extrabold text-[var(--ink)]">Total Bayar</span>
+                <span className="text-2xl font-black text-[var(--brand)] tabular-nums">
+                  {formatRupiah(cartSummary.grandTotal)}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <Button
+                variant="secondary"
+                size="lg"
+                disabled={cart.length === 0}
+                onClick={() => setHoldModalOpen(true)}
+                leftIcon={<PauseCircle className="h-4 w-4" aria-hidden="true" />}
+                className="text-xs px-2"
+              >
+                Tahan (F4)
+              </Button>
+              <Button
+                variant="primary"
+                size="lg"
+                onClick={openCheckoutDialog}
+                className="col-span-2 text-base font-extrabold shadow-sm"
+                leftIcon={<Banknote className="h-5 w-5" aria-hidden="true" />}
+              >
+                Bayar (F8)
+              </Button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* ===== DIALOG: CHECKOUT & SPLIT PAYMENT ===== */}
+      <Dialog
+        open={checkoutOpen}
+        onClose={() => setCheckoutOpen(false)}
+        title="Pembayaran Transaksi"
+        description={`Total tagihan: ${formatRupiah(cartSummary.grandTotal)} (${formatNumber(cartSummary.totalItems)} item)`}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setCheckoutOpen(false)} disabled={checkingOut}>
+              Batal
+            </Button>
+            <Button
+              variant="success"
+              size="lg"
+              loading={checkingOut}
+              onClick={() => void handleCheckoutSubmit()}
+              leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
+            >
+              Selesaikan Bayar {formatRupiah(cartSummary.grandTotal)}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          {/* Grand total banner */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--brand-soft)] border border-[var(--brand)]/25 p-4">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-[var(--brand)]">Total Tagihan</p>
+              <p className="text-3xl font-black text-[var(--brand)] tabular-nums">
+                {formatRupiah(cartSummary.grandTotal)}
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--surface)] px-3 py-2 text-xs font-bold text-[var(--ink)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={splitMode}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setSplitMode(next);
+                  if (next && splitPayments.length === 1) {
+                    setSplitPayments([
+                      { id: 'p-1', method: 'CASH', amount: Math.floor(cartSummary.grandTotal / 2), reference: '' },
+                      {
+                        id: 'p-2',
+                        method: 'QRIS',
+                        amount: cartSummary.grandTotal - Math.floor(cartSummary.grandTotal / 2),
+                        reference: '',
+                      },
+                    ]);
+                  }
+                }}
+              />
+              <Layers className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+              Split Payment (Gabung Metode)
+            </label>
+          </div>
+
+          {/* Single Payment Mode */}
+          {!splitMode ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {([
+                  { id: 'CASH', label: 'Tunai', icon: <Banknote className="h-5 w-5" /> },
+                  { id: 'TRANSFER', label: 'Transfer', icon: <CreditCard className="h-5 w-5" /> },
+                  { id: 'QRIS', label: 'QRIS Toko', icon: <QrCode className="h-5 w-5" /> },
+                  { id: 'DEBT', label: 'Kasbon', icon: <Wallet className="h-5 w-5" /> },
+                ] as const).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setSingleMethod(m.id);
+                      if (m.id === 'CASH' || m.id === 'DEBT') {
+                        setSingleAmountInput(String(cartSummary.grandTotal));
+                      }
+                    }}
+                    className={cn(
+                      'flex flex-col items-center justify-center gap-1.5 rounded-xl border p-3 text-xs font-bold cursor-pointer transition-all min-h-[72px]',
+                      singleMethod === m.id
+                        ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)] shadow-xs'
+                        : 'border-[var(--border)] bg-[var(--surface-muted)]/50 text-[var(--ink-muted)] hover:text-[var(--ink)]',
+                    )}
+                  >
+                    {m.icon}
+                    <span>{m.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {singleMethod === 'CASH' && (
+                <div className="space-y-3">
+                  <Input
+                    label="Uang Diterima (Rp)"
+                    type="text"
+                    inputMode="numeric"
+                    value={singleAmountInput}
+                    onChange={(e) => setSingleAmountInput(e.target.value.replace(/[^\d]/g, ''))}
+                    className="text-xl font-black tabular-nums min-h-12"
+                    autoFocus
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => setSingleAmountInput(String(cartSummary.grandTotal))}
+                    >
+                      Uang Pas
+                    </Button>
+                    {[10000, 20000, 50000, 100000, 200000].map((amt) => (
+                      <Button
+                        key={amt}
+                        size="sm"
+                        variant="outline"
+                        className="tabular-nums"
+                        onClick={() => setSingleAmountInput(String(amt))}
+                      >
+                        {formatRupiah(amt)}
+                      </Button>
+                    ))}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="tabular-nums"
+                      onClick={() => setSingleAmountInput(String(parseCurrencyInput(singleAmountInput) + 50000))}
+                    >
+                      +50rb
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {(singleMethod === 'TRANSFER' || singleMethod === 'QRIS') && (
+                <Input
+                  label={singleMethod === 'QRIS' ? 'Nomor Referensi QRIS (opsional)' : 'Bank / No. Referensi Transfer (opsional)'}
+                  value={singleRef}
+                  onChange={(e) => setSingleRef(e.target.value)}
+                  placeholder="Contoh: BCA 1234 / Ref 09218"
+                />
+              )}
+
+              {singleMethod === 'DEBT' && (
+                <div className="space-y-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)]/60 p-3.5">
+                  <div className="flex items-end gap-2">
+                    <Select
+                      label="Pilih Pelanggan Kasbon"
+                      required
+                      value={selectedCustomerId}
+                      onChange={(e) => setSelectedCustomerId(e.target.value)}
+                      wrapperClassName="flex-1"
+                    >
+                      <option value="">-- Pilih Pelanggan --</option>
+                      {(customersQuery.data ?? []).map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} (Sisa hutang: {formatRupiah(c.total_debt)} / Limit {formatRupiah(c.credit_limit)})
+                        </option>
+                      ))}
+                    </Select>
+                    <Button variant="outline" onClick={() => setCustomerQuickModal(true)}>
+                      + Baru
+                    </Button>
+                  </div>
+                  <Input
+                    label="Tanggal Jatuh Tempo"
+                    type="date"
+                    value={debtDueDate}
+                    onChange={(e) => setDebtDueDate(e.target.value)}
+                  />
+                  {checkoutCalc.exceedsCreditLimit && selectedCustomer && (
+                    <div className="flex items-start gap-2 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-2.5 text-xs text-[var(--danger)]">
+                      <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        <strong>Melebihi limit kredit!</strong> Total kasbon akan menjadi{' '}
+                        <strong className="tabular-nums">{formatRupiah(checkoutCalc.projectedCustomerDebt)}</strong> dari limit{' '}
+                        <strong className="tabular-nums">{formatRupiah(selectedCustomer.credit_limit)}</strong>.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            /* Split Payment Mode */
+            <div className="space-y-3">
+              {splitPayments.map((row, idx) => (
+                <div key={row.id} className="grid grid-cols-12 gap-2 items-end rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-2.5">
+                  <div className="col-span-4">
+                    <Select
+                      label={`Metode ${idx + 1}`}
+                      value={row.method}
+                      onChange={(e) => {
+                        const m = e.target.value as PaymentMethod;
+                        setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, method: m } : r)));
+                      }}
+                    >
+                      <option value="CASH">Tunai</option>
+                      <option value="TRANSFER">Transfer</option>
+                      <option value="QRIS">QRIS</option>
+                      <option value="DEBT">Kasbon</option>
+                    </Select>
+                  </div>
+                  <div className="col-span-4">
+                    <Input
+                      label="Nominal (Rp)"
+                      type="number"
+                      min="0"
+                      value={row.amount || ''}
+                      onChange={(e) => {
+                        const v = Math.max(0, parseFloat(e.target.value) || 0);
+                        setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, amount: v } : r)));
+                      }}
+                      className="tabular-nums font-bold"
+                    />
+                  </div>
+                  <div className="col-span-3">
+                    <Input
+                      label="Referensi"
+                      value={row.reference}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, reference: v } : r)));
+                      }}
+                      placeholder="Opsional"
+                    />
+                  </div>
+                  <div className="col-span-1 flex justify-end">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      disabled={splitPayments.length <= 1}
+                      onClick={() => setSplitPayments((prev) => prev.filter((r) => r.id !== row.id))}
+                      aria-label="Hapus baris pembayaran"
+                    >
+                      <Trash2 className="h-4 w-4 text-[var(--danger)]" />
+                    </Button>
+                  </div>
+                </div>
+              ))}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  leftIcon={<Plus className="h-3.5 w-3.5" />}
+                  onClick={() =>
+                    setSplitPayments((prev) => [
+                      ...prev,
+                      {
+                        id: `p-${Date.now()}`,
+                        method: 'TRANSFER',
+                        amount: checkoutCalc.remaining,
+                        reference: '',
+                      },
+                    ])
+                  }
+                >
+                  Tambah Metode
+                </Button>
+                {checkoutCalc.remaining > 0 && (
+                  <span className="text-xs font-bold text-[var(--warning)] tabular-nums">
+                    Sisa belum terbayar: {formatRupiah(checkoutCalc.remaining)}
+                  </span>
+                )}
+              </div>
+
+              {checkoutCalc.hasDebt && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)]/50 p-3">
+                  <Select
+                    label="Pelanggan untuk Bagian Kasbon"
+                    required
+                    value={selectedCustomerId}
+                    onChange={(e) => setSelectedCustomerId(e.target.value)}
+                  >
+                    <option value="">-- Pilih Pelanggan --</option>
+                    {(customersQuery.data ?? []).map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} (Hutang {formatRupiah(c.total_debt)})
+                      </option>
+                    ))}
+                  </Select>
+                  <Input
+                    label="Jatuh Tempo"
+                    type="date"
+                    value={debtDueDate}
+                    onChange={(e) => setDebtDueDate(e.target.value)}
+                  />
+                  {checkoutCalc.exceedsCreditLimit && selectedCustomer && (
+                    <p className="sm:col-span-2 text-xs font-semibold text-[var(--danger)]">
+                      Peringatan: Kasbon akan melebihi limit {formatRupiah(selectedCustomer.credit_limit)}.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Live Payment Summary & Kembalian */}
+          <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3.5">
+            <div>
+              <p className="text-xs text-[var(--ink-muted)]">Total Dibayar</p>
+              <p className="text-lg font-extrabold text-[var(--ink)] tabular-nums">
+                {formatRupiah(checkoutCalc.paidTotal)}
+              </p>
+            </div>
+            <div className="text-right">
+              {checkoutCalc.remaining > 0 ? (
+                <>
+                  <p className="text-xs font-semibold text-[var(--danger)]">Kurang Bayar</p>
+                  <p className="text-xl font-black text-[var(--danger)] tabular-nums">
+                    {formatRupiah(checkoutCalc.remaining)}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-xs font-semibold text-[var(--success)]">Kembalian</p>
+                  <p className="text-2xl font-black text-[var(--success)] tabular-nums">
+                    {formatRupiah(checkoutCalc.changeAmount)}
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+
+          <Input
+            label="Catatan Transaksi (opsional)"
+            value={cartNotes}
+            onChange={(e) => setCartNotes(e.target.value)}
+            placeholder="Misal: titipan antar sore, nota terpisah..."
+          />
+        </div>
+      </Dialog>
+
+      {/* ===== DIALOG: BUKA SHIFT ===== */}
+      <Dialog
+        open={openShiftModal}
+        onClose={() => setOpenShiftModal(false)}
+        title="Buka Shift Kasir"
+        description={`Kasir: ${user?.full_name ?? '-'} · Masukkan uang modal kembalian di laci kasir.`}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setOpenShiftModal(false)}>
+              Batal
+            </Button>
+            <Button type="submit" form="form-open-shift" loading={shiftSubmitting}>
+              Mulai Shift
+            </Button>
+          </>
+        }
+      >
+        <form id="form-open-shift" onSubmit={handleOpenShift} className="space-y-4">
+          <Input
+            label="Modal Awal Laci (Rp)"
+            type="text"
+            inputMode="numeric"
+            required
+            value={openingCashInput}
+            onChange={(e) => setOpeningCashInput(e.target.value.replace(/[^\d]/g, ''))}
+            className="text-lg font-black tabular-nums"
+            autoFocus
+          />
+          <div className="flex flex-wrap gap-1.5">
+            {[100000, 200000, 300000, 500000, 1000000].map((amt) => (
+              <Button
+                key={amt}
+                size="sm"
+                variant="outline"
+                className="tabular-nums"
+                onClick={() => setOpeningCashInput(String(amt))}
+              >
+                {formatRupiah(amt)}
+              </Button>
+            ))}
+          </div>
+          <Input
+            label="Catatan Shift (opsional)"
+            value={openingNotes}
+            onChange={(e) => setOpeningNotes(e.target.value)}
+            placeholder="Contoh: Shift pagi"
+          />
+        </form>
+      </Dialog>
+
+      {/* ===== DIALOG: TUTUP SHIFT & Z-REPORT ===== */}
+      <Dialog
+        open={closeShiftModal}
+        onClose={() => setCloseShiftModal(false)}
+        title={lastClosedShift ? 'Shift Berhasil Ditutup' : 'Tutup Shift Kasir'}
+        description={
+          lastClosedShift
+            ? 'Cetak Laporan Z sebagai arsip serah terima laci kasir.'
+            : 'Hitung uang fisik di laci untuk mencocokkan dengan sistem.'
+        }
+        size="md"
+        footer={
+          lastClosedShift ? (
+            <>
+              <Button variant="secondary" onClick={() => setCloseShiftModal(false)}>
+                Selesai
+              </Button>
+              <Button
+                variant="primary"
+                leftIcon={<Printer className="h-4 w-4" />}
+                onClick={() =>
+                  printHtmlDocument(
+                    buildShiftZReportHtml(lastClosedShift, store?.name ?? 'TokoLoka'),
+                    store?.receipt_paper_width === '58mm' ? '58mm' : '80mm',
+                  )
+                }
+              >
+                Cetak Z-Report
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="secondary" onClick={() => setCloseShiftModal(false)}>
+                Batal
+              </Button>
+              <Button type="submit" form="form-close-shift" variant="danger" loading={shiftSubmitting}>
+                Tutup Shift Sekarang
+              </Button>
+            </>
+          )
+        }
+      >
+        {lastClosedShift ? (
+          <div className="space-y-3">
+            <div className="rounded-xl border border-[var(--success)]/35 bg-[var(--success-soft)] p-4 text-center">
+              <CheckCircle2 className="h-8 w-8 mx-auto text-[var(--success)] mb-1" />
+              <p className="text-sm font-bold text-[var(--success)]">Shift ditutup pada {formatTimeIndo(lastClosedShift.closed_at)}</p>
+              <p className="text-xs text-[var(--ink-muted)] mt-1">
+                Selisih Kas:{' '}
+                <strong className="tabular-nums text-[var(--ink)]">
+                  {(lastClosedShift.discrepancy ?? 0) === 0
+                    ? 'PAS (Rp 0)'
+                    : `${(lastClosedShift.discrepancy ?? 0) > 0 ? '+' : ''}${formatRupiah(lastClosedShift.discrepancy ?? 0)}`}
+                </strong>
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs rounded-xl border border-[var(--border)] p-3">
+              <span className="text-[var(--ink-muted)]">Total Nota</span>
+              <span className="text-right font-bold tabular-nums">{lastClosedShift.total_sales_count}</span>
+              <span className="text-[var(--ink-muted)]">Total Penjualan</span>
+              <span className="text-right font-bold tabular-nums">{formatRupiah(lastClosedShift.total_sales_amount)}</span>
+              <span className="text-[var(--ink-muted)]">Uang Seharusnya</span>
+              <span className="text-right font-bold tabular-nums">{formatRupiah(lastClosedShift.expected_cash)}</span>
+              <span className="text-[var(--ink-muted)]">Uang Fisik</span>
+              <span className="text-right font-bold tabular-nums">{formatRupiah(lastClosedShift.closing_cash)}</span>
+            </div>
+          </div>
+        ) : activeShift ? (
+          <form id="form-close-shift" onSubmit={handleCloseShift} className="space-y-4">
+            <div className="grid grid-cols-2 gap-2.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-3.5">
+              <span className="text-[var(--ink-muted)]">Modal Awal</span>
+              <span className="text-right font-semibold tabular-nums">{formatRupiah(activeShift.opening_cash)}</span>
+              <span className="text-[var(--ink-muted)]">Penjualan Tunai ({activeShift.total_sales_count} nota)</span>
+              <span className="text-right font-semibold tabular-nums">{formatRupiah(activeShift.total_cash_sales)}</span>
+              <span className="text-[var(--ink-muted)]">Non-Tunai (Transfer/QRIS)</span>
+              <span className="text-right font-semibold tabular-nums">{formatRupiah(activeShift.total_non_cash_sales)}</span>
+              <span className="text-[var(--ink-muted)]">Penjualan Kasbon</span>
+              <span className="text-right font-semibold tabular-nums">{formatRupiah(activeShift.total_debt_sales)}</span>
+              <span className="text-[var(--ink-muted)]">Kas Masuk / Keluar</span>
+              <span className="text-right font-semibold tabular-nums">
+                +{formatRupiah(activeShift.total_cash_in)} / -{formatRupiah(activeShift.total_cash_out)}
+              </span>
+              <span className="text-[var(--ink-muted)]">Retur Tunai</span>
+              <span className="text-right font-semibold tabular-nums text-[var(--danger)]">
+                -{formatRupiah(activeShift.total_returns_amount)}
+              </span>
+              <div className="col-span-2 border-t border-[var(--border)] pt-2 flex justify-between text-sm font-extrabold text-[var(--ink)]">
+                <span>Uang Fisik Diharapkan</span>
+                <span className="tabular-nums text-[var(--brand)]">
+                  {formatRupiah(activeShift.expected_cash ?? activeShift.opening_cash)}
+                </span>
+              </div>
+            </div>
+
+            <Input
+              label="Uang Fisik Aktual di Laci (Rp)"
+              type="text"
+              inputMode="numeric"
+              required
+              value={closingCashInput}
+              onChange={(e) => setClosingCashInput(e.target.value.replace(/[^\d]/g, ''))}
+              className="text-lg font-black tabular-nums"
+              autoFocus
+            />
+
+            {(() => {
+              const expected = activeShift.expected_cash ?? activeShift.opening_cash;
+              const diff = parseCurrencyInput(closingCashInput) - expected;
+              return (
+                <div
+                  className={cn(
+                    'flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-sm font-bold',
+                    diff === 0
+                      ? 'border-[var(--success)]/40 bg-[var(--success-soft)] text-[var(--success)]'
+                      : diff > 0
+                        ? 'border-[var(--info)]/40 bg-[var(--info-soft)] text-[var(--info)]'
+                        : 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]',
+                  )}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Calculator className="h-4 w-4" aria-hidden="true" />
+                    Selisih Kas
+                  </span>
+                  <span className="tabular-nums">
+                    {diff === 0 ? 'PAS (Rp 0)' : `${diff > 0 ? '+' : ''}${formatRupiah(diff)} ${diff > 0 ? '(Lebih)' : '(Kurang)'}`}
+                  </span>
+                </div>
+              );
+            })()}
+
+            <Input
+              label="Catatan Penutupan (opsional)"
+              value={closingNotes}
+              onChange={(e) => setClosingNotes(e.target.value)}
+              placeholder="Misal: uang receh disetor ke brankas"
+            />
+          </form>
+        ) : null}
+      </Dialog>
+
+      {/* ===== DIALOG: HOLD / PARKIR NOTA ===== */}
+      <Dialog
+        open={holdModalOpen}
+        onClose={() => setHoldModalOpen(false)}
+        title="Tahan / Parkir Nota"
+        description="Simpan sementara keranjang ini agar bisa melayani pembeli berikutnya."
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setHoldModalOpen(false)}>
+              Batal
+            </Button>
+            <Button type="submit" form="form-hold" loading={holding}>
+              Simpan Hold
+            </Button>
+          </>
+        }
+      >
+        <form id="form-hold" onSubmit={handleHoldSale} className="space-y-3">
+          <Input
+            label="Label / Nama Pembeli (opsional)"
+            value={holdLabel}
+            onChange={(e) => setHoldLabel(e.target.value)}
+            placeholder="Contoh: Ibu Ani — tunggu ambil uang"
+            autoFocus
+          />
+          <Input
+            label="Catatan (opsional)"
+            value={holdNotes}
+            onChange={(e) => setHoldNotes(e.target.value)}
+            placeholder="Catatan tambahan..."
+          />
+        </form>
+      </Dialog>
+
+      {/* ===== DIALOG: DAFTAR HOLD (F6) ===== */}
+      <Dialog
+        open={heldListOpen}
+        onClose={() => setHeldListOpen(false)}
+        title="Nota Tertahan (Hold)"
+        description="Pilih nota untuk dikembalikan ke keranjang kasir."
+        size="md"
+      >
+        {heldQuery.isLoading ? (
+          <div className="py-8 flex justify-center">
+            <Spinner />
+          </div>
+        ) : (heldQuery.data ?? []).length === 0 ? (
+          <EmptyState
+            icon={<Archive className="h-6 w-6" />}
+            title="Tidak ada nota tertahan"
+            description="Tekan F4 saat keranjang terisi untuk memarkir nota sementara."
+          />
+        ) : (
+          <div className="space-y-2.5">
+            {(heldQuery.data ?? []).map((h) => (
+              <div
+                key={h.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3"
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-[var(--ink)]">
+                    {h.hold_label || h.customer_name || h.invoice_no}
+                  </p>
+                  <p className="text-xs text-[var(--ink-muted)] inline-flex items-center gap-2 mt-0.5">
+                    <Clock className="h-3 w-3" aria-hidden="true" />
+                    <span>{formatDateTimeIndo(h.created_at)}</span>
+                    <span className="font-bold text-[var(--brand)] tabular-nums">
+                      {formatRupiah(h.grand_total)}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => void handleRecallHold(h)}
+                    rightIcon={<ArrowRight className="h-3.5 w-3.5" />}
+                  >
+                    Panggil
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label="Hapus nota tertahan"
+                    onClick={() => setDeleteHoldTarget(h)}
+                  >
+                    <Trash2 className="h-4 w-4 text-[var(--danger)]" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Dialog>
+
+      <ConfirmDialog
+        open={Boolean(deleteHoldTarget)}
+        onClose={() => setDeleteHoldTarget(null)}
+        onConfirm={handleConfirmDeleteHold}
+        title="Hapus nota tertahan?"
+        description={`Nota "${deleteHoldTarget?.hold_label || deleteHoldTarget?.invoice_no}" akan dihapus permanen.`}
+        confirmLabel="Ya, Hapus"
+      />
+
+      {/* ===== DIALOG: RIWAYAT TRANSAKSI HARI INI ===== */}
+      <Dialog
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        title="Riwayat Transaksi Hari Ini"
+        description={`Tanggal: ${todayIso} — cetak ulang, void, atau retur barang.`}
+        size="xl"
+      >
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-7">
+            <TableContainer ariaLabel="Riwayat transaksi hari ini" maxHeightClass="max-h-[420px]">
+              <thead>
+                <tr>
+                  <th>No. Nota / Waktu</th>
+                  <th>Pelanggan</th>
+                  <th>Status</th>
+                  <th className="text-right">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {historyQuery.isLoading ? (
+                  <tr>
+                    <td colSpan={4} className="py-8 text-center">
+                      <Spinner />
+                    </td>
+                  </tr>
+                ) : (historyQuery.data?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-8 text-center text-sm text-[var(--ink-muted)]">
+                      Belum ada transaksi hari ini.
+                    </td>
+                  </tr>
+                ) : (
+                  (historyQuery.data?.items ?? []).map((s) => {
+                    const st = saleStatusBadge(s.status);
+                    const active = selectedHistorySaleId === s.id;
+                    return (
+                      <tr
+                        key={s.id}
+                        onClick={() => setSelectedHistorySaleId(s.id)}
+                        className={cn(
+                          'cursor-pointer transition-colors',
+                          active ? 'bg-[var(--brand-soft)]' : 'hover:bg-[var(--surface-muted)]/60',
+                        )}
+                      >
+                        <td>
+                          <p className="font-mono text-xs font-bold text-[var(--ink)]">{s.invoice_no}</p>
+                          <p className="text-[11px] text-[var(--ink-muted)]">{formatTimeIndo(s.created_at)}</p>
+                        </td>
+                        <td className="text-xs">{s.customer_name || 'Umum'}</td>
+                        <td>
+                          <Badge tone={st.tone}>{st.label}</Badge>
+                        </td>
+                        <td className="text-right font-bold tabular-nums text-xs">
+                          {formatRupiah(s.grand_total)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </TableContainer>
+          </div>
+
+          <div className="lg:col-span-5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3.5 space-y-3">
+            {!selectedHistorySaleId ? (
+              <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+                Klik salah satu transaksi di tabel untuk melihat detail, cetak struk, void, atau retur.
+              </div>
+            ) : historyDetailQuery.isLoading ? (
+              <div className="py-12 flex justify-center">
+                <Spinner />
+              </div>
+            ) : historyDetailQuery.data ? (
+              <>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="font-mono text-sm font-extrabold text-[var(--ink)]">
+                      {historyDetailQuery.data.sale.invoice_no}
+                    </p>
+                    <p className="text-xs text-[var(--ink-muted)]">
+                      {formatDateTimeIndo(historyDetailQuery.data.sale.created_at)} · Kasir {historyDetailQuery.data.sale.user_name}
+                    </p>
+                  </div>
+                  <Badge tone={saleStatusBadge(historyDetailQuery.data.sale.status).tone}>
+                    {saleStatusBadge(historyDetailQuery.data.sale.status).label}
+                  </Badge>
+                </div>
+
+                <div className="max-h-48 overflow-y-auto divide-y divide-[var(--border)] border-y border-[var(--border)] text-xs">
+                  {historyDetailQuery.data.items.map((item) => (
+                    <div key={item.id} className="py-1.5 flex justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[var(--ink)] truncate">{item.product_name}</p>
+                        <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                          {formatNumber(item.qty)} {item.unit_name} × {formatRupiah(item.unit_price)}
+                          {item.returned_qty > 0 && (
+                            <span className="ml-1 text-[var(--danger)]">(Retur {item.returned_qty})</span>
+                          )}
+                        </p>
+                      </div>
+                      <span className="font-bold tabular-nums shrink-0">{formatRupiah(item.line_total)}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-1 text-xs">
+                  <div className="flex justify-between font-extrabold text-sm">
+                    <span>Total</span>
+                    <span className="tabular-nums text-[var(--brand)]">
+                      {formatRupiah(historyDetailQuery.data.sale.grand_total)}
+                    </span>
+                  </div>
+                  {historyDetailQuery.data.payments.map((p) => (
+                    <div key={p.id} className="flex justify-between text-[var(--ink-muted)]">
+                      <span>Bayar ({paymentMethodLabel(p.method)})</span>
+                      <span className="tabular-nums">{formatRupiah(p.amount)}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    leftIcon={<Printer className="h-3.5 w-3.5" />}
+                    onClick={() =>
+                      void openReceiptPreview(
+                        historyDetailQuery.data.sale.id,
+                        historyDetailQuery.data.sale.invoice_no,
+                      )
+                    }
+                  >
+                    Struk
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    leftIcon={<FileText className="h-3.5 w-3.5" />}
+                    onClick={() => void handlePrintA4(historyDetailQuery.data.sale.id)}
+                  >
+                    Invoice A4
+                  </Button>
+                  {historyDetailQuery.data.sale.status !== 'VOID' &&
+                    historyDetailQuery.data.sale.status !== 'RETURNED' && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
+                          onClick={() => openReturnDialog(historyDetailQuery.data)}
+                        >
+                          Retur
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                          onClick={() => {
+                            setVoidReason('');
+                            setVoidPin('');
+                            setVoidError('');
+                            setVoidTarget(historyDetailQuery.data);
+                          }}
+                        >
+                          Void
+                        </Button>
+                      </>
+                    )}
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      </Dialog>
+
+      {/* ===== DIALOG: VOID (PIN SUPERVISOR) ===== */}
+      <Dialog
+        open={Boolean(voidTarget)}
+        onClose={() => setVoidTarget(null)}
+        title="Batalkan Transaksi (Void)"
+        description={`Nota ${voidTarget?.sale.invoice_no ?? ''} — memerlukan otorisasi PIN Pemilik / Manajer.`}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setVoidTarget(null)}>
+              Batal
+            </Button>
+            <Button variant="danger" loading={voiding} onClick={() => void handleVoidSubmit()}>
+              Konfirmasi Void
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Input
+            label="Alasan Pembatalan"
+            required
+            value={voidReason}
+            onChange={(e) => setVoidReason(e.target.value)}
+            placeholder="Contoh: salah input barang / pembeli batal"
+          />
+          <PinPad
+            value={voidPin}
+            onChange={setVoidPin}
+            label="PIN Pemilik / Manajer"
+            error={voidError}
+            disabled={voiding}
+          />
+        </div>
+      </Dialog>
+
+      {/* ===== DIALOG: RETUR PENJUALAN (PIN SUPERVISOR) ===== */}
+      <Dialog
+        open={Boolean(returnTarget)}
+        onClose={() => setReturnTarget(null)}
+        title="Retur Barang Penjualan"
+        description={`Nota ${returnTarget?.sale.invoice_no ?? ''} — pilih item yang diretur & otorisasi PIN.`}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setReturnTarget(null)}>
+              Batal
+            </Button>
+            <Button variant="primary" loading={returning} onClick={() => void handleReturnSubmit()}>
+              Proses Retur
+            </Button>
+          </>
+        }
+      >
+        {returnTarget && (
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+            <div className="md:col-span-7 space-y-3">
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                {returnTarget.items.map((item) => {
+                  const maxRet = Math.max(0, Number((item.qty - item.returned_qty).toFixed(3)));
+                  return (
+                    <div key={item.id} className="rounded-xl border border-[var(--border)] p-2.5 space-y-2 text-xs">
+                      <div className="flex justify-between gap-2">
+                        <span className="font-bold text-[var(--ink)]">{item.product_name}</span>
+                        <span className="text-[var(--ink-muted)] tabular-nums">
+                          Bisa retur: {formatNumber(maxRet)} {item.unit_name}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[var(--ink-muted)]">Qty retur:</span>
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxRet}
+                            step="any"
+                            disabled={maxRet <= 0}
+                            value={returnQtys[item.id] ?? 0}
+                            onChange={(e) => {
+                              const v = Math.min(maxRet, Math.max(0, parseFloat(e.target.value) || 0));
+                              setReturnQtys((prev) => ({ ...prev, [item.id]: v }));
+                            }}
+                            className="h-8 w-20 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-center font-bold tabular-nums"
+                          />
+                        </div>
+                        <label className="inline-flex items-center gap-1.5 text-[var(--ink-muted)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={returnRestock[item.id] ?? true}
+                            onChange={(e) =>
+                              setReturnRestock((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                            }
+                          />
+                          Kembalikan ke stok
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Select
+                  label="Metode Pengembalian"
+                  value={returnMethod}
+                  onChange={(e) => setReturnMethod(e.target.value as 'CASH' | 'TRANSFER' | 'DEBT_REDUCE')}
+                >
+                  <option value="CASH">Tunai (dari laci kasir)</option>
+                  <option value="TRANSFER">Transfer Bank</option>
+                  <option value="DEBT_REDUCE">Potong Kasbon Pelanggan</option>
+                </Select>
+                <Input
+                  label="Alasan Retur"
+                  required
+                  value={returnReason}
+                  onChange={(e) => setReturnReason(e.target.value)}
+                  placeholder="Contoh: rusak / kedaluwarsa / tukar"
+                />
+              </div>
+            </div>
+            <div className="md:col-span-5 flex flex-col justify-center rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3">
+              <PinPad
+                value={returnPin}
+                onChange={setReturnPin}
+                label="PIN Pemilik / Manajer"
+                error={returnError}
+                disabled={returning}
+              />
+            </div>
+          </div>
+        )}
+      </Dialog>
+
+      {/* ===== DIALOG: STRUK PREVIEW & PRINT ===== */}
+      <Dialog
+        open={receiptOpen}
+        onClose={() => setReceiptOpen(false)}
+        title={`Struk ${receiptInvoiceNo}`}
+        description={
+          lastSaleChange > 0
+            ? `Kembalian pelanggan: ${formatRupiah(lastSaleChange)}`
+            : 'Pilih ukuran kertas thermal untuk preview & cetak.'
+        }
+        size="md"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => void handleSendEscpos()}>
+              {isTauri() ? 'Cetak ESC/POS Raw' : 'Unduh ESC/POS (.bin)'}
+            </Button>
+            {receiptSaleId && (
+              <Button
+                variant="outline"
+                leftIcon={<FileText className="h-4 w-4" />}
+                onClick={() => void handlePrintA4(receiptSaleId)}
+              >
+                Invoice A4
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              leftIcon={<Printer className="h-4 w-4" />}
+              disabled={!receiptHtml}
+              onClick={() => printHtmlDocument(receiptHtml, receiptPaper)}
+            >
+              Cetak {receiptPaper}
+            </Button>
+            <Button variant="success" onClick={() => setReceiptOpen(false)}>
+              Transaksi Baru
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--ink-muted)] inline-flex items-center gap-1.5">
+              <Receipt className="h-4 w-4" aria-hidden="true" />
+              Lebar Kertas Struk Thermal
+            </span>
+            <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] p-0.5">
+              {(['58mm', '80mm'] as const).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => setReceiptPaper(w)}
+                  className={cn(
+                    'rounded-md px-3 py-1 text-xs font-bold cursor-pointer transition-colors',
+                    receiptPaper === w
+                      ? 'bg-[var(--surface)] text-[var(--brand)] shadow-xs'
+                      : 'text-[var(--ink-muted)]',
+                  )}
+                >
+                  {w}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex justify-center rounded-xl border border-[var(--border)] bg-neutral-100 p-4 min-h-[320px]">
+            {receiptLoading ? (
+              <div className="flex items-center justify-center">
+                <Spinner label="Memuat preview struk..." />
+              </div>
+            ) : receiptHtml ? (
+              <iframe
+                title="Preview struk thermal"
+                srcDoc={receiptHtml}
+                sandbox=""
+                className={cn(
+                  'h-[380px] rounded-lg border border-neutral-300 bg-white shadow-sm',
+                  receiptPaper === '58mm' ? 'w-[240px]' : 'w-[320px]',
+                )}
+              />
+            ) : (
+              <p className="text-xs text-neutral-600 self-center">Preview struk belum tersedia.</p>
+            )}
+          </div>
+        </div>
+      </Dialog>
+
+      {/* ===== DIALOG: TAMBAH PELANGGAN CEPAT ===== */}
+      <Dialog
+        open={customerQuickModal}
+        onClose={() => setCustomerQuickModal(false)}
+        title="Tambah Pelanggan Cepat"
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setCustomerQuickModal(false)}>
+              Batal
+            </Button>
+            <Button type="submit" form="form-quick-cust">
+              Simpan & Pilih
+            </Button>
+          </>
+        }
+      >
+        <form id="form-quick-cust" onSubmit={handleQuickAddCustomer} className="space-y-3">
+          <Input
+            label="Nama Pelanggan"
+            required
+            value={newCustomerName}
+            onChange={(e) => setNewCustomerName(e.target.value)}
+            placeholder="Contoh: Warung Bu Sari"
+            autoFocus
+          />
+          <Input
+            label="No. WhatsApp / Telepon"
+            value={newCustomerPhone}
+            onChange={(e) => setNewCustomerPhone(e.target.value)}
+            placeholder="08xxxxxxxxxx"
+          />
+          <Input
+            label="Limit Kasbon (Rp)"
+            type="text"
+            inputMode="numeric"
+            value={newCustomerLimit}
+            onChange={(e) => setNewCustomerLimit(e.target.value.replace(/[^\d]/g, ''))}
+            className="tabular-nums"
+          />
+        </form>
+      </Dialog>
+
+      <ConfirmDialog
+        open={clearCartConfirm}
+        onClose={() => setClearCartConfirm(false)}
+        onConfirm={() => {
+          resetCart();
+          setClearCartConfirm(false);
+        }}
+        title="Kosongkan keranjang?"
+        description="Semua barang yang sudah ditambahkan di keranjang akan dihapus."
+        confirmLabel="Ya, Kosongkan"
+      />
+    </div>
+  );
+}

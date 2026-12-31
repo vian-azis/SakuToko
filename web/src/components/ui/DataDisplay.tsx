@@ -1,0 +1,161 @@
+import React from 'react';
+import { cn } from '../../lib/cn';
+
+export type BadgeTone = 'neutral' | 'brand' | 'success' | 'warning' | 'danger' | 'info';
+
+export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
+  tone?: BadgeTone;
+  dot?: boolean;
+}
+
+const badgeTones: Record<BadgeTone, string> = {
+  neutral: 'bg-[var(--surface-muted)] text-[var(--ink-muted)] border-[var(--border)]',
+  brand: 'bg-[var(--brand-soft)] text-[var(--brand)] border-[var(--brand)]/25',
+  success: 'bg-[var(--success-soft)] text-[var(--success)] border-[var(--success)]/25',
+  warning: 'bg-[var(--warning-soft)] text-[var(--warning)] border-[var(--warning)]/25',
+  danger: 'bg-[var(--danger-soft)] text-[var(--danger)] border-[var(--danger)]/25',
+  info: 'bg-[var(--info-soft)] text-[var(--info)] border-[var(--info)]/25',
+};
+
+const dotTones: Record<BadgeTone, string> = {
+  neutral: 'bg-[var(--ink-subtle)]',
+  brand: 'bg-[var(--brand)]',
+  success: 'bg-[var(--success)]',
+  warning: 'bg-[var(--warning)]',
+  danger: 'bg-[var(--danger)]',
+  info: 'bg-[var(--info)]',
+};
+
+export function Badge({ tone = 'neutral', dot = false, className, children, ...props }: BadgeProps) {
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap',
+        badgeTones[tone],
+        className,
+      )}
+      {...props}
+    >
+      {dot && <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotTones[tone])} aria-hidden="true" />}
+      {children}
+    </span>
+  );
+}
+
+export interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
+  padding?: 'none' | 'sm' | 'md' | 'lg';
+}
+
+const padClasses = {
+  none: '',
+  sm: 'p-3.5',
+  md: 'p-5',
+  lg: 'p-6',
+};
+
+export function Card({ padding = 'md', className, children, ...props }: CardProps) {
+  return (
+    <div className={cn('tl-surface rounded-2xl', padClasses[padding], className)} {...props}>
+      {children}
+    </div>
+  );
+}
+
+export interface CardHeaderProps {
+  title: string;
+  subtitle?: string;
+  action?: React.ReactNode;
+  className?: string;
+}
+
+export function CardHeader({ title, subtitle, action, className }: CardHeaderProps) {
+  return (
+    <div className={cn('flex flex-wrap items-start justify-between gap-3 mb-4', className)}>
+      <div className="min-w-0">
+        <h3 className="text-base font-bold text-[var(--ink)] leading-snug">{title}</h3>
+        {subtitle && <p className="text-xs text-[var(--ink-muted)] mt-0.5">{subtitle}</p>}
+      </div>
+      {action && <div className="shrink-0">{action}</div>}
+    </div>
+  );
+}
+
+export interface StatCardProps {
+  label: string;
+  value: string | number;
+  sublabel?: string;
+  icon?: React.ReactNode;
+  tone?: BadgeTone;
+  trend?: { label: string; positive?: boolean };
+  onClick?: () => void;
+  className?: string;
+}
+
+export function StatCard({
+  label,
+  value,
+  sublabel,
+  icon,
+  tone = 'brand',
+  trend,
+  onClick,
+  className,
+}: StatCardProps) {
+  const iconTone: Record<BadgeTone, string> = {
+    neutral: 'bg-[var(--surface-muted)] text-[var(--ink-muted)]',
+    brand: 'bg-[var(--brand-soft)] text-[var(--brand)]',
+    success: 'bg-[var(--success-soft)] text-[var(--success)]',
+    warning: 'bg-[var(--warning-soft)] text-[var(--warning)]',
+    danger: 'bg-[var(--danger-soft)] text-[var(--danger)]',
+    info: 'bg-[var(--info-soft)] text-[var(--info)]',
+  };
+
+  const Comp = onClick ? 'button' : 'div';
+
+  return (
+    <Comp
+      type={onClick ? 'button' : undefined}
+      onClick={onClick}
+      className={cn(
+        'tl-surface rounded-2xl p-4 flex items-start justify-between gap-3 text-left w-full transition-all',
+        onClick && 'cursor-pointer hover:border-[var(--brand)] hover:shadow-sm',
+        className,
+      )}
+    >
+      <div className="min-w-0 flex-1">
+        <p className="text-xs font-semibold uppercase tracking-wide text-[var(--ink-subtle)] truncate">
+          {label}
+        </p>
+        <p className="mt-1.5 text-xl sm:text-2xl font-extrabold text-[var(--ink)] tabular-nums truncate">
+          {value}
+        </p>
+        {(sublabel || trend) && (
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
+            {trend && (
+              <span
+                className={cn(
+                  'font-semibold tabular-nums',
+                  trend.positive === false ? 'text-[var(--danger)]' : 'text-[var(--success)]',
+                )}
+              >
+                {trend.label}
+              </span>
+            )}
+            {sublabel && <span className="truncate">{sublabel}</span>}
+          </div>
+        )}
+      </div>
+      {icon && (
+        <div
+          className={cn(
+            'flex h-11 w-11 shrink-0 items-center justify-center rounded-xl',
+            iconTone[tone],
+          )}
+          aria-hidden="true"
+        >
+          {icon}
+        </div>
+      )}
+    </Comp>
+  );
+}

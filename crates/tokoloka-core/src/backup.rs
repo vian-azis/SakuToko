@@ -1,0 +1,680 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use chrono::Local;
+use rusqlite::{backup::Backup, params, Connection, OpenFlags};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+use walkdir::WalkDir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::db::{now_iso, run_migrations, today_ymd, Database};
+use crate::error::{AppError, AppResult};
+use crate::models::{BackupInfo, BackupManifest};
+
+const CORE_TABLES: &[&str] = &[
+    "store_profile",
+    "users",
+    "categories",
+    "suppliers",
+    "customers",
+    "products",
+    "product_units",
+    "price_tiers",
+    "cashier_shifts",
+    "sales",
+    "sale_items",
+    "sale_payments",
+    "sale_returns",
+    "purchases",
+    "purchase_items",
+    "stock_movements",
+    "stock_opnames",
+    "debt_payments",
+    "cash_entries",
+    "audit_logs",
+    "paired_devices",
+];
+
+fn sha256_file(path: &Path) -> AppResult<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn sha256_reader(mut reader: impl Read) -> AppResult<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn sanitize_zip_entry_path(raw: &str) -> AppResult<PathBuf> {
+    if raw.contains('\0') {
+        return Err(AppError::Validation(
+            "Arsip backup mengandung nama berkas tidak valid.".to_string(),
+        ));
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(p) => out.push(p),
+            _ => {
+                return Err(AppError::Validation(format!(
+                    "Arsip backup mengandung path tidak aman: {raw}"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(AppError::Validation(
+            "Entry arsip backup kosong.".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn make_temp_file_path(prefix: &str, ext: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{prefix}_{}.{ext}", Uuid::new_v4()))
+}
+
+fn unique_backup_path(dir: &Path, prefix: &str) -> PathBuf {
+    let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let candidate = dir.join(format!("{prefix}_{stamp}.zip"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    let short = Uuid::new_v4().to_string();
+    dir.join(format!("{prefix}_{stamp}_{}.zip", &short[..6]))
+}
+
+fn write_backup_with_prefix(
+    db: &Database,
+    dest_dir: &Path,
+    prefix: &str,
+    note: &str,
+    is_auto: bool,
+) -> AppResult<BackupInfo> {
+    fs::create_dir_all(dest_dir)?;
+    let tmp_db = make_temp_file_path("tokoloka_vac", "db");
+    let zip_path = unique_backup_path(dest_dir, prefix);
+    let tmp_zip = zip_path.with_extension("zip.tmp");
+
+    // 1. Snapshot live database dengan VACUUM INTO + kumpulkan jumlah baris
+    let (schema_version, row_counts) = db.with_conn(|conn| {
+        let tmp_db_str = tmp_db.to_string_lossy().to_string();
+        conn.execute("VACUUM INTO ?1", params![tmp_db_str])
+            .map_err(|e| AppError::Database(format!("Gagal membuat snapshot database: {e}")))?;
+
+        let ver: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut counts = BTreeMap::new();
+        for table in CORE_TABLES {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            let cnt: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap_or(0);
+            counts.insert((*table).to_string(), cnt);
+        }
+        Ok((ver, counts))
+    })?;
+
+    // 2. Tulis arsip .zip berisi database.db, media/*, dan manifest.json
+    let write_res = (|| -> AppResult<()> {
+        let zip_file = File::create(&tmp_zip)?;
+        let mut zip = ZipWriter::new(zip_file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut files_manifest = BTreeMap::new();
+
+        // Tambahkan database.db
+        let db_hash = sha256_file(&tmp_db)?;
+        zip.start_file("database.db", opts)
+            .map_err(|e| AppError::Io(format!("Gagal menulis database.db ke zip: {e}")))?;
+        let mut fdb = File::open(&tmp_db)?;
+        std::io::copy(&mut fdb, &mut zip)?;
+        files_manifest.insert("database.db".to_string(), db_hash);
+
+        // Tambahkan seluruh berkas di folder media/
+        let media_dir = db.media_dir();
+        if media_dir.exists() {
+            for entry in WalkDir::new(&media_dir).sort_by_file_name() {
+                let entry = entry.map_err(|e| AppError::Io(e.to_string()))?;
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(&media_dir) else {
+                    continue;
+                };
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                if rel_slash.ends_with(".tmp") {
+                    continue;
+                }
+                let zip_name = format!("media/{rel_slash}");
+                let hash = sha256_file(path)?;
+                zip.start_file(&zip_name, opts)
+                    .map_err(|e| AppError::Io(format!("Gagal menulis {zip_name} ke zip: {e}")))?;
+                let mut fm = File::open(path)?;
+                std::io::copy(&mut fm, &mut zip)?;
+                files_manifest.insert(zip_name, hash);
+            }
+        }
+
+        let created_at = now_iso();
+        let manifest = BackupManifest {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            created_at,
+            note: note.to_string(),
+            schema_version,
+            row_counts,
+            files: files_manifest,
+        };
+        let manifest_json = serde_json::to_vec_pretty(&manifest)?;
+        zip.start_file("manifest.json", opts)
+            .map_err(|e| AppError::Io(format!("Gagal menulis manifest.json: {e}")))?;
+        zip.write_all(&manifest_json)?;
+
+        zip.finish()
+            .map_err(|e| AppError::Io(format!("Gagal menyelesaikan berkas zip backup: {e}")))?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&tmp_db);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(err);
+    }
+
+    fs::rename(&tmp_zip, &zip_path)?;
+    let size_bytes = fs::metadata(&zip_path)?.len();
+    let zip_sha = sha256_file(&zip_path)?;
+    let file_name = zip_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    Ok(BackupInfo {
+        file_name,
+        file_path: zip_path.to_string_lossy().to_string(),
+        size_bytes,
+        created_at: now_iso(),
+        note: note.to_string(),
+        is_auto,
+        sha256: Some(zip_sha),
+    })
+}
+
+/// Membuat backup penuh (.zip) aman saat aplikasi berjalan menggunakan SQLite `VACUUM INTO`.
+pub fn create_backup(
+    db: &Database,
+    dest_dir: Option<&Path>,
+    note: &str,
+    is_auto: bool,
+) -> AppResult<BackupInfo> {
+    let target_dir = dest_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| db.backups_dir());
+    let prefix = if is_auto {
+        "tokoloka_auto"
+    } else {
+        "tokoloka_backup"
+    };
+    write_backup_with_prefix(db, &target_dir, prefix, note, is_auto)
+}
+
+/// Menjalankan backup otomatis harian dan menghapus backup otomatis lama (menyimpan `keep_count` terbaru).
+pub fn auto_backup_rotate(db: &Database, keep_count: usize) -> AppResult<Option<BackupInfo>> {
+    let keep = keep_count.max(1);
+    let today = today_ymd();
+    let backups_dir = db.backups_dir();
+
+    let last_date = db.get_kv("last_auto_backup_date")?.unwrap_or_default();
+    let has_any_auto = list_backups(db.data_dir())?
+        .iter()
+        .any(|b| b.file_name.starts_with("tokoloka_auto_"));
+
+    if last_date == today && has_any_auto {
+        return Ok(None);
+    }
+
+    let info = create_backup(db, Some(&backups_dir), "Backup otomatis harian", true)?;
+    let now = now_iso();
+    db.set_kv("last_auto_backup_date", &today)?;
+    let _ = db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE store_profile SET last_auto_backup_at = ?1 WHERE id = 1",
+            params![now],
+        )?;
+        Ok(())
+    });
+
+    // Rotasi: hanya hapus berkas tokoloka_auto_*.zip melebihi keep_count
+    let mut autos: Vec<BackupInfo> = list_backups(db.data_dir())?
+        .into_iter()
+        .filter(|b| b.file_name.starts_with("tokoloka_auto_"))
+        .collect();
+    autos.sort_by(|a, b| b.file_name.cmp(&a.file_name));
+
+    for old in autos.into_iter().skip(keep) {
+        let _ = fs::remove_file(old.file_path);
+    }
+
+    Ok(Some(info))
+}
+
+/// Memverifikasi struktur arsip backup, SHA-256 setiap berkas, dan `PRAGMA integrity_check` SQLite.
+pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
+    if !zip_path.exists() {
+        return Err(AppError::NotFound(
+            "Berkas backup tidak ditemukan.".to_string(),
+        ));
+    }
+
+    let file = File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| {
+        AppError::Validation(format!("Berkas backup bukan arsip ZIP yang valid: {e}"))
+    })?;
+
+    // Validasi keamanan seluruh nama entry di dalam zip (anti Zip-Slip)
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| AppError::Validation(format!("Arsip backup rusak: {e}")))?;
+        let _ = sanitize_zip_entry_path(entry.name())?;
+    }
+
+    // Baca manifest.json
+    let manifest: BackupManifest = {
+        let mut mf = archive.by_name("manifest.json").map_err(|_| {
+            AppError::Validation("Arsip backup tidak memiliki berkas manifest.json.".to_string())
+        })?;
+        let mut buf = Vec::new();
+        mf.read_to_end(&mut buf)?;
+        serde_json::from_slice(&buf).map_err(|e| {
+            AppError::Validation(format!("Format manifest.json backup tidak valid: {e}"))
+        })?
+    };
+
+    if !manifest.files.contains_key("database.db") {
+        return Err(AppError::Validation(
+            "Manifest backup tidak mencantumkan berkas database.db.".to_string(),
+        ));
+    }
+
+    // Verifikasi SHA-256 semua file terdaftar di manifest
+    for (rel_path, expected_hash) in &manifest.files {
+        let mut entry = archive.by_name(rel_path).map_err(|_| {
+            AppError::Validation(format!(
+                "Berkas '{rel_path}' tercatat di manifest namun hilang dari arsip backup."
+            ))
+        })?;
+        let actual_hash = sha256_reader(&mut entry)?;
+        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+            return Err(AppError::Validation(format!(
+                "Checksum SHA-256 tidak cocok untuk '{rel_path}'. Berkas backup mungkin rusak atau diubah."
+            )));
+        }
+    }
+
+    // Ekstrak database.db sementara dan jalankan PRAGMA integrity_check
+    let tmp_db = make_temp_file_path("tokoloka_verify", "db");
+    let check_res = (|| -> AppResult<()> {
+        let mut entry = archive.by_name("database.db").map_err(|_| {
+            AppError::Validation("Berkas database.db tidak ditemukan di dalam backup.".to_string())
+        })?;
+        let mut out = File::create(&tmp_db)?;
+        std::io::copy(&mut entry, &mut out)?;
+        drop(out);
+
+        let conn = Connection::open_with_flags(&tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+            |e| AppError::Validation(format!("Database backup tidak dapat dibuka: {e}")),
+        )?;
+        let result: String = conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .map_err(|e| {
+                AppError::Validation(format!("Pemeriksaan integritas SQLite gagal: {e}"))
+            })?;
+        if !result.eq_ignore_ascii_case("ok") {
+            return Err(AppError::Validation(format!(
+                "Integritas database backup rusak: {result}"
+            )));
+        }
+        let has_migrations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_migrations == 0 {
+            return Err(AppError::Validation(
+                "Database di dalam arsip bukan database TokoLoka yang valid.".to_string(),
+            ));
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&tmp_db);
+    check_res?;
+    Ok(manifest)
+}
+
+/// Memulihkan database dan folder media dari backup .zip secara aman:
+/// 1. Verifikasi integritas penuh (SHA-256 + SQLite integrity_check)
+/// 2. Buat snapshot pengaman `before_restore_*.zip`
+/// 3. Restore atomic lewat SQLite Online Backup API & sync media
+pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifest> {
+    // 1. Verifikasi dulu sebelum menyentuh data aktif
+    let manifest = verify_backup(zip_path)?;
+
+    // 2. Snapshot pengaman sebelum restore
+    let backups_dir = db.backups_dir();
+    write_backup_with_prefix(
+        db,
+        &backups_dir,
+        "before_restore",
+        "Snapshot otomatis sebelum restore",
+        false,
+    )?;
+
+    // 3. Ekstrak database.db & media/ ke staging sementara
+    let tmp_db = make_temp_file_path("tokoloka_restore", "db");
+    let stage_media = std::env::temp_dir().join(format!("tokoloka_media_stage_{}", Uuid::new_v4()));
+    let extract_res = (|| -> AppResult<()> {
+        let file = File::open(zip_path)?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| AppError::Validation(format!("Gagal membuka arsip backup: {e}")))?;
+
+        let mut db_entry = archive.by_name("database.db").map_err(|_| {
+            AppError::Validation("Berkas database.db tidak ditemukan di arsip backup.".to_string())
+        })?;
+        let mut out = File::create(&tmp_db)?;
+        std::io::copy(&mut db_entry, &mut out)?;
+        drop(out);
+        drop(db_entry);
+
+        fs::create_dir_all(&stage_media)?;
+        for idx in 0..archive.len() {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|e| AppError::Io(e.to_string()))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().replace('\\', "/");
+            if let Some(rel_str) = name.strip_prefix("media/") {
+                let rel_clean = sanitize_zip_entry_path(rel_str)?;
+                let target = stage_media.join(rel_clean);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut f = File::create(&target)?;
+                std::io::copy(&mut entry, &mut f)?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_file(&tmp_db);
+        let _ = fs::remove_dir_all(&stage_media);
+        return Err(err);
+    }
+
+    // 4. Restore ke koneksi aktif memakai SQLite Online Backup API (aman untuk WAL & Windows lock)
+    let restore_db_res = db.with_conn_mut(|dst_conn| {
+        let src_conn = Connection::open_with_flags(&tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        {
+            let backup = Backup::new(&src_conn, dst_conn).map_err(|e| {
+                AppError::Database(format!("Gagal memulai pemulihan database: {e}"))
+            })?;
+            backup
+                .run_to_completion(100, Duration::from_millis(10), None)
+                .map_err(|e| AppError::Database(format!("Pemulihan database gagal: {e}")))?;
+        }
+        run_migrations(dst_conn)?;
+        let _ =
+            dst_conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    });
+
+    let _ = fs::remove_file(&tmp_db);
+    if let Err(err) = restore_db_res {
+        let _ = fs::remove_dir_all(&stage_media);
+        return Err(err);
+    }
+
+    // 5. Ganti folder media secara aman
+    let media_dir = db.media_dir();
+    fs::create_dir_all(&media_dir)?;
+    for sub in ["products", "store"] {
+        let target_sub = media_dir.join(sub);
+        if target_sub.exists() {
+            let _ = fs::remove_dir_all(&target_sub);
+        }
+        fs::create_dir_all(&target_sub)?;
+    }
+    for entry in WalkDir::new(&stage_media) {
+        let entry = entry.map_err(|e| AppError::Io(e.to_string()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&stage_media) else {
+            continue;
+        };
+        let dst = media_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(entry.path(), &dst)?;
+    }
+    let _ = fs::remove_dir_all(&stage_media);
+
+    Ok(manifest)
+}
+
+/// Menampilkan daftar arsip backup `.zip` di folder `<data_dir>/backups/` (terbaru di atas).
+pub fn list_backups(data_dir: &Path) -> AppResult<Vec<BackupInfo>> {
+    let dir = data_dir.join("backups");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    for entry in fs::read_dir(&dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !file_name.to_lowercase().ends_with(".zip") {
+            continue;
+        }
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let (created_at, note) =
+            read_manifest_meta(&path).unwrap_or_else(|| (String::new(), String::new()));
+        let sha256 = sha256_file(&path).ok();
+        let is_auto = file_name.starts_with("tokoloka_auto_");
+
+        items.push(BackupInfo {
+            file_name,
+            file_path: path.to_string_lossy().to_string(),
+            size_bytes,
+            created_at,
+            note,
+            is_auto,
+            sha256,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    Ok(items)
+}
+
+fn read_manifest_meta(zip_path: &Path) -> Option<(String, String)> {
+    let file = File::open(zip_path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let mut mf = archive.by_name("manifest.json").ok()?;
+    let mut buf = Vec::new();
+    mf.read_to_end(&mut buf).ok()?;
+    let parsed: BackupManifest = serde_json::from_slice(&buf).ok()?;
+    Some((parsed.created_at, parsed.note))
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn backup_verify_and_restore_roundtrip() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_at_dir(tmp.path()).expect("open db");
+
+        // Seed data & sample media
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO categories (id, name) VALUES ('c1', 'Sembako')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO products (id, sku, name, category_id, base_unit, sell_price, stock_qty)
+                 VALUES ('p1', 'SKU-1', 'Beras Awal', 'c1', 'Zak', 70000, 10)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+        let sample_media = db.media_dir().join("products").join("abc.webp");
+        fs::create_dir_all(sample_media.parent().unwrap()).expect("mkdir");
+        fs::write(&sample_media, b"fake-webp-bytes").expect("write media");
+
+        // Create backup
+        let info = create_backup(&db, None, "Backup sebelum perubahan", false).expect("backup");
+        assert!(info.size_bytes > 0);
+        assert!(info.sha256.is_some());
+        let zip_path = PathBuf::from(&info.file_path);
+
+        // Verify backup
+        let manifest = verify_backup(&zip_path).expect("verify");
+        assert_eq!(manifest.row_counts.get("products"), Some(&1));
+        assert!(manifest.files.contains_key("database.db"));
+        assert!(manifest.files.contains_key("media/products/abc.webp"));
+
+        // Mutate live DB & delete media
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE products SET name = 'Beras Diubah', stock_qty = 0 WHERE id = 'p1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("mutate");
+        fs::remove_file(&sample_media).expect("rm media");
+
+        // Restore backup
+        let restored = restore_backup(&db, &zip_path).expect("restore");
+        assert_eq!(restored.note, "Backup sebelum perubahan");
+
+        let (name, qty): (String, f64) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT name, stock_qty FROM products WHERE id = 'p1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("query restored");
+        assert_eq!(name, "Beras Awal");
+        assert!((qty - 10.0).abs() < 1e-6);
+        assert!(sample_media.exists());
+
+        // Safety snapshot before_restore_*.zip created
+        let listed = list_backups(tmp.path()).expect("list");
+        assert!(listed
+            .iter()
+            .any(|b| b.file_name.starts_with("before_restore_")));
+    }
+
+    #[test]
+    fn verify_rejects_tampered_backup() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_at_dir(tmp.path()).expect("open db");
+        let info = create_backup(&db, None, "Test", false).expect("backup");
+        let bad_zip = tmp.path().join("bad.zip");
+        fs::write(&bad_zip, b"corrupted zip bytes").expect("write bad");
+        assert!(verify_backup(&bad_zip).is_err());
+
+        // Valid zip exists in list
+        let list = list_backups(tmp.path()).expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].file_name, info.file_name);
+    }
+
+    #[test]
+    fn auto_backup_runs_once_per_day_and_rotates() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_at_dir(tmp.path()).expect("open db");
+
+        // Seed 3 fake old auto backups
+        for i in 1..=3 {
+            let p = db
+                .backups_dir()
+                .join(format!("tokoloka_auto_2025010{i}_000000.zip"));
+            fs::write(&p, b"old").expect("seed old");
+        }
+
+        let created = auto_backup_rotate(&db, 2).expect("auto 1");
+        assert!(created.is_some());
+
+        // Running again on same day returns None
+        let skipped = auto_backup_rotate(&db, 2).expect("auto 2");
+        assert!(skipped.is_none());
+
+        let autos: Vec<_> = list_backups(tmp.path())
+            .expect("list")
+            .into_iter()
+            .filter(|b| b.file_name.starts_with("tokoloka_auto_"))
+            .collect();
+        assert_eq!(autos.len(), 2);
+    }
+}

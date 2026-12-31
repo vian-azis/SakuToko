@@ -1,0 +1,45 @@
+[package]
+name = "tokoloka-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local WiFi Companion HTTP + WebSocket server & standalone runner for TokoLoka"
+
+[lib]
+name = "tokoloka_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tokoloka-server"
+path = "src/main.rs"
+
+[dependencies]
+tokoloka-core = { path = "../tokoloka-core" }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors", "compression-gzip", "compression-br", "trace"] }
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+parking_lot.workspace = true
+rand = "0.8"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+local-ip-address = "0.6"
+mime_guess = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }

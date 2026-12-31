@@ -1,0 +1,39 @@
+# Rust / Cargo / Tauri
+target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+src-tauri/target/
+src-tauri/gen/
+
+# Node / Frontend
+node_modules/
+dist/
+web/dist/
+web/.vite/
+.pnpm-store/
+
+# Runtime data, SQLite, media & backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+media/
+backups/
+portable.flag
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/*
+!.vscode/extensions.json
+.idea/

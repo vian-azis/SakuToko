@@ -1,0 +1,1044 @@
+import { useEffect, useRef } from 'react';
+import { useAppStore } from './store';
+import type {
+  AuditFilter,
+  AuditLog,
+  BackupInfo,
+  BackupManifest,
+  BarcodeLabelConfig,
+  BarcodeLabelItem,
+  BarcodeLookupResult,
+  CashEntry,
+  CashEntryFilter,
+  CashierShift,
+  Category,
+  CheckoutRequest,
+  CloseShiftRequest,
+  CreateCashEntryRequest,
+  CreateDebtPaymentRequest,
+  CreateOpnameRequest,
+  CreatePurchaseRequest,
+  CreateSaleReturnRequest,
+  CreateUserRequest,
+  Customer,
+  DashboardSummary,
+  DebtPayment,
+  DebtSummaryReport,
+  ExportKind,
+  HoldSaleRequest,
+  ImportCommitRequest,
+  ImportCommitResult,
+  ImportPreview,
+  InventoryValuationReport,
+  LoginPasswordRequest,
+  LoginPinRequest,
+  LoginResponse,
+  ManualStockAdjustRequest,
+  MediaSaveResult,
+  OnboardingRequest,
+  OnboardingStatus,
+  OpenShiftRequest,
+  PairExchangeResponse,
+  PairedDevice,
+  PairingCodeResponse,
+  PagedResult,
+  Product,
+  ProductDetail,
+  ProductFilter,
+  ProfitLossReport,
+  Purchase,
+  PurchaseDetail,
+  RealtimeEvent,
+  ReportFilter,
+  Sale,
+  SaleDetail,
+  SaleFilter,
+  SaleReturn,
+  SaleReturnDetail,
+  SalesSummaryReport,
+  StockMovement,
+  StockMovementFilter,
+  StockOpname,
+  StockOpnameDetail,
+  StorageStats,
+  StoreProfile,
+  Supplier,
+  TemplateKind,
+  UpdateStoreProfileRequest,
+  UpdateUserRequest,
+  UpsertCategoryRequest,
+  UpsertCustomerRequest,
+  UpsertOpnameCountRequest,
+  UpsertProductRequest,
+  UpsertSupplierRequest,
+  User,
+  UserRole,
+  VoidSaleRequest,
+  WifiPermission,
+  WifiServerStatus,
+} from '../types';
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status = 500, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isTauri(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(window.__TAURI_INTERNALS__?.invoke || window.__TAURI__?.core?.invoke);
+}
+
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const invokeFn = window.__TAURI_INTERNALS__?.invoke ?? window.__TAURI__?.core?.invoke;
+  if (!invokeFn) {
+    throw new ApiError('Runtime desktop Tauri tidak tersedia.', 500);
+  }
+  try {
+    return await invokeFn<T>(cmd, args);
+  } catch (err) {
+    const msg =
+      typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : 'Terjadi kesalahan pada aplikasi desktop.';
+    throw new ApiError(msg, 500);
+  }
+}
+
+function getApiBase(): string {
+  if (typeof window === 'undefined') return '';
+  if (isTauri()) return 'http://127.0.0.1:8787';
+  return '';
+}
+
+function getActiveToken(preferDeviceToken = false): string | null {
+  const state = useAppStore.getState();
+  if (preferDeviceToken) return state.deviceToken ?? state.token;
+  return state.token ?? state.deviceToken;
+}
+
+function buildQuery(params?: object): string {
+  if (!params) return '';
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(params as Record<string, unknown>)) {
+    if (v === undefined || v === null || v === '') continue;
+    search.set(k, String(v));
+  }
+  const str = search.toString();
+  return str ? `?${str}` : '';
+}
+
+interface HttpOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  body?: unknown;
+  query?: object;
+  headers?: Record<string, string>;
+  preferDeviceToken?: boolean;
+  skipAuth?: boolean;
+  tauriCmd?: string;
+  tauriArgs?: Record<string, unknown>;
+  rawText?: boolean;
+  blob?: boolean;
+}
+
+async function request<T>(path: string, opts: HttpOptions = {}): Promise<T> {
+  if (isTauri() && opts.tauriCmd) {
+    return tauriInvoke<T>(opts.tauriCmd, opts.tauriArgs ?? {});
+  }
+
+  const method = opts.method ?? 'GET';
+  const url = `${getApiBase()}${path}${buildQuery(opts.query)}`;
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+
+  if (!opts.skipAuth) {
+    const token = getActiveToken(opts.preferDeviceToken);
+    if (token) headers.Authorization = `Bearer ${token}`;
+  }
+
+  let body: BodyInit | undefined;
+  if (opts.body instanceof FormData) {
+    body = opts.body;
+  } else if (opts.body instanceof Blob || opts.body instanceof ArrayBuffer || typeof opts.body === 'string') {
+    body = opts.body;
+  } else if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(opts.body);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(url, { method, headers, body });
+  } catch {
+    throw new ApiError(
+      'Tidak dapat terhubung ke server TokoLoka. Pastikan aplikasi/server lokal sedang berjalan.',
+      0,
+      'NETWORK_ERROR',
+    );
+  }
+
+  if (!res.ok) {
+    let message = `Permintaan gagal (${res.status}).`;
+    let code: string | undefined;
+    try {
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const json = (await res.json()) as { error?: string; message?: string; code?: string };
+        if (json?.message) message = json.message;
+        else if (json?.error) message = json.error;
+        code = json?.code;
+      } else {
+        const text = await res.text();
+        if (text.trim()) message = text.trim().slice(0, 280);
+      }
+    } catch {
+      // Keep default message
+    }
+    throw new ApiError(message, res.status, code);
+  }
+
+  if (opts.blob) return (await res.blob()) as unknown as T;
+  if (opts.rawText) return (await res.text()) as unknown as T;
+  if (res.status === 204) return undefined as unknown as T;
+
+  const text = await res.text();
+  if (!text) return undefined as unknown as T;
+  return JSON.parse(text) as T;
+}
+
+export function resolveMediaUrl(path: string | null | undefined): string | null {
+  if (!path) return null;
+  if (/^(https?:|data:|blob:)/.test(path)) return path;
+  if (path.startsWith('/api/media/') || path.startsWith('/media/')) return `${getApiBase()}${path}`;
+  if (path.startsWith('/')) return `${getApiBase()}${path}`;
+  return `${getApiBase()}/api/media/${path}`;
+}
+
+export function downloadBlob(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function printHtmlDocument(html: string, mode: '58mm' | '80mm' | 'a4' | 'labels' = '80mm'): void {
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(iframe);
+
+  const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
+  if (!doc) {
+    iframe.remove();
+    return;
+  }
+  doc.open();
+  doc.write(html);
+  doc.close();
+  doc.body.classList.add(
+    mode === '58mm'
+      ? 'print-thermal-58'
+      : mode === '80mm'
+        ? 'print-thermal-80'
+        : mode === 'labels'
+          ? 'print-labels'
+          : 'print-a4',
+  );
+
+  setTimeout(() => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } finally {
+      setTimeout(() => iframe.remove(), 1200);
+    }
+  }, 220);
+}
+
+export const api = {
+  health: () =>
+    request<{ ok: boolean; version?: string; store_name?: string; initialized?: boolean }>('/api/health', {
+      skipAuth: true,
+      tauriCmd: 'health_check',
+    }),
+
+  // Onboarding
+  onboarding: {
+    status: () =>
+      request<OnboardingStatus>('/api/onboarding/status', {
+        skipAuth: true,
+        tauriCmd: 'onboarding_status',
+      }),
+    setup: (data: OnboardingRequest) =>
+      request<LoginResponse>('/api/onboarding/complete', {
+        method: 'POST',
+        body: data,
+        skipAuth: true,
+        tauriCmd: 'complete_onboarding',
+        tauriArgs: { req: data },
+      }),
+    seedDemo: () =>
+      request<Record<string, unknown>>('/api/store/seed-demo', {
+        method: 'POST',
+        tauriCmd: 'seed_demo_data',
+      }),
+  },
+
+  // Auth
+  auth: {
+    loginPassword: (data: LoginPasswordRequest) =>
+      request<LoginResponse>('/api/auth/login', {
+        method: 'POST',
+        body: data,
+        skipAuth: true,
+        tauriCmd: 'login_password',
+        tauriArgs: { req: data },
+      }),
+    loginPin: (data: LoginPinRequest) =>
+      request<LoginResponse>('/api/auth/pin', {
+        method: 'POST',
+        body: data,
+        skipAuth: true,
+        tauriCmd: 'login_pin',
+        tauriArgs: { req: data },
+      }),
+    logout: () =>
+      request<{ ok: boolean }>('/api/auth/logout', {
+        method: 'POST',
+        tauriCmd: 'logout',
+      }),
+    me: () =>
+      request<User>('/api/auth/me', {
+        tauriCmd: 'get_current_user',
+      }),
+    verifySupervisorPin: (pin: string) =>
+      request<{ valid: boolean; user: User | null }>('/api/auth/verify-pin', {
+        method: 'POST',
+        body: { pin },
+        tauriCmd: 'verify_supervisor_pin',
+        tauriArgs: { pin },
+      }),
+  },
+
+  // Store Profile & Settings
+  store: {
+    get: () =>
+      request<StoreProfile>('/api/store', {
+        tauriCmd: 'get_store_profile',
+      }),
+    update: (data: UpdateStoreProfileRequest) =>
+      request<StoreProfile>('/api/store', {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_store_profile',
+        tauriArgs: { req: data },
+      }),
+    uploadLogo: (file: File) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      return request<MediaSaveResult>('/api/store/logo', {
+        method: 'POST',
+        body: fd,
+      });
+    },
+    seedDemo: () =>
+      request<Record<string, unknown>>('/api/store/seed-demo', {
+        method: 'POST',
+        tauriCmd: 'seed_demo_data',
+      }),
+  },
+
+  // Users & Audit Logs
+  users: {
+    list: () =>
+      request<User[]>('/api/users', {
+        tauriCmd: 'list_users',
+      }),
+    get: (id: string) =>
+      request<User>(`/api/users/${id}`, {
+        tauriCmd: 'get_user',
+        tauriArgs: { id },
+      }),
+    create: (data: CreateUserRequest) =>
+      request<User>('/api/users', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_user',
+        tauriArgs: { req: data },
+      }),
+    update: (id: string, data: UpdateUserRequest) =>
+      request<User>(`/api/users/${id}`, {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_user',
+        tauriArgs: { id, req: data },
+      }),
+  },
+  audit: {
+    list: (filter?: AuditFilter) =>
+      request<PagedResult<AuditLog>>('/api/audit', {
+        query: filter,
+        tauriCmd: 'list_audit_logs',
+        tauriArgs: { filter },
+      }),
+  },
+
+  // Categories, Suppliers, Customers
+  categories: {
+    list: (includeInactive = false) =>
+      request<Category[]>('/api/categories', {
+        query: includeInactive ? { include_inactive: true } : undefined,
+        tauriCmd: 'list_categories',
+        tauriArgs: { includeInactive },
+      }),
+    create: (data: UpsertCategoryRequest) =>
+      request<Category>('/api/categories', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_category',
+        tauriArgs: { req: data },
+      }),
+    update: (id: string, data: UpsertCategoryRequest) =>
+      request<Category>(`/api/categories/${id}`, {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_category',
+        tauriArgs: { id, req: data },
+      }),
+    remove: (id: string) =>
+      request<{ ok: boolean }>(`/api/categories/${id}`, {
+        method: 'DELETE',
+        tauriCmd: 'delete_category',
+        tauriArgs: { id },
+      }),
+  },
+  suppliers: {
+    list: (search?: string, includeInactive = false) =>
+      request<Supplier[]>('/api/suppliers', {
+        query: { search, include_inactive: includeInactive || undefined },
+        tauriCmd: 'list_suppliers',
+        tauriArgs: { search, includeInactive },
+      }),
+    get: (id: string) =>
+      request<Supplier>(`/api/suppliers/${id}`, {
+        tauriCmd: 'get_supplier',
+        tauriArgs: { id },
+      }),
+    create: (data: UpsertSupplierRequest) =>
+      request<Supplier>('/api/suppliers', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_supplier',
+        tauriArgs: { req: data },
+      }),
+    update: (id: string, data: UpsertSupplierRequest) =>
+      request<Supplier>(`/api/suppliers/${id}`, {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_supplier',
+        tauriArgs: { id, req: data },
+      }),
+  },
+  customers: {
+    list: (search?: string, includeInactive = false) =>
+      request<Customer[]>('/api/customers', {
+        query: { search, include_inactive: includeInactive || undefined },
+        tauriCmd: 'list_customers',
+        tauriArgs: { search, includeInactive },
+      }),
+    get: (id: string) =>
+      request<Customer>(`/api/customers/${id}`, {
+        tauriCmd: 'get_customer',
+        tauriArgs: { id },
+      }),
+    create: (data: UpsertCustomerRequest) =>
+      request<Customer>('/api/customers', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_customer',
+        tauriArgs: { req: data },
+      }),
+    update: (id: string, data: UpsertCustomerRequest) =>
+      request<Customer>(`/api/customers/${id}`, {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_customer',
+        tauriArgs: { id, req: data },
+      }),
+  },
+
+  // Products & Media
+  products: {
+    list: (filter?: ProductFilter) =>
+      request<PagedResult<Product>>('/api/products', {
+        query: filter,
+        tauriCmd: 'list_products',
+        tauriArgs: { filter },
+      }),
+    get: (id: string) =>
+      request<ProductDetail>(`/api/products/${id}`, {
+        tauriCmd: 'get_product_detail',
+        tauriArgs: { id },
+      }),
+    lookupBarcode: (barcode: string, preferDeviceToken = false) =>
+      request<BarcodeLookupResult>(`/api/products/barcode/${encodeURIComponent(barcode)}`, {
+        preferDeviceToken,
+        tauriCmd: 'lookup_by_barcode',
+        tauriArgs: { code: barcode },
+      }),
+    create: (data: UpsertProductRequest) =>
+      request<ProductDetail>('/api/products', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_product',
+        tauriArgs: { req: data },
+      }),
+    update: (id: string, data: UpsertProductRequest) =>
+      request<ProductDetail>(`/api/products/${id}`, {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_product',
+        tauriArgs: { id, req: data },
+      }),
+    remove: (id: string) =>
+      request<{ ok: boolean }>(`/api/products/${id}`, {
+        method: 'DELETE',
+        tauriCmd: 'delete_product',
+        tauriArgs: { id },
+      }),
+    generateSku: (prefix = 'TL') =>
+      request<{ sku: string }>('/api/products/generate-sku', {
+        query: { prefix },
+        tauriCmd: 'generate_sku',
+        tauriArgs: { prefix },
+      }),
+    generateEan13: () =>
+      request<{ barcode: string }>('/api/products/generate-ean13', {
+        tauriCmd: 'generate_ean13',
+      }),
+    uploadImage: (file: File) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      return request<MediaSaveResult>('/api/media/product', {
+        method: 'POST',
+        body: fd,
+      });
+    },
+    cleanupMedia: () =>
+      request<{ deleted: number }>('/api/media/cleanup', {
+        method: 'POST',
+      }),
+    barcodeSvg: (code: string) =>
+      request<string>(`/api/barcode-svg/${encodeURIComponent(code)}`, {
+        rawText: true,
+      }),
+  },
+
+  // Cashier Shifts
+  shifts: {
+    active: () =>
+      request<CashierShift | null>('/api/shifts/active', {
+        tauriCmd: 'get_active_shift',
+      }),
+    list: (params?: { page?: number; page_size?: number }) =>
+      request<PagedResult<CashierShift>>('/api/shifts', {
+        query: params,
+        tauriCmd: 'list_shifts',
+        tauriArgs: { filter: params },
+      }),
+    open: (data: OpenShiftRequest) =>
+      request<CashierShift>('/api/shifts/open', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'open_shift',
+        tauriArgs: { req: data },
+      }),
+    close: (shiftId: string, data: CloseShiftRequest) =>
+      request<CashierShift>(`/api/shifts/${shiftId}/close`, {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'close_shift',
+        tauriArgs: { shiftId, req: data },
+      }),
+  },
+
+  // Sales / POS
+  sales: {
+    list: (filter?: SaleFilter) =>
+      request<PagedResult<Sale>>('/api/sales', {
+        query: filter,
+        tauriCmd: 'list_sales',
+        tauriArgs: { filter },
+      }),
+    get: (id: string) =>
+      request<SaleDetail>(`/api/sales/${id}`, {
+        tauriCmd: 'get_sale_detail',
+        tauriArgs: { id },
+      }),
+    checkout: (data: CheckoutRequest, preferDeviceToken = false) =>
+      request<SaleDetail>('/api/sales/checkout', {
+        method: 'POST',
+        body: data,
+        preferDeviceToken,
+        tauriCmd: 'checkout',
+        tauriArgs: { req: data },
+      }),
+    hold: (data: HoldSaleRequest) =>
+      request<SaleDetail>('/api/sales/hold', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'hold_sale',
+        tauriArgs: { req: data },
+      }),
+    listHolds: () =>
+      request<Sale[]>('/api/sales/held', {
+        tauriCmd: 'list_held_sales',
+      }),
+    deleteHold: (id: string) =>
+      request<{ ok: boolean }>(`/api/sales/held/${id}`, {
+        method: 'DELETE',
+        tauriCmd: 'delete_held_sale',
+        tauriArgs: { id },
+      }),
+    void: (id: string, data: VoidSaleRequest) =>
+      request<SaleDetail>(`/api/sales/${id}/void`, {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'void_sale',
+        tauriArgs: { saleId: id, req: data },
+      }),
+    createReturn: (data: CreateSaleReturnRequest) =>
+      request<SaleReturnDetail>('/api/sales/returns', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_sale_return',
+        tauriArgs: { req: data },
+      }),
+    listReturns: (saleId: string) =>
+      request<SaleReturn[]>(`/api/sales/${saleId}/returns`, {
+        tauriCmd: 'list_sale_returns',
+        tauriArgs: { saleId },
+      }),
+  },
+
+  // Purchases
+  purchases: {
+    list: (params?: { date_from?: string; date_to?: string; supplier_id?: string; page?: number; page_size?: number }) =>
+      request<PagedResult<Purchase>>('/api/purchases', {
+        query: params,
+        tauriCmd: 'list_purchases',
+        tauriArgs: params,
+      }),
+    get: (id: string) =>
+      request<PurchaseDetail>(`/api/purchases/${id}`, {
+        tauriCmd: 'get_purchase_detail',
+        tauriArgs: { id },
+      }),
+    create: (data: CreatePurchaseRequest) =>
+      request<PurchaseDetail>('/api/purchases', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_purchase',
+        tauriArgs: { req: data },
+      }),
+  },
+
+  // Inventory & Stock Opname
+  inventory: {
+    movements: (filter?: StockMovementFilter) =>
+      request<PagedResult<StockMovement>>('/api/stock-movements', {
+        query: filter,
+        tauriCmd: 'list_stock_movements',
+        tauriArgs: { filter },
+      }),
+    adjust: (data: ManualStockAdjustRequest) =>
+      request<Product>('/api/stock-movements/adjust', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'adjust_stock',
+        tauriArgs: { req: data },
+      }),
+    listOpnames: (status?: string) =>
+      request<StockOpname[]>('/api/opname', {
+        query: status ? { status } : undefined,
+        tauriCmd: 'list_opnames',
+        tauriArgs: { status },
+      }),
+    getOpname: (id: string) =>
+      request<StockOpnameDetail>(`/api/opname/${id}`, {
+        tauriCmd: 'get_opname_detail',
+        tauriArgs: { id },
+      }),
+    createOpname: (data: CreateOpnameRequest) =>
+      request<StockOpnameDetail>('/api/opname', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_opname',
+        tauriArgs: { req: data },
+      }),
+    upsertOpnameCount: (opnameId: string, data: UpsertOpnameCountRequest, preferDeviceToken = false) =>
+      request<StockOpnameDetail>(`/api/opname/${opnameId}/count`, {
+        method: 'POST',
+        body: data,
+        preferDeviceToken,
+        tauriCmd: 'upsert_opname_count',
+        tauriArgs: { opnameId, req: data },
+      }),
+    finalizeOpname: (opnameId: string) =>
+      request<StockOpnameDetail>(`/api/opname/${opnameId}/finalize`, {
+        method: 'POST',
+        tauriCmd: 'finalize_opname',
+        tauriArgs: { opnameId },
+      }),
+    cancelOpname: (opnameId: string) =>
+      request<StockOpnameDetail>(`/api/opname/${opnameId}/cancel`, {
+        method: 'POST',
+        tauriCmd: 'cancel_opname',
+        tauriArgs: { opnameId },
+      }),
+  },
+
+  // Debt Payments & Cash Entries
+  debts: {
+    listPayments: (params?: { party_type?: string; party_id?: string; page?: number; page_size?: number }) =>
+      request<PagedResult<DebtPayment>>('/api/debt-payments', {
+        query: params,
+        tauriCmd: 'list_debt_payments',
+        tauriArgs: params,
+      }),
+    pay: (data: CreateDebtPaymentRequest) =>
+      request<DebtPayment>('/api/debt-payments', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_debt_payment',
+        tauriArgs: { req: data },
+      }),
+  },
+  cashEntries: {
+    list: (filter?: CashEntryFilter) =>
+      request<PagedResult<CashEntry>>('/api/cash-entries', {
+        query: filter,
+        tauriCmd: 'list_cash_entries',
+        tauriArgs: { filter },
+      }),
+    create: (data: CreateCashEntryRequest) =>
+      request<CashEntry>('/api/cash-entries', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_cash_entry',
+        tauriArgs: { req: data },
+      }),
+    remove: (id: string) =>
+      request<{ ok: boolean }>(`/api/cash-entries/${id}`, {
+        method: 'DELETE',
+        tauriCmd: 'delete_cash_entry',
+        tauriArgs: { id },
+      }),
+  },
+
+  // Reports
+  reports: {
+    dashboard: (filter?: ReportFilter) =>
+      request<DashboardSummary>('/api/reports/dashboard', {
+        query: filter,
+        tauriCmd: 'dashboard_summary',
+        tauriArgs: { filter },
+      }),
+    profitLoss: (filter?: ReportFilter) =>
+      request<ProfitLossReport>('/api/reports/profit-loss', {
+        query: filter,
+        tauriCmd: 'profit_loss_report',
+        tauriArgs: { filter },
+      }),
+    salesSummary: (filter?: ReportFilter) =>
+      request<SalesSummaryReport>('/api/reports/sales-summary', {
+        query: filter,
+        tauriCmd: 'sales_summary_report',
+        tauriArgs: { filter },
+      }),
+    inventoryValuation: () =>
+      request<InventoryValuationReport>('/api/reports/inventory-valuation', {
+        tauriCmd: 'inventory_valuation_report',
+      }),
+    debtSummary: () =>
+      request<DebtSummaryReport>('/api/reports/debts', {
+        tauriCmd: 'debt_summary_report',
+      }),
+  },
+
+  // Excel Import / Export
+  excel: {
+    downloadTemplate: (kind: TemplateKind) =>
+      request<Blob>(`/api/excel/template/${kind}`, {
+        blob: true,
+      }),
+    previewImport: (kind: TemplateKind, file: File) => {
+      const fd = new FormData();
+      fd.append('kind', kind);
+      fd.append('file', file);
+      return request<ImportPreview>('/api/excel/preview', {
+        method: 'POST',
+        body: fd,
+      });
+    },
+    commitImport: (data: ImportCommitRequest) =>
+      request<ImportCommitResult>('/api/excel/commit', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'commit_import',
+        tauriArgs: { req: data },
+      }),
+    exportExcel: (kind: ExportKind, filter?: ReportFilter) =>
+      request<Blob>(`/api/excel/export/${kind}`, {
+        query: filter,
+        blob: true,
+      }),
+  },
+
+  // Printer & Receipts
+  printer: {
+    receiptHtml: (saleId: string, paperWidth?: '58mm' | '80mm') =>
+      request<string>(`/api/printer/receipt-html/${saleId}`, {
+        query: paperWidth ? { width: paperWidth } : undefined,
+        rawText: true,
+      }),
+    invoiceA4Html: (saleId: string) =>
+      request<string>(`/api/printer/invoice-html/${saleId}`, {
+        rawText: true,
+      }),
+    labelsHtml: (items: BarcodeLabelItem[], config?: BarcodeLabelConfig) =>
+      request<string>('/api/printer/labels-html', {
+        method: 'POST',
+        body: { items, config },
+        rawText: true,
+      }),
+    getEscposBytes: (saleId: string) =>
+      request<Blob>(`/api/printer/escpos/${saleId}`, {
+        blob: true,
+      }),
+    printEscpos: (saleId: string, openDrawer = false) =>
+      request<{ ok: boolean; bytes_len?: number; message?: string }>(`/api/printer/escpos/${saleId}`, {
+        method: 'GET',
+        query: openDrawer ? { open_drawer: true } : undefined,
+        tauriCmd: 'print_sale_escpos',
+        tauriArgs: { saleId, openDrawer },
+      }),
+  },
+
+  // Backups & Storage
+  backups: {
+    storageStats: () =>
+      request<StorageStats>('/api/backups/stats', {
+        tauriCmd: 'get_storage_stats',
+      }),
+    list: () =>
+      request<BackupInfo[]>('/api/backups', {
+        tauriCmd: 'list_backups',
+      }),
+    create: (note = 'Backup manual') =>
+      request<BackupInfo>('/api/backups', {
+        method: 'POST',
+        body: { note },
+        tauriCmd: 'create_backup',
+        tauriArgs: { note },
+      }),
+    verify: (fileName: string) =>
+      request<BackupManifest>('/api/backups/verify', {
+        method: 'POST',
+        body: { file_name: fileName },
+        tauriCmd: 'verify_backup',
+        tauriArgs: { fileName },
+      }),
+    restore: (fileName: string) =>
+      request<BackupManifest>('/api/backups/restore', {
+        method: 'POST',
+        body: { file_name: fileName },
+        tauriCmd: 'restore_backup',
+        tauriArgs: { fileName },
+      }),
+    download: (fileName: string) =>
+      request<Blob>(`/api/backups/download/${encodeURIComponent(fileName)}`, {
+        blob: true,
+      }),
+  },
+
+  // Local WiFi Companion Hub
+  wifi: {
+    status: () =>
+      request<WifiServerStatus>('/api/wifi/status', {
+        tauriCmd: 'wifi_status',
+      }),
+    start: (port?: number) =>
+      request<WifiServerStatus>('/api/wifi/start', {
+        method: 'POST',
+        body: port ? { port } : {},
+        tauriCmd: 'wifi_start',
+        tauriArgs: { port },
+      }),
+    stop: () =>
+      request<WifiServerStatus>('/api/wifi/stop', {
+        method: 'POST',
+        tauriCmd: 'wifi_stop',
+      }),
+    createPairing: (data: {
+      role: UserRole;
+      permissions: WifiPermission[];
+      ttl_secs?: number;
+      selected_ip?: string;
+    }) =>
+      request<PairingCodeResponse>('/api/wifi/pairing-code', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'wifi_create_pairing',
+        tauriArgs: { req: data },
+      }),
+    listDevices: () =>
+      request<PairedDevice[]>('/api/wifi/devices', {
+        tauriCmd: 'wifi_list_devices',
+      }),
+    revokeDevice: (id: string) =>
+      request<{ ok: boolean }>(`/api/wifi/devices/${id}`, {
+        method: 'DELETE',
+        tauriCmd: 'wifi_revoke_device',
+        tauriArgs: { id },
+      }),
+    scanBarcode: (
+      data: { barcode: string; mode?: 'pos' | 'lookup' | 'opname' },
+      preferDeviceToken = true,
+    ) =>
+      request<{ ok: boolean; product?: ProductDetail | null }>('/api/wifi/scan', {
+        method: 'POST',
+        body: data,
+        preferDeviceToken,
+      }),
+  },
+
+  // Mobile Companion Endpoints (phone over WiFi)
+  mobile: {
+    exchangePairing: (data: { pairing_code: string; device_name: string }) =>
+      request<PairExchangeResponse>('/api/wifi/pair', {
+        method: 'POST',
+        body: data,
+        skipAuth: true,
+      }),
+    scanBarcode: (data: { barcode: string; mode?: 'pos' | 'lookup' | 'opname' }) =>
+      request<{ ok: boolean; product?: ProductDetail | null }>('/api/wifi/scan', {
+        method: 'POST',
+        body: data,
+        preferDeviceToken: true,
+      }),
+  },
+};
+
+export interface UseRealtimeOptions {
+  enabled?: boolean;
+  preferDeviceToken?: boolean;
+}
+
+export function useRealtimeEvents(
+  onEvent: (event: RealtimeEvent) => void,
+  options: UseRealtimeOptions = {},
+): void {
+  const { enabled = true, preferDeviceToken = false } = options;
+  const handlerRef = useRef(onEvent);
+  handlerRef.current = onEvent;
+
+  const token = useAppStore((s) =>
+    preferDeviceToken ? s.deviceToken ?? s.token : s.token ?? s.deviceToken,
+  );
+  const setWsConnected = useAppStore((s) => s.setWsConnected);
+
+  useEffect(() => {
+    if (!enabled || !token || typeof window === 'undefined') {
+      setWsConnected(false);
+      return;
+    }
+
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let attempts = 0;
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const host = isTauri() ? '127.0.0.1:8787' : window.location.host;
+      const url = `${proto}//${host}/ws?token=${encodeURIComponent(token)}`;
+
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+
+      ws.onopen = () => {
+        attempts = 0;
+        setWsConnected(true);
+        pingTimer = setInterval(() => {
+          if (ws?.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ event: 'ping' }));
+          }
+        }, 25000);
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as RealtimeEvent;
+          if (parsed?.event && parsed.event !== 'pong') {
+            handlerRef.current(parsed);
+          }
+        } catch {
+          // Ignore malformed ws frames
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (!disposed) scheduleReconnect();
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed) return;
+      attempts += 1;
+      const delay = Math.min(15000, 1000 * Math.pow(1.6, Math.min(attempts, 6)));
+      reconnectTimer = setTimeout(connect, delay);
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      setWsConnected(false);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pingTimer) clearInterval(pingTimer);
+      ws?.close();
+    };
+  }, [enabled, token, preferDeviceToken, setWsConnected]);
+}

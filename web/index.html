@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (function () {
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        var stored = null;
+        try {
+          stored = localStorage.getItem('tokoloka-theme');
+        } catch (e) {}
+        var scheme = stored === 'light' || stored === 'dark' ? stored : 'light dark';
+        if (meta) meta.setAttribute('content', scheme);
+        var isDark =
+          scheme === 'dark' ||
+          (scheme === 'light dark' &&
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', isDark);
+        document.documentElement.style.colorScheme = scheme;
+      })();
+    </script>
+    <meta name="theme-color" content="#0f766e" />
+    <meta name="description" content="TokoLoka — Aplikasi Kasir POS, Stok, Laporan, dan Pendamping WiFi Lokal untuk Toko Retail & UMKM Indonesia. 100% Offline, Cepat, Aman." />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="TokoLoka" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="apple-touch-icon" href="./icon-192.svg" />
+    <link rel="manifest" href="./manifest.json" />
+    <title>TokoLoka — Kasir POS & Manajemen Toko Offline</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

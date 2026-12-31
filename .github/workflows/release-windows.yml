@@ -1,0 +1,209 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Label versi untuk arsip manual (contoh: v0.1.0-rc1)"
+        required: false
+        default: "manual"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Portable ZIP
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> src-tauri/target"
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build Web Frontend (web/dist)
+        run: |
+          if (Test-Path "web/pnpm-lock.yaml") {
+            pnpm --dir web install --frozen-lockfile
+          } else {
+            pnpm --dir web install
+          }
+          pnpm --dir web exec tsc --noEmit
+          pnpm --dir web build
+
+      - name: Build TokoLoka Tauri v2 Windows NSIS Installer
+        working-directory: src-tauri
+        run: |
+          cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Package Installer, Portable Bundle, and SHA256SUMS
+        run: |
+          $outDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # 1. Locate NSIS installer (.exe)
+          $nsisSearch = @(
+            "target/x86_64-pc-windows-msvc/release/bundle/nsis",
+            "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          )
+          $installer = $null
+          foreach ($dir in $nsisSearch) {
+            if (Test-Path $dir) {
+              $found = Get-ChildItem -Path $dir -Filter "*setup*.exe" | Select-Object -First 1
+              if (-not $found) {
+                $found = Get-ChildItem -Path $dir -Filter "*.exe" | Select-Object -First 1
+              }
+              if ($found) { $installer = $found; break }
+            }
+          }
+          if (-not $installer) {
+            throw "Installer NSIS (.exe) tidak ditemukan setelah build Tauri!"
+          }
+          Copy-Item $installer.FullName (Join-Path $outDir "TokoLoka_Setup_x64.exe") -Force
+
+          # 2. Locate compiled application binary for Portable mode
+          $exeSearch = @(
+            "target/x86_64-pc-windows-msvc/release/tokoloka.exe",
+            "target/x86_64-pc-windows-msvc/release/TokoLoka.exe",
+            "src-tauri/target/x86_64-pc-windows-msvc/release/tokoloka.exe",
+            "src-tauri/target/x86_64-pc-windows-msvc/release/TokoLoka.exe"
+          )
+          $appExe = $null
+          foreach ($candidate in $exeSearch) {
+            if (Test-Path $candidate) { $appExe = Get-Item $candidate; break }
+          }
+          if (-not $appExe) {
+            throw "Binary tokoloka.exe tidak ditemukan untuk paket Portable!"
+          }
+
+          $portableStage = "portable-stage"
+          if (Test-Path $portableStage) { Remove-Item $portableStage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+
+          Copy-Item $appExe.FullName (Join-Path $portableStage "tokoloka.exe") -Force
+          New-Item -ItemType File -Force -Path (Join-Path $portableStage "portable.flag") | Out-Null
+          Copy-Item "web/dist" (Join-Path $portableStage "web-dist") -Recurse -Force
+
+          $readmePortable = @'
+          ========================================================
+                    TokoLoka POS - Mode Portable (Flashdisk)
+          ========================================================
+
+          Cara Menjalankan:
+          1. Ekstrak seluruh isi ZIP ini ke satu folder (misalnya di
+             Flashdisk D:\TokoLoka atau folder Desktop C:\TokoLoka).
+          2. Pastikan file portable.flag DAN folder web-dist\ TETAP
+             berada satu folder dengan tokoloka.exe. Jangan dihapus!
+          3. Klik dua kali tokoloka.exe untuk membuka aplikasi.
+
+          Penyimpanan Data:
+          - Selama portable.flag ada, seluruh database SQLite,
+            gambar produk WebP, dan backup otomatis disimpan di
+            subfolder ./data/ di sebelah tokoloka.exe.
+          - Folder web-dist\ dipakai server WiFi lokal agar HP dapat
+            membuka Scanner Barcode / Companion PWA tanpa internet.
+          - Cukup salin seluruh folder ini untuk pindah komputer!
+
+          Jika Muncul Peringatan Windows SmartScreen:
+          - Klik "More info" (Informasi selengkapnya)
+          - Lalu klik "Run anyway" (Tetap jalankan)
+          (Aplikasi rilis komunitas belum memakai sertifikat EV
+           berbayar. Anda dapat memverifikasi keaslian file lewat
+           SHA256SUMS.txt di halaman GitHub Releases.)
+
+          Catatan Keamanan & Backup:
+          - Selalu tutup aplikasi dan tunggu proses selesai sebelum
+            mencabut flashdisk.
+          - Gunakan fitur "Backup Sekarang" secara rutin dan simpan
+            salinan ke flashdisk lain atau penyimpanan cadangan.
+
+          Kebutuhan Sistem:
+          - Windows 10 / Windows 11 (64-bit)
+          - Microsoft Edge WebView2 Runtime (umumnya sudah terpasang
+            bawaan Windows 10/11 modern)
+          '@
+          Set-Content -Path (Join-Path $portableStage "README_PORTABLE.txt") -Value $readmePortable -Encoding UTF8
+
+          Compress-Archive -Path "$portableStage/*" -DestinationPath (Join-Path $outDir "TokoLoka_Portable_x64.zip") -CompressionLevel Optimal -Force
+
+          # 3. Generate SHA256SUMS.txt
+          $checksumLines = @()
+          foreach ($file in @("TokoLoka_Setup_x64.exe", "TokoLoka_Portable_x64.zip")) {
+            $full = Join-Path $outDir $file
+            $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLower()
+            $checksumLines += "$hash  $file"
+          }
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Value ($checksumLines -join "`n") -Encoding ASCII
+
+          Write-Host "=== Release artifacts ==="
+          Get-ChildItem $outDir | Select-Object Name, Length
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TokoLoka-Windows-x64
+          path: |
+            dist-release/TokoLoka_Setup_x64.exe
+            dist-release/TokoLoka_Portable_x64.zip
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/TokoLoka_Setup_x64.exe
+            dist-release/TokoLoka_Portable_x64.zip
+            dist-release/SHA256SUMS.txt
+          generate_release_notes: true
+          body: |
+            ## TokoLoka POS — Rilis Windows (${{ github.ref_name }})
+
+            ### Unduhan
+            - **`TokoLoka_Setup_x64.exe`** — Installer standar Windows (rekomendasi untuk komputer kasir tetap).
+            - **`TokoLoka_Portable_x64.zip`** — Mode Portable tanpa instalasi (ekstrak ke flashdisk/folder, data otomatis disimpan di `./data/`).
+            - **`SHA256SUMS.txt`** — Checksum SHA-256 untuk memverifikasi integritas file unduhan.
+
+            ### Catatan Windows SmartScreen
+            Karena installer belum memakai tanda tangan digital komersial (EV Code Signing), Windows dapat menampilkan layar **"Windows protected your PC"**. Klik **"More info"** lalu **"Run anyway"** setelah memastikan hash sesuai dengan `SHA256SUMS.txt`.
+
+            ### Cara Verifikasi Checksum (PowerShell)
+            ```powershell
+            Get-FileHash .\TokoLoka_Setup_x64.exe -Algorithm SHA256
+            ```

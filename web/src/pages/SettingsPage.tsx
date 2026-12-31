@@ -1,0 +1,1497 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Database,
+  Download,
+  Eye,
+  HardDrive,
+  History,
+  KeyRound,
+  Plus,
+  Printer,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Settings,
+  ShieldCheck,
+  Store,
+  Trash2,
+  Upload,
+  Users,
+  Edit3,
+  AlertTriangle,
+} from 'lucide-react';
+import { api, ApiError, downloadBlob, printHtmlDocument, resolveMediaUrl } from '../lib/api';
+import {
+  formatBytes,
+  formatDateTimeIndo,
+  formatNumber,
+  formatRupiah,
+  roleLabel,
+} from '../lib/format';
+import { useAppStore } from '../lib/store';
+import type {
+  AuditLog,
+  BackupInfo,
+  BackupManifest,
+  HppMethod,
+  MediaSaveResult,
+  NavRoute,
+  StorageStats,
+  StoreProfile,
+  User,
+  UserRole,
+} from '../types';
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  ConfirmDialog,
+  Dialog,
+  EmptyState,
+  Input,
+  Pagination,
+  Select,
+  Skeleton,
+  StatCard,
+  TableContainer,
+  Tabs,
+  Textarea,
+} from '../components/ui';
+
+type SettingsTab = 'profile' | 'printer' | 'users' | 'audit' | 'backup';
+
+const RBAC_MATRIX = [
+  { feature: 'Transaksi Kasir POS & Hold Nota', owner: true, manager: true, cashier: true },
+  { feature: 'Diskon Nota & Void / Retur (PIN Supervisor)', owner: true, manager: true, cashier: false },
+  { feature: 'Lihat Harga Beli (HPP), Margin & Laba Bersih', owner: true, manager: true, cashier: false },
+  { feature: 'Kelola Produk, Harga Grosir & Multi-Satuan', owner: true, manager: true, cashier: false },
+  { feature: 'Pembelian Restock, Stock Opname & Mutasi Kas', owner: true, manager: true, cashier: false },
+  { feature: 'Import / Export Excel', owner: true, manager: true, cashier: false },
+  { feature: 'Kelola Pengguna, Audit Log & Backup/Restore', owner: true, manager: false, cashier: false },
+];
+
+export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+  const currentUser = useAppStore((s) => s.user);
+  const storeFromGlobal = useAppStore((s) => s.store);
+  const setStoreGlobal = useAppStore((s) => s.setStore);
+  const addToast = useAppStore((s) => s.addToast);
+
+  const isOwner = currentUser?.role === 'OWNER';
+  const isCashier = currentUser?.role === 'CASHIER';
+
+  const [tab, setTab] = useState<SettingsTab>('profile');
+  const [profileLoading, setProfileLoading] = useState(true);
+  const [savingStore, setSavingStore] = useState(false);
+
+  // Store & Printer Form State
+  const [form, setForm] = useState<Partial<StoreProfile>>({});
+  const [logoUploadStats, setLogoUploadStats] = useState<MediaSaveResult | null>(null);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Users State
+  const [users, setUsers] = useState<User[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [userDialogOpen, setUserDialogOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [userForm, setUserForm] = useState({
+    username: '',
+    full_name: '',
+    role: 'CASHIER' as UserRole,
+    phone: '',
+    password: '',
+    pin: '',
+    clear_pin: false,
+    is_active: true,
+  });
+  const [savingUser, setSavingUser] = useState(false);
+
+  // Audit State
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditAction, setAuditAction] = useState('');
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [selectedAudit, setSelectedAudit] = useState<AuditLog | null>(null);
+
+  // Backup State
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+  const [backups, setBackups] = useState<BackupInfo[]>([]);
+  const [backupLoading, setBackupLoading] = useState(false);
+  const [backupNote, setBackupNote] = useState('');
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [cleaningMedia, setCleaningMedia] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<{ fileName: string; manifest: BackupManifest } | null>(null);
+  const [verifyingFile, setVerifyingFile] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<BackupInfo | null>(null);
+  const [restoring, setRestoring] = useState(false);
+
+  const loadStore = useCallback(async () => {
+    setProfileLoading(true);
+    try {
+      const data = await api.store.get();
+      setForm(data);
+      setStoreGlobal(data);
+    } catch (err) {
+      if (storeFromGlobal) setForm(storeFromGlobal);
+      addToast({
+        title: 'Gagal memuat profil toko',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setProfileLoading(false);
+    }
+  }, [addToast, setStoreGlobal, storeFromGlobal]);
+
+  useEffect(() => {
+    void loadStore();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const loadUsers = useCallback(async () => {
+    if (!isOwner) return;
+    setUsersLoading(true);
+    try {
+      setUsers(await api.users.list());
+    } catch (err) {
+      addToast({ title: 'Gagal memuat pengguna', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+    } finally {
+      setUsersLoading(false);
+    }
+  }, [isOwner, addToast]);
+
+  const loadAudit = useCallback(async () => {
+    if (isCashier) return;
+    setAuditLoading(true);
+    try {
+      const res = await api.audit.list({
+        search: auditSearch || undefined,
+        action: auditAction || undefined,
+        page: auditPage,
+        page_size: 20,
+      });
+      setAuditLogs(res.items);
+      setAuditTotal(res.total);
+    } catch (err) {
+      addToast({ title: 'Gagal memuat audit log', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [isCashier, auditSearch, auditAction, auditPage, addToast]);
+
+  const loadBackups = useCallback(async () => {
+    if (!isOwner) return;
+    setBackupLoading(true);
+    try {
+      const [stats, list] = await Promise.all([api.backups.storageStats(), api.backups.list()]);
+      setStorageStats(stats);
+      setBackups(list);
+    } catch (err) {
+      addToast({ title: 'Gagal memuat data backup', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+    } finally {
+      setBackupLoading(false);
+    }
+  }, [isOwner, addToast]);
+
+  useEffect(() => {
+    if (tab === 'users') void loadUsers();
+    if (tab === 'audit') void loadAudit();
+    if (tab === 'backup') void loadBackups();
+  }, [tab, loadUsers, loadAudit, loadBackups]);
+
+  const handleSaveStore = async (subsetLabel = 'Pengaturan toko') => {
+    setSavingStore(true);
+    try {
+      const updated = await api.store.update({
+        name: form.name,
+        tagline: form.tagline,
+        address: form.address,
+        phone: form.phone,
+        npwp: form.npwp,
+        logo_path: form.logo_path,
+        tax_enabled: form.tax_enabled,
+        tax_percent: Number(form.tax_percent ?? 0),
+        receipt_header: form.receipt_header,
+        receipt_footer: form.receipt_footer,
+        receipt_paper_width: form.receipt_paper_width,
+        receipt_show_logo: form.receipt_show_logo,
+        receipt_show_cashier: form.receipt_show_cashier,
+        receipt_show_barcode: form.receipt_show_barcode,
+        receipt_show_qr: form.receipt_show_qr,
+        receipt_qr_text: form.receipt_qr_text,
+        printer_mode: form.printer_mode,
+        printer_name: form.printer_name,
+        open_cash_drawer: form.open_cash_drawer,
+        auto_backup_enabled: form.auto_backup_enabled,
+        auto_backup_keep: Number(form.auto_backup_keep ?? 14),
+        hpp_method: (form.hpp_method as HppMethod) || 'AVERAGE',
+        invoice_prefix: form.invoice_prefix,
+        purchase_prefix: form.purchase_prefix,
+        return_prefix: form.return_prefix,
+        opname_prefix: form.opname_prefix,
+      });
+      setForm(updated);
+      setStoreGlobal(updated);
+      addToast({ title: `${subsetLabel} disimpan`, tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menyimpan pengaturan',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setSavingStore(false);
+    }
+  };
+
+  const handleUploadLogo = async (file: File | null | undefined) => {
+    if (!file) return;
+    setUploadingLogo(true);
+    try {
+      const res = await api.store.uploadLogo(file);
+      setLogoUploadStats(res);
+      setForm((prev) => ({ ...prev, logo_path: res.relative_path }));
+      addToast({
+        title: 'Logo berhasil dikompresi WebP',
+        description: `Hemat ${res.saved_percent.toFixed(0)}% (${formatBytes(res.original_bytes)} → ${formatBytes(res.compressed_bytes)})`,
+        tone: 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengunggah logo',
+        description: err instanceof ApiError ? err.message : 'Gunakan gambar JPG/PNG/WebP maks 10 MB.',
+        tone: 'error',
+      });
+    } finally {
+      setUploadingLogo(false);
+      if (logoInputRef.current) logoInputRef.current.value = '';
+    }
+  };
+
+  const handleTestPrint = () => {
+    const width = form.receipt_paper_width === '58mm' ? '58mm' : '80mm';
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Test Struk</title>
+      <style>
+        body { font-family: ui-monospace, monospace; font-size: ${width === '58mm' ? '10px' : '11.5px'}; width: ${width === '58mm' ? '54mm' : '74mm'}; margin: 0 auto; color: #000; }
+        .center { text-align: center; } .line { border-top: 1px dashed #333; margin: 6px 0; } .row { display: flex; justify-content: space-between; }
+      </style></head><body>
+      <div class="center"><strong>${(form.name || 'TokoLoka').replace(/</g, '&lt;')}</strong><br>${(form.address || '').replace(/</g, '&lt;')}<br>${(form.phone || '').replace(/</g, '&lt;')}</div>
+      ${form.receipt_header ? `<div class="center" style="margin-top:4px">${form.receipt_header.replace(/</g, '&lt;')}</div>` : ''}
+      <div class="line"></div>
+      <div class="row"><span>TEST PRINT</span><span>${width}</span></div>
+      ${form.receipt_show_cashier ? `<div class="row"><span>Kasir</span><span>${(currentUser?.full_name || 'Admin').replace(/</g, '&lt;')}</span></div>` : ''}
+      <div class="line"></div>
+      <div class="row"><span>Beras Premium 5kg x1</span><span>Rp 72.000</span></div>
+      <div class="row"><span>Minyak Goreng 2L x2</span><span>Rp 70.000</span></div>
+      <div class="line"></div>
+      <div class="row"><strong>TOTAL</strong><strong>Rp 142.000</strong></div>
+      <div class="row"><span>Tunai</span><span>Rp 150.000</span></div>
+      <div class="row"><span>Kembalian</span><span>Rp 8.000</span></div>
+      <div class="line"></div>
+      <div class="center">${(form.receipt_footer || 'Terima kasih sudah berbelanja!').replace(/</g, '&lt;')}</div>
+      </body></html>`;
+    printHtmlDocument(html, width);
+    addToast({ title: `Mengirim test cetak (${width})`, tone: 'info' });
+  };
+
+  const handleTestDrawer = async () => {
+    try {
+      const sales = await api.sales.list({ page: 1, page_size: 1 });
+      const latest = sales.items[0];
+      if (!latest) {
+        addToast({
+          title: 'Belum ada transaksi contoh',
+          description: 'Lakukan 1 transaksi POS terlebih dahulu untuk menguji perintah ESC/POS laci kasir.',
+          tone: 'warning',
+        });
+        return;
+      }
+      await api.printer.printEscpos(latest.id, true);
+      addToast({ title: 'Sinyal buka laci kasir (ESC/POS) terkirim', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengirim sinyal laci kasir',
+        description: err instanceof ApiError ? err.message : 'Pastikan printer thermal ESC/POS terhubung.',
+        tone: 'error',
+      });
+    }
+  };
+
+  // Users CRUD
+  const openCreateUser = () => {
+    setEditingUser(null);
+    setUserForm({
+      username: '',
+      full_name: '',
+      role: 'CASHIER',
+      phone: '',
+      password: '',
+      pin: '',
+      clear_pin: false,
+      is_active: true,
+    });
+    setUserDialogOpen(true);
+  };
+
+  const openEditUser = (u: User) => {
+    setEditingUser(u);
+    setUserForm({
+      username: u.username,
+      full_name: u.full_name,
+      role: u.role,
+      phone: u.phone || '',
+      password: '',
+      pin: '',
+      clear_pin: false,
+      is_active: u.is_active,
+    });
+    setUserDialogOpen(true);
+  };
+
+  const handleSaveUser = async () => {
+    if (!userForm.full_name.trim()) {
+      addToast({ title: 'Nama lengkap wajib diisi', tone: 'warning' });
+      return;
+    }
+    if (userForm.pin && !/^\d{6}$/.test(userForm.pin)) {
+      addToast({ title: 'PIN harus 6 digit angka', tone: 'warning' });
+      return;
+    }
+    setSavingUser(true);
+    try {
+      if (!editingUser) {
+        if (!userForm.username.trim() || !userForm.password) {
+          addToast({ title: 'Username dan password wajib diisi', tone: 'warning' });
+          setSavingUser(false);
+          return;
+        }
+        await api.users.create({
+          username: userForm.username.trim(),
+          full_name: userForm.full_name.trim(),
+          role: userForm.role,
+          phone: userForm.phone.trim() || undefined,
+          password: userForm.password,
+          pin: userForm.pin || undefined,
+        });
+        addToast({ title: 'Pengguna baru ditambahkan', tone: 'success' });
+      } else {
+        await api.users.update(editingUser.id, {
+          full_name: userForm.full_name.trim(),
+          role: userForm.role,
+          phone: userForm.phone.trim(),
+          password: userForm.password || undefined,
+          pin: userForm.pin || undefined,
+          clear_pin: userForm.clear_pin || undefined,
+          is_active: userForm.is_active,
+        });
+        addToast({ title: 'Data pengguna diperbarui', tone: 'success' });
+      }
+      setUserDialogOpen(false);
+      void loadUsers();
+    } catch (err) {
+      addToast({
+        title: 'Gagal menyimpan pengguna',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setSavingUser(false);
+    }
+  };
+
+  // Backup handlers
+  const handleCreateBackup = async () => {
+    setCreatingBackup(true);
+    try {
+      const info = await api.backups.create(backupNote.trim() || 'Backup manual dari Pengaturan');
+      setBackupNote('');
+      addToast({
+        title: 'Backup berhasil dibuat!',
+        description: `${info.file_name} (${formatBytes(info.size_bytes)})`,
+        tone: 'success',
+      });
+      void loadBackups();
+    } catch (err) {
+      addToast({
+        title: 'Gagal membuat backup',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setCreatingBackup(false);
+    }
+  };
+
+  const handleDownloadBackup = async (info: BackupInfo) => {
+    try {
+      const blob = await api.backups.download(info.file_name);
+      downloadBlob(blob, info.file_name);
+      addToast({ title: 'File backup diunduh', description: 'Simpan salinan ke flashdisk atau Google Drive Anda.', tone: 'success' });
+    } catch (err) {
+      addToast({ title: 'Gagal mengunduh backup', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+    }
+  };
+
+  const handleVerifyBackup = async (fileName: string) => {
+    setVerifyingFile(fileName);
+    try {
+      const manifest = await api.backups.verify(fileName);
+      setVerifyResult({ fileName, manifest });
+      addToast({ title: 'Integritas backup valid!', description: 'Semua checksum SHA-256 & database lolos pemeriksaan.', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Verifikasi backup gagal!',
+        description: err instanceof ApiError ? err.message : 'File backup mungkin rusak.',
+        tone: 'error',
+      });
+    } finally {
+      setVerifyingFile(null);
+    }
+  };
+
+  const handleRestore = async () => {
+    if (!restoreTarget) return;
+    setRestoring(true);
+    try {
+      await api.backups.restore(restoreTarget.file_name);
+      addToast({
+        title: 'Restore berhasil dilakukan!',
+        description: 'Snapshot keamanan otomatis telah dibuat sebelum pemulihan. Data toko kini mengikuti backup terpilih.',
+        tone: 'success',
+      });
+      setRestoreTarget(null);
+      void loadBackups();
+      void loadStore();
+    } catch (err) {
+      addToast({
+        title: 'Gagal memulihkan backup',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const handleCleanupMedia = async () => {
+    setCleaningMedia(true);
+    try {
+      const res = await api.products.cleanupMedia();
+      addToast({
+        title: 'Pembersihan media selesai',
+        description: `${res.deleted} file gambar yatim dihapus.`,
+        tone: 'success',
+      });
+      void loadBackups();
+    } catch (err) {
+      addToast({ title: 'Gagal membersihkan media', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+    } finally {
+      setCleaningMedia(false);
+    }
+  };
+
+  const logoUrl = resolveMediaUrl(form.logo_path);
+  const paperWidth = form.receipt_paper_width === '58mm' ? '58mm' : '80mm';
+  const taxSample = form.tax_enabled ? Math.round((142000 * Number(form.tax_percent ?? 0)) / 100) : 0;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-extrabold tracking-tight text-[var(--ink)] flex items-center gap-2.5">
+          <Settings className="h-7 w-7 text-[var(--brand)]" aria-hidden="true" />
+          Pengaturan &amp; Keamanan
+        </h1>
+        <p className="mt-1 text-sm text-[var(--ink-muted)]">
+          Atur identitas toko, tampilan struk thermal, akun kasir, audit log, dan cadangan database aman.
+        </p>
+      </div>
+
+      <Tabs<SettingsTab>
+        ariaLabel="Menu pengaturan"
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { id: 'profile', label: 'Profil Toko', icon: <Store className="h-4 w-4" aria-hidden="true" /> },
+          { id: 'printer', label: 'Struk & Printer', icon: <Printer className="h-4 w-4" aria-hidden="true" /> },
+          { id: 'users', label: 'Pengguna & Hak Akses', icon: <Users className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
+          { id: 'audit', label: 'Audit Log', icon: <History className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
+          { id: 'backup', label: 'Backup & Restore', icon: <Database className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
+        ]}
+      />
+
+      {/* TAB 1: PROFIL TOKO */}
+      {tab === 'profile' && (
+        profileLoading ? <Skeleton className="h-64" /> : (
+          <Card>
+            <CardHeader
+              title="Identitas & Profil Toko"
+              subtitle="Ditampilkan pada halaman login, struk thermal, dan invoice grosir A4"
+            />
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+              {/* Logo Upload */}
+              <div className="space-y-3">
+                <p className="text-sm font-medium text-[var(--ink)]">Logo Toko (Otomatis WebP)</p>
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/50 p-6 text-center gap-3">
+                  {logoUrl ? (
+                    <img
+                      src={logoUrl}
+                      alt="Logo toko"
+                      className="h-28 w-28 rounded-xl object-contain bg-white p-2 border border-[var(--border)]"
+                    />
+                  ) : (
+                    <div className="flex h-24 w-24 items-center justify-center rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)]">
+                      <Store className="h-10 w-10" aria-hidden="true" />
+                    </div>
+                  )}
+                  <input
+                    ref={logoInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="sr-only"
+                    onChange={(e) => void handleUploadLogo(e.target.files?.[0])}
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={uploadingLogo}
+                    disabled={isCashier}
+                    leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
+                    onClick={() => logoInputRef.current?.click()}
+                  >
+                    Upload Logo Baru
+                  </Button>
+                  {logoUploadStats && (
+                    <Badge tone="success">
+                      Hemat {logoUploadStats.saved_percent.toFixed(0)}%: {formatBytes(logoUploadStats.original_bytes)} → {formatBytes(logoUploadStats.compressed_bytes)}
+                    </Badge>
+                  )}
+                  <p className="text-[11px] text-[var(--ink-subtle)]">
+                    Otomatis diperkecil &amp; dikonversi ke WebP ringan.
+                  </p>
+                </div>
+              </div>
+
+              {/* Form Fields */}
+              <div className="lg:col-span-2 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Input
+                  label="Nama Toko"
+                  required
+                  disabled={isCashier}
+                  value={form.name ?? ''}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                />
+                <Input
+                  label="Tagline / Slogan"
+                  disabled={isCashier}
+                  value={form.tagline ?? ''}
+                  onChange={(e) => setForm({ ...form, tagline: e.target.value })}
+                  placeholder="Contoh: Lengkap, Murah & Terpercaya"
+                />
+                <Input
+                  label="No. Telepon / WhatsApp"
+                  disabled={isCashier}
+                  value={form.phone ?? ''}
+                  onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                />
+                <Input
+                  label="NPWP (Opsional)"
+                  disabled={isCashier}
+                  value={form.npwp ?? ''}
+                  onChange={(e) => setForm({ ...form, npwp: e.target.value })}
+                />
+                <div className="sm:col-span-2">
+                  <Textarea
+                    label="Alamat Toko"
+                    disabled={isCashier}
+                    rows={2}
+                    value={form.address ?? ''}
+                    onChange={(e) => setForm({ ...form, address: e.target.value })}
+                  />
+                </div>
+                <Select
+                  label="Metode Hitung HPP Default"
+                  disabled={isCashier}
+                  value={form.hpp_method ?? 'AVERAGE'}
+                  onChange={(e) => setForm({ ...form, hpp_method: e.target.value as HppMethod })}
+                  options={[
+                    { value: 'AVERAGE', label: 'Rata-rata Bergerak (Moving Average — Disarankan)' },
+                    { value: 'LAST', label: 'Harga Beli Terakhir (Last Purchase)' },
+                  ]}
+                />
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Input
+                    label="Prefix Nota"
+                    disabled={isCashier}
+                    value={form.invoice_prefix ?? 'INV'}
+                    onChange={(e) => setForm({ ...form, invoice_prefix: e.target.value })}
+                  />
+                  <Input
+                    label="Prefix Beli"
+                    disabled={isCashier}
+                    value={form.purchase_prefix ?? 'PO'}
+                    onChange={(e) => setForm({ ...form, purchase_prefix: e.target.value })}
+                  />
+                </div>
+              </div>
+            </div>
+            {!isCashier && (
+              <div className="mt-6 flex justify-end border-t border-[var(--border)] pt-4">
+                <Button
+                  variant="primary"
+                  size="lg"
+                  loading={savingStore}
+                  leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleSaveStore('Profil toko')}
+                >
+                  Simpan Profil Toko
+                </Button>
+              </div>
+            )}
+          </Card>
+        )
+      )}
+
+      {/* TAB 2: STRUK & PRINTER */}
+      {tab === 'printer' && (
+        <div className="grid grid-cols-1 gap-5 xl:grid-cols-5">
+          <Card className="xl:col-span-3 space-y-5">
+            <CardHeader
+              title="Pengaturan Struk & Printer Thermal"
+              subtitle="Perubahan langsung terlihat pada pratinjau struk di samping"
+            />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Select
+                label="Ukuran Kertas Struk"
+                value={paperWidth}
+                onChange={(e) => setForm({ ...form, receipt_paper_width: e.target.value })}
+                options={[
+                  { value: '58mm', label: 'Thermal 58mm (32 karakter / mini)' },
+                  { value: '80mm', label: 'Thermal 80mm (48 karakter / standar)' },
+                ]}
+              />
+              <Select
+                label="Mode Printer"
+                value={form.printer_mode ?? 'browser'}
+                onChange={(e) => setForm({ ...form, printer_mode: e.target.value })}
+                options={[
+                  { value: 'browser', label: 'Browser Print (Semua Printer / PDF)' },
+                  { value: 'escpos', label: 'Raw ESC/POS (Thermal USB/LAN Cepat)' },
+                ]}
+              />
+              <Input
+                label="Nama Printer (Opsional)"
+                placeholder="Contoh: POS-80 / Epson TM-T82"
+                value={form.printer_name ?? ''}
+                onChange={(e) => setForm({ ...form, printer_name: e.target.value })}
+              />
+              <Input
+                label="Teks QR Footer (Opsional)"
+                placeholder="Contoh: WA 0812xxxx / instagram.com/toko"
+                value={form.receipt_qr_text ?? ''}
+                onChange={(e) => setForm({ ...form, receipt_qr_text: e.target.value })}
+              />
+              <div className="sm:col-span-2">
+                <Textarea
+                  label="Header Struk (Di bawah alamat)"
+                  rows={2}
+                  value={form.receipt_header ?? ''}
+                  onChange={(e) => setForm({ ...form, receipt_header: e.target.value })}
+                  placeholder="Contoh: Promo Jumat Berkah Diskon 5%!"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <Textarea
+                  label="Footer Struk"
+                  rows={2}
+                  value={form.receipt_footer ?? ''}
+                  onChange={(e) => setForm({ ...form, receipt_footer: e.target.value })}
+                  placeholder="Contoh: Terima kasih! Barang yang sudah dibeli tidak dapat ditukar."
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-4">
+              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.tax_enabled)}
+                  onChange={(e) => setForm({ ...form, tax_enabled: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Aktifkan Pajak / PPN di Kasir
+              </label>
+              <Input
+                label="Persentase PPN (%)"
+                type="number"
+                step="0.5"
+                min="0"
+                max="100"
+                disabled={!form.tax_enabled}
+                value={form.tax_percent ?? 11}
+                onChange={(e) => setForm({ ...form, tax_percent: Number(e.target.value) })}
+              />
+              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.receipt_show_logo)}
+                  onChange={(e) => setForm({ ...form, receipt_show_logo: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Tampilkan Logo Toko
+              </label>
+              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.receipt_show_cashier)}
+                  onChange={(e) => setForm({ ...form, receipt_show_cashier: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Tampilkan Nama Kasir
+              </label>
+              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.receipt_show_barcode)}
+                  onChange={(e) => setForm({ ...form, receipt_show_barcode: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Tampilkan Barcode Nota
+              </label>
+              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.receipt_show_qr)}
+                  onChange={(e) => setForm({ ...form, receipt_show_qr: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Tampilkan QR Footer
+              </label>
+              <label className="flex items-center gap-2.5 text-sm cursor-pointer sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.open_cash_drawer)}
+                  onChange={(e) => setForm({ ...form, open_cash_drawer: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Otomatis kirim sinyal buka laci kasir (RJ11 Cash Drawer Kick) saat bayar tunai
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
+                  onClick={handleTestPrint}
+                >
+                  Test Cetak Struk
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  leftIcon={<KeyRound className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleTestDrawer()}
+                >
+                  Test Buka Laci
+                </Button>
+              </div>
+              {!isCashier && (
+                <Button
+                  variant="primary"
+                  loading={savingStore}
+                  leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleSaveStore('Pengaturan struk')}
+                >
+                  Simpan Pengaturan Struk
+                </Button>
+              )}
+            </div>
+          </Card>
+
+          {/* Live Thermal Preview */}
+          <Card className="xl:col-span-2 flex flex-col items-center bg-[var(--surface-muted)]/60">
+            <div className="w-full flex items-center justify-between mb-3">
+              <p className="text-sm font-bold text-[var(--ink)]">Pratinjau Langsung</p>
+              <Badge tone="brand">{paperWidth}</Badge>
+            </div>
+            <div
+              className={`bg-white text-slate-900 font-mono shadow-md border border-slate-200 rounded-md p-4 transition-all ${
+                paperWidth === '58mm' ? 'w-[240px] text-[10.5px]' : 'w-[320px] text-[11.5px]'
+              }`}
+            >
+              <div className="text-center space-y-0.5">
+                {form.receipt_show_logo && logoUrl && (
+                  <img src={logoUrl} alt="Preview logo" className="mx-auto mb-1 h-11 w-11 object-contain grayscale" />
+                )}
+                <p className="font-bold text-sm">{form.name || 'Nama Toko Anda'}</p>
+                {form.tagline && <p className="text-[10px] text-slate-500">{form.tagline}</p>}
+                {form.address && <p className="text-[10px]">{form.address}</p>}
+                {form.phone && <p className="text-[10px]">Telp: {form.phone}</p>}
+                {form.receipt_header && (
+                  <p className="pt-1 text-[10px] italic text-slate-600">{form.receipt_header}</p>
+                )}
+              </div>
+              <div className="my-2 border-t border-dashed border-slate-400" />
+              <div className="flex justify-between text-[10px]">
+                <span>INV-20261231-001</span>
+                <span>31/12/2026 15:00</span>
+              </div>
+              {form.receipt_show_cashier && (
+                <div className="flex justify-between text-[10px]">
+                  <span>Kasir</span>
+                  <span>{currentUser?.full_name || 'Admin'}</span>
+                </div>
+              )}
+              <div className="my-2 border-t border-dashed border-slate-400" />
+              <div className="space-y-1">
+                <div>
+                  <p>Beras Premium 5kg</p>
+                  <div className="flex justify-between">
+                    <span>1 x 72.000</span>
+                    <span>72.000</span>
+                  </div>
+                </div>
+                <div>
+                  <p>Minyak Goreng 2L</p>
+                  <div className="flex justify-between">
+                    <span>2 x 35.000</span>
+                    <span>70.000</span>
+                  </div>
+                </div>
+              </div>
+              <div className="my-2 border-t border-dashed border-slate-400" />
+              <div className="space-y-0.5 tabular-nums">
+                <div className="flex justify-between">
+                  <span>Subtotal</span>
+                  <span>Rp 142.000</span>
+                </div>
+                {form.tax_enabled && (
+                  <div className="flex justify-between">
+                    <span>PPN ({form.tax_percent ?? 0}%)</span>
+                    <span>{formatRupiah(taxSample)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between font-bold text-xs pt-0.5">
+                  <span>TOTAL</span>
+                  <span>{formatRupiah(142000 + taxSample)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Tunai</span>
+                  <span>Rp 200.000</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Kembalian</span>
+                  <span>{formatRupiah(200000 - (142000 + taxSample))}</span>
+                </div>
+              </div>
+              <div className="my-2 border-t border-dashed border-slate-400" />
+              {form.receipt_show_barcode && (
+                <div className="my-2 flex flex-col items-center">
+                  <div className="h-7 w-40 bg-[repeating-linear-gradient(90deg,#111_0_2px,#fff_2px_4px,#111_4px_5px,#fff_5px_8px)]" />
+                  <span className="text-[9px] tracking-widest mt-0.5">INV20261231001</span>
+                </div>
+              )}
+              {form.receipt_show_qr && (
+                <div className="my-2 flex flex-col items-center">
+                  <div className="h-14 w-14 border-2 border-slate-900 grid grid-cols-3 gap-0.5 p-1">
+                    <span className="bg-slate-900" /><span /><span className="bg-slate-900" />
+                    <span /><span className="bg-slate-900" /><span />
+                    <span className="bg-slate-900" /><span className="bg-slate-900" /><span />
+                  </div>
+                  {form.receipt_qr_text && (
+                    <span className="mt-1 text-[9px] text-slate-600 text-center">{form.receipt_qr_text}</span>
+                  )}
+                </div>
+              )}
+              <p className="mt-2 text-center text-[10px] leading-snug">
+                {form.receipt_footer || 'Terima kasih sudah berbelanja!'}
+              </p>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 3: PENGGUNA & HAK AKSES */}
+      {tab === 'users' && (
+        <div className="space-y-5">
+          <Card>
+            <CardHeader
+              title="Manajemen Pengguna & PIN Kasir"
+              subtitle="Buat akun untuk Pemilik, Manajer, dan Kasir dengan password & PIN 6 digit"
+              action={
+                <Button
+                  variant="primary"
+                  size="sm"
+                  leftIcon={<Plus className="h-4 w-4" aria-hidden="true" />}
+                  onClick={openCreateUser}
+                >
+                  Tambah Pengguna
+                </Button>
+              }
+            />
+            {usersLoading ? (
+              <Skeleton className="h-40" />
+            ) : (
+              <TableContainer caption="Daftar pengguna TokoLoka">
+                <thead>
+                  <tr>
+                    <th>Nama Lengkap</th>
+                    <th>Username</th>
+                    <th>Peran</th>
+                    <th>Telepon</th>
+                    <th>PIN 6 Digit</th>
+                    <th>Status</th>
+                    <th className="text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {users.map((u) => (
+                    <tr key={u.id}>
+                      <th className="font-semibold text-[var(--ink)]">{u.full_name}</th>
+                      <td className="font-mono text-xs">{u.username}</td>
+                      <td>
+                        <Badge tone={u.role === 'OWNER' ? 'brand' : u.role === 'MANAGER' ? 'info' : 'neutral'}>
+                          {roleLabel(u.role)}
+                        </Badge>
+                      </td>
+                      <td className="text-xs text-[var(--ink-muted)]">{u.phone || '-'}</td>
+                      <td>
+                        <Badge tone={u.has_pin ? 'success' : 'warning'}>
+                          {u.has_pin ? 'Aktif' : 'Belum diatur'}
+                        </Badge>
+                      </td>
+                      <td>
+                        <Badge tone={u.is_active ? 'success' : 'danger'}>
+                          {u.is_active ? 'Aktif' : 'Nonaktif'}
+                        </Badge>
+                      </td>
+                      <td className="text-right">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          leftIcon={<Edit3 className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => openEditUser(u)}
+                        >
+                          Edit / Reset
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </TableContainer>
+            )}
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="Matriks Hak Akses (RBAC)"
+              subtitle="Pembatasan akses otomatis berlaku di tampilan maupun di server database"
+            />
+            <TableContainer caption="Matriks hak akses berdasarkan peran">
+              <thead>
+                <tr>
+                  <th>Fitur / Aksi</th>
+                  <th className="text-center">Pemilik</th>
+                  <th className="text-center">Manajer</th>
+                  <th className="text-center">Kasir</th>
+                </tr>
+              </thead>
+              <tbody>
+                {RBAC_MATRIX.map((row) => (
+                  <tr key={row.feature}>
+                    <td className="font-medium text-[var(--ink)]">{row.feature}</td>
+                    <td className="text-center">{row.owner ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">—</Badge>}</td>
+                    <td className="text-center">{row.manager ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">—</Badge>}</td>
+                    <td className="text-center">{row.cashier ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">—</Badge>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </TableContainer>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 4: AUDIT LOG */}
+      {tab === 'audit' && (
+        <Card className="space-y-4">
+          <CardHeader
+            title="Audit Log Aktivitas (Tidak Dapat Diubah)"
+            subtitle="Merekam otomatis void, retur, penyesuaian stok, ubah harga, login, dan backup"
+          />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <Input
+              placeholder="Cari ringkasan / user / referensi..."
+              value={auditSearch}
+              onChange={(e) => {
+                setAuditSearch(e.target.value);
+                setAuditPage(1);
+              }}
+            />
+            <Select
+              value={auditAction}
+              onChange={(e) => {
+                setAuditAction(e.target.value);
+                setAuditPage(1);
+              }}
+              options={[
+                { value: '', label: 'Semua Jenis Aksi' },
+                { value: 'LOGIN', label: 'Login' },
+                { value: 'SALE_VOID', label: 'Void Transaksi' },
+                { value: 'SALE_RETURN', label: 'Retur Penjualan' },
+                { value: 'STOCK_ADJUST', label: 'Penyesuaian Stok' },
+                { value: 'OPNAME_FINALIZE', label: 'Finalisasi Opname' },
+                { value: 'PRODUCT_UPDATE', label: 'Ubah Produk / Harga' },
+                { value: 'EXCEL_IMPORT', label: 'Import Excel' },
+                { value: 'BACKUP_CREATE', label: 'Buat Backup' },
+                { value: 'BACKUP_RESTORE', label: 'Restore Backup' },
+                { value: 'USER_CREATE', label: 'Tambah Pengguna' },
+              ]}
+            />
+            <div className="flex items-end">
+              <Button
+                variant="secondary"
+                leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                onClick={() => void loadAudit()}
+              >
+                Segarkan Log
+              </Button>
+            </div>
+          </div>
+
+          {auditLoading ? (
+            <Skeleton className="h-48" />
+          ) : auditLogs.length === 0 ? (
+            <EmptyState icon={<History className="h-6 w-6" />} title="Belum ada log sesuai filter" />
+          ) : (
+            <>
+              <TableContainer caption="Tabel audit log TokoLoka" maxHeightClass="max-h-[480px]">
+                <thead>
+                  <tr>
+                    <th>Waktu</th>
+                    <th>Pengguna</th>
+                    <th>Aksi</th>
+                    <th>Ringkasan</th>
+                    <th className="text-right">Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td className="whitespace-nowrap text-xs text-[var(--ink-muted)] tabular-nums">
+                        {formatDateTimeIndo(log.created_at)}
+                      </td>
+                      <td>
+                        <p className="text-xs font-semibold text-[var(--ink)]">{log.username || '-'}</p>
+                        <p className="text-[11px] text-[var(--ink-subtle)]">{roleLabel(log.user_role)}</p>
+                      </td>
+                      <td>
+                        <Badge tone={log.action.includes('VOID') || log.action.includes('DELETE') ? 'danger' : log.action.includes('BACKUP') ? 'info' : 'brand'}>
+                          {log.action}
+                        </Badge>
+                      </td>
+                      <td className="text-sm text-[var(--ink)]">{log.summary}</td>
+                      <td className="text-right">
+                        {log.details_json && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            leftIcon={<Eye className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={() => setSelectedAudit(log)}
+                          >
+                            JSON
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </TableContainer>
+              <Pagination
+                page={auditPage}
+                pageSize={20}
+                total={auditTotal}
+                onPageChange={setAuditPage}
+              />
+            </>
+          )}
+        </Card>
+      )}
+
+      {/* TAB 5: BACKUP & RESTORE */}
+      {tab === 'backup' && (
+        <div className="space-y-5">
+          {storageStats && (
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <StatCard
+                label="Ukuran Database"
+                value={formatBytes(storageStats.db_bytes)}
+                sublabel={`WAL: ${formatBytes(storageStats.wal_bytes)}`}
+                icon={<Database className="h-5 w-5" />}
+                tone="brand"
+              />
+              <StatCard
+                label="Media Gambar WebP"
+                value={formatBytes(storageStats.media_bytes)}
+                sublabel={`${formatNumber(storageStats.media_files)} file tersimpan`}
+                icon={<HardDrive className="h-5 w-5" />}
+                tone="info"
+              />
+              <StatCard
+                label="Total File Backup"
+                value={formatNumber(storageStats.backup_files)}
+                sublabel={formatBytes(storageStats.backup_bytes)}
+                icon={<ShieldCheck className="h-5 w-5" />}
+                tone="success"
+              />
+              <StatCard
+                label="Mode Penyimpanan"
+                value={storageStats.portable_mode ? 'Portable USB' : 'AppData Lokal'}
+                sublabel={storageStats.data_dir}
+                icon={<HardDrive className="h-5 w-5" />}
+                tone="warning"
+              />
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {/* Manual 1-Click Backup */}
+            <Card className="space-y-4">
+              <CardHeader
+                title="Backup Sekarang (.zip + SHA-256)"
+                subtitle="Menyalin database SQLite secara aman (live VACUUM INTO) + semua foto WebP + manifest checksum"
+              />
+              <Input
+                label="Catatan Backup (Opsional)"
+                placeholder="Contoh: Sebelum tutup buku akhir bulan"
+                value={backupNote}
+                onChange={(e) => setBackupNote(e.target.value)}
+              />
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="primary"
+                  size="lg"
+                  loading={creatingBackup}
+                  leftIcon={<Database className="h-5 w-5" aria-hidden="true" />}
+                  onClick={() => void handleCreateBackup()}
+                >
+                  Backup Sekarang
+                </Button>
+                <Button
+                  variant="outline"
+                  loading={cleaningMedia}
+                  leftIcon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleCleanupMedia()}
+                >
+                  Bersihkan Foto Yatim
+                </Button>
+              </div>
+            </Card>
+
+            {/* Auto-Backup Settings */}
+            <Card className="space-y-4">
+              <CardHeader
+                title="Auto-Backup Harian"
+                subtitle="Cadangkan otomatis setiap hari dan hapus backup terlama agar disk tetap lega"
+              />
+              <label className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.auto_backup_enabled)}
+                  onChange={(e) => setForm({ ...form, auto_backup_enabled: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                <div>
+                  <p className="text-sm font-semibold text-[var(--ink)]">Aktifkan Backup Otomatis Harian</p>
+                  <p className="text-xs text-[var(--ink-muted)]">
+                    Terakhir jalan: {form.last_auto_backup_at ? formatDateTimeIndo(form.last_auto_backup_at) : 'Belum pernah'}
+                  </p>
+                </div>
+              </label>
+              <Input
+                label="Jumlah Backup Otomatis yang Disimpan (Retensi)"
+                type="number"
+                min={3}
+                max={90}
+                value={form.auto_backup_keep ?? 14}
+                onChange={(e) => setForm({ ...form, auto_backup_keep: Number(e.target.value) })}
+              />
+              <Button
+                variant="secondary"
+                loading={savingStore}
+                leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
+                onClick={() => void handleSaveStore('Pengaturan auto-backup')}
+              >
+                Simpan Jadwal Auto-Backup
+              </Button>
+            </Card>
+          </div>
+
+          <Card>
+            <CardHeader
+              title="Daftar File Backup"
+              subtitle="Selalu verifikasi integritas atau unduh salinan ke Flashdisk secara berkala"
+              action={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                  onClick={() => void loadBackups()}
+                >
+                  Segarkan
+                </Button>
+              }
+            />
+            {backupLoading ? (
+              <Skeleton className="h-36" />
+            ) : backups.length === 0 ? (
+              <EmptyState
+                icon={<Database className="h-6 w-6" />}
+                title="Belum ada file backup"
+                description="Klik tombol 'Backup Sekarang' di atas untuk membuat cadangan aman pertama Anda."
+              />
+            ) : (
+              <TableContainer caption="Daftar file backup TokoLoka">
+                <thead>
+                  <tr>
+                    <th>Nama File</th>
+                    <th>Waktu</th>
+                    <th>Tipe</th>
+                    <th>Ukuran</th>
+                    <th>Catatan</th>
+                    <th className="text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {backups.map((b) => (
+                    <tr key={b.file_name}>
+                      <th>
+                        <p className="font-mono text-xs text-[var(--ink)]">{b.file_name}</p>
+                        {b.sha256 && (
+                          <p className="font-mono text-[10px] text-[var(--ink-subtle)]">
+                            SHA-256: {b.sha256.slice(0, 14)}...
+                          </p>
+                        )}
+                      </th>
+                      <td className="whitespace-nowrap text-xs text-[var(--ink-muted)]">
+                        {formatDateTimeIndo(b.created_at)}
+                      </td>
+                      <td>
+                        <Badge tone={b.is_auto ? 'info' : 'brand'}>
+                          {b.is_auto ? 'Otomatis' : 'Manual'}
+                        </Badge>
+                      </td>
+                      <td className="whitespace-nowrap text-xs tabular-nums">{formatBytes(b.size_bytes)}</td>
+                      <td className="text-xs text-[var(--ink-muted)]">{b.note || '-'}</td>
+                      <td className="text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            loading={verifyingFile === b.file_name}
+                            leftIcon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={() => void handleVerifyBackup(b.file_name)}
+                          >
+                            Verifikasi
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            leftIcon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={() => void handleDownloadBackup(b)}
+                          >
+                            Flashdisk
+                          </Button>
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            leftIcon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={() => setRestoreTarget(b)}
+                          >
+                            Restore
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </TableContainer>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* User Create/Edit Dialog */}
+      <Dialog
+        open={userDialogOpen}
+        onClose={() => setUserDialogOpen(false)}
+        title={editingUser ? `Edit Pengguna: ${editingUser.username}` : 'Tambah Pengguna Baru'}
+        size="md"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setUserDialogOpen(false)}>Batal</Button>
+            <Button variant="primary" loading={savingUser} onClick={() => void handleSaveUser()}>
+              Simpan
+            </Button>
+          </>
+        }
+      >
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {!editingUser && (
+            <Input
+              label="Username Login"
+              required
+              value={userForm.username}
+              onChange={(e) => setUserForm({ ...userForm, username: e.target.value })}
+              placeholder="Contoh: kasir1"
+            />
+          )}
+          <Input
+            label="Nama Lengkap"
+            required
+            value={userForm.full_name}
+            onChange={(e) => setUserForm({ ...userForm, full_name: e.target.value })}
+            placeholder="Contoh: Siti Aminah"
+          />
+          <Select
+            label="Peran / Hak Akses"
+            value={userForm.role}
+            onChange={(e) => setUserForm({ ...userForm, role: e.target.value as UserRole })}
+            options={[
+              { value: 'CASHIER', label: 'Kasir' },
+              { value: 'MANAGER', label: 'Manajer' },
+              { value: 'OWNER', label: 'Pemilik (Owner)' },
+            ]}
+          />
+          <Input
+            label="No. Telepon"
+            value={userForm.phone}
+            onChange={(e) => setUserForm({ ...userForm, phone: e.target.value })}
+          />
+          <Input
+            label={editingUser ? 'Reset Password (kosongkan jika tetap)' : 'Password Login'}
+            type="password"
+            required={!editingUser}
+            value={userForm.password}
+            onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
+          />
+          <Input
+            label={editingUser ? 'Reset PIN 6 Digit (opsional)' : 'PIN 6 Digit (opsional)'}
+            inputMode="numeric"
+            maxLength={6}
+            value={userForm.pin}
+            onChange={(e) => setUserForm({ ...userForm, pin: e.target.value.replace(/\D/g, '').slice(0, 6) })}
+            placeholder="Contoh: 123456"
+          />
+          {editingUser && (
+            <div className="sm:col-span-2 flex flex-wrap gap-4 pt-1">
+              <label className="flex items-center gap-2 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={userForm.is_active}
+                  onChange={(e) => setUserForm({ ...userForm, is_active: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Akun Aktif
+              </label>
+              <label className="flex items-center gap-2 text-sm cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={userForm.clear_pin}
+                  onChange={(e) => setUserForm({ ...userForm, clear_pin: e.target.checked })}
+                  className="h-4 w-4"
+                />
+                Hapus PIN Saat Ini
+              </label>
+            </div>
+          )}
+        </div>
+      </Dialog>
+
+      {/* Audit Detail JSON Dialog */}
+      <Dialog
+        open={Boolean(selectedAudit)}
+        onClose={() => setSelectedAudit(null)}
+        title={`Detail Log #${selectedAudit?.id ?? ''}`}
+        description={selectedAudit?.summary}
+        size="md"
+      >
+        {selectedAudit?.details_json && (
+          <pre className="overflow-x-auto rounded-xl bg-[var(--surface-muted)] p-4 text-xs font-mono text-[var(--ink)]">
+            {(() => {
+              try {
+                return JSON.stringify(JSON.parse(selectedAudit.details_json), null, 2);
+              } catch {
+                return selectedAudit.details_json;
+              }
+            })()}
+          </pre>
+        )}
+      </Dialog>
+
+      {/* Verify Backup Result Dialog */}
+      <Dialog
+        open={Boolean(verifyResult)}
+        onClose={() => setVerifyResult(null)}
+        title="Hasil Verifikasi Integritas Backup"
+        description={verifyResult?.fileName}
+        size="md"
+      >
+        {verifyResult && (
+          <div className="space-y-4">
+            <div className="flex items-center gap-3 rounded-xl border border-[var(--success)]/35 bg-[var(--success-soft)] p-4">
+              <CheckCircle2 className="h-6 w-6 text-[var(--success)] shrink-0" aria-hidden="true" />
+              <div>
+                <p className="font-bold text-[var(--ink)]">File Backup Sehat &amp; Utuh!</p>
+                <p className="text-xs text-[var(--ink-muted)]">
+                  Versi {verifyResult.manifest.app_version} • Schema v{verifyResult.manifest.schema_version} •{' '}
+                  {formatDateTimeIndo(verifyResult.manifest.created_at)}
+                </p>
+              </div>
+            </div>
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wide text-[var(--ink-subtle)] mb-2">
+                Jumlah Baris Data dalam Backup
+              </p>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs">
+                {Object.entries(verifyResult.manifest.row_counts).map(([tbl, count]) => (
+                  <div key={tbl} className="flex items-center justify-between rounded-lg bg-[var(--surface-muted)] px-3 py-2">
+                    <span className="font-mono text-[var(--ink-muted)]">{tbl}</span>
+                    <strong className="tabular-nums text-[var(--ink)]">{formatNumber(count)}</strong>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <p className="text-xs text-[var(--ink-muted)]">
+              Total {Object.keys(verifyResult.manifest.files).length} file berhasil diverifikasi checksum SHA-256.
+            </p>
+          </div>
+        )}
+      </Dialog>
+
+      {/* Restore Aman Confirm Dialog */}
+      <ConfirmDialog
+        open={Boolean(restoreTarget)}
+        onClose={() => setRestoreTarget(null)}
+        onConfirm={() => void handleRestore()}
+        title="Restore Database dari Backup?"
+        description={`Anda akan memulihkan seluruh database dan media ke file "${restoreTarget?.file_name ?? ''}".`}
+        confirmLabel="Ya, Restore Aman Sekarang"
+        tone="danger"
+        loading={restoring}
+      >
+        <div className="flex items-start gap-2.5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--ink)]">
+          <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
+          <p>
+            <strong>Jaminan Restore Aman:</strong> TokoLoka akan otomatis membuat <em>safety snapshot</em>{' '}
+            (<code>before_restore_*.zip</code>) dari kondisi data saat ini sebelum memulihkan backup, jadi Anda tidak akan pernah kehilangan data!
+          </p>
+        </div>
+      </ConfirmDialog>
+    </div>
+  );
+}

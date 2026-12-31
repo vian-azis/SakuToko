@@ -1,0 +1,3701 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Cursor;
+
+use calamine::{open_workbook_auto_from_rs, Data, Reader};
+use chrono::NaiveDate;
+use rusqlite::{params, OptionalExtension};
+use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Formula, Workbook, Worksheet};
+use serde_json::{json, Value};
+
+use crate::db::{
+    new_id, next_doc_no, now_iso, record_stock_movement, round_qty, today_ymd, write_audit,
+    Database,
+};
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AuthContext, DuplicateStrategy, ExportKind, ImportCommitRequest, ImportCommitResult,
+    ImportKind, ImportPreview, ImportPreviewRow, ImportRowError, ReportFilter, TemplateKind,
+};
+
+const MAX_IMPORT_BYTES: usize = 25 * 1024 * 1024;
+const HEADER_BG_HEX: u32 = 0x0F766E;
+const SUBHEADER_BG_HEX: u32 = 0x115E59;
+const TOTAL_BG_HEX: u32 = 0xCCFBF1;
+const SECTION_BG_HEX: u32 = 0xF0FDFA;
+const ZEBRA_BG_HEX: u32 = 0xF8FAFC;
+const BORDER_HEX: u32 = 0xCBD5E1;
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+struct ExcelStyles {
+    header: Format,
+    subheader: Format,
+    title: Format,
+    subtitle: Format,
+    text: Format,
+    text_alt: Format,
+    text_center: Format,
+    text_wrap: Format,
+    money: Format,
+    money_alt: Format,
+    qty: Format,
+    qty_alt: Format,
+    percent: Format,
+    total_label: Format,
+    total_money: Format,
+    total_qty: Format,
+    section_label: Format,
+    section_money: Format,
+    guide_heading: Format,
+    guide_text: Format,
+}
+
+impl ExcelStyles {
+    fn new() -> Self {
+        let header = Format::new()
+            .set_bold()
+            .set_font_color(Color::White)
+            .set_background_color(Color::RGB(HEADER_BG_HEX))
+            .set_align(FormatAlign::Center)
+            .set_align(FormatAlign::VerticalCenter)
+            .set_text_wrap()
+            .set_border(FormatBorder::Thin)
+            .set_border_color(Color::RGB(SUBHEADER_BG_HEX));
+
+        let subheader = Format::new()
+            .set_bold()
+            .set_font_color(Color::White)
+            .set_background_color(Color::RGB(SUBHEADER_BG_HEX))
+            .set_align(FormatAlign::Left)
+            .set_align(FormatAlign::VerticalCenter);
+
+        let title = Format::new()
+            .set_bold()
+            .set_font_size(14)
+            .set_font_color(Color::RGB(HEADER_BG_HEX));
+
+        let subtitle = Format::new()
+            .set_italic()
+            .set_font_size(10)
+            .set_font_color(Color::RGB(0x475569));
+
+        let text = Format::new()
+            .set_border(FormatBorder::Thin)
+            .set_border_color(Color::RGB(BORDER_HEX))
+            .set_align(FormatAlign::VerticalCenter);
+
+        let text_alt = text.clone().set_background_color(Color::RGB(ZEBRA_BG_HEX));
+
+        let text_center = text.clone().set_align(FormatAlign::Center);
+
+        let text_wrap = text.clone().set_text_wrap();
+
+        let money = text.clone().set_num_format("#,##0");
+        let money_alt = text_alt.clone().set_num_format("#,##0");
+
+        let qty = text.clone().set_num_format("#,##0.##");
+        let qty_alt = text_alt.clone().set_num_format("#,##0.##");
+
+        let percent = text.clone().set_num_format("0.0\"%\"");
+
+        let total_label = Format::new()
+            .set_bold()
+            .set_background_color(Color::RGB(TOTAL_BG_HEX))
+            .set_font_color(Color::RGB(0x134E4A))
+            .set_border_top(FormatBorder::Medium)
+            .set_border_bottom(FormatBorder::Double)
+            .set_border_color(Color::RGB(HEADER_BG_HEX))
+            .set_align(FormatAlign::Right)
+            .set_align(FormatAlign::VerticalCenter);
+
+        let total_money = total_label.clone().set_num_format("#,##0");
+        let total_qty = total_label.clone().set_num_format("#,##0.##");
+
+        let section_label = Format::new()
+            .set_bold()
+            .set_background_color(Color::RGB(SECTION_BG_HEX))
+            .set_font_color(Color::RGB(0x134E4A))
+            .set_border(FormatBorder::Thin)
+            .set_border_color(Color::RGB(BORDER_BG_SAFE));
+
+        let section_money = section_label
+            .clone()
+            .set_num_format("#,##0")
+            .set_align(FormatAlign::Right);
+
+        let guide_heading = Format::new()
+            .set_bold()
+            .set_font_size(12)
+            .set_font_color(Color::RGB(HEADER_BG_HEX));
+
+        let guide_text = Format::new().set_text_wrap().set_align(FormatAlign::Top);
+
+        Self {
+            header,
+            subheader,
+            title,
+            subtitle,
+            text,
+            text_alt,
+            text_center,
+            text_wrap,
+            money,
+            money_alt,
+            qty,
+            qty_alt,
+            percent,
+            total_label,
+            total_money,
+            total_qty,
+            section_label,
+            section_money,
+            guide_heading,
+            guide_text,
+        }
+    }
+}
+
+const BORDER_BG_SAFE: u32 = BORDER_HEX;
+
+fn map_xlsx_err(e: rust_xlsxwriter::XlsxError) -> AppError {
+    AppError::Internal(format!("Gagal membuat berkas Excel: {e}"))
+}
+
+fn col_letter(col: u16) -> String {
+    let mut n = col as u32 + 1;
+    let mut out = Vec::new();
+    while n > 0 {
+        let rem = ((n - 1) % 26) as u8;
+        out.push((b'A' + rem) as char);
+        n = (n - 1) / 26;
+    }
+    out.into_iter().rev().collect()
+}
+
+fn apply_header_row(
+    ws: &mut Worksheet,
+    headers: &[(&str, f64)],
+    styles: &ExcelStyles,
+) -> AppResult<()> {
+    ws.set_row_height(0, 28).map_err(map_xlsx_err)?;
+    for (idx, (label, width)) in headers.iter().enumerate() {
+        let col = idx as u16;
+        ws.write_string_with_format(0, col, *label, &styles.header)
+            .map_err(map_xlsx_err)?;
+        ws.set_column_width(col, *width).map_err(map_xlsx_err)?;
+    }
+    ws.set_freeze_panes(1, 0).map_err(map_xlsx_err)?;
+    Ok(())
+}
+
+fn write_guide_sheet(
+    wb: &mut Workbook,
+    styles: &ExcelStyles,
+    title: &str,
+    rows: &[(&str, &str, &str)],
+    notes: &[&str],
+) -> AppResult<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("Panduan").map_err(map_xlsx_err)?;
+    ws.set_column_width(0, 26.0).map_err(map_xlsx_err)?;
+    ws.set_column_width(1, 14.0).map_err(map_xlsx_err)?;
+    ws.set_column_width(2, 62.0).map_err(map_xlsx_err)?;
+
+    ws.write_string_with_format(0, 0, title, &styles.guide_heading)
+        .map_err(map_xlsx_err)?;
+    ws.write_string_with_format(
+        1,
+        0,
+        "Petunjuk pengisian template Excel TokoLoka. Tanda (*) berarti kolom wajib diisi.",
+        &styles.subtitle,
+    )
+    .map_err(map_xlsx_err)?;
+
+    ws.set_row_height(3, 24).map_err(map_xlsx_err)?;
+    for (c, h) in ["Nama Kolom", "Status", "Penjelasan & Format"]
+        .iter()
+        .enumerate()
+    {
+        ws.write_string_with_format(3, c as u16, *h, &styles.header)
+            .map_err(map_xlsx_err)?;
+    }
+
+    let mut r = 4u32;
+    for (col_name, status, desc) in rows {
+        ws.write_string_with_format(r, 0, *col_name, &styles.text)
+            .map_err(map_xlsx_err)?;
+        ws.write_string_with_format(r, 1, *status, &styles.text_center)
+            .map_err(map_xlsx_err)?;
+        ws.write_string_with_format(r, 2, *desc, &styles.text_wrap)
+            .map_err(map_xlsx_err)?;
+        r += 1;
+    }
+
+    r += 1;
+    ws.write_string_with_format(r, 0, "Catatan Penting:", &styles.guide_heading)
+        .map_err(map_xlsx_err)?;
+    r += 1;
+    for note in notes {
+        ws.write_string_with_format(r, 0, *note, &styles.guide_text)
+            .map_err(map_xlsx_err)?;
+        ws.merge_range(r, 0, r, 2, note, &styles.guide_text)
+            .map_err(map_xlsx_err)?;
+        r += 1;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Template Generator
+// ---------------------------------------------------------------------------
+
+pub fn generate_template(kind: TemplateKind) -> AppResult<Vec<u8>> {
+    let mut wb = Workbook::new();
+    let styles = ExcelStyles::new();
+
+    match kind {
+        TemplateKind::Products => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Produk").map_err(map_xlsx_err)?;
+            let headers = [
+                ("SKU", 16.0),
+                ("Barcode", 18.0),
+                ("Nama Produk *", 32.0),
+                ("Kategori", 20.0),
+                ("Satuan *", 12.0),
+                ("Harga Beli (HPP)", 18.0),
+                ("Harga Jual *", 18.0),
+                ("Stok Awal", 14.0),
+                ("Stok Minimum", 14.0),
+                ("Lokasi Rak", 14.0),
+                ("Kedaluwarsa (YYYY-MM-DD)", 24.0),
+                ("Keterangan", 28.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            #[allow(clippy::type_complexity)]
+            let examples: [(
+                &str,
+                &str,
+                &str,
+                &str,
+                &str,
+                i64,
+                i64,
+                f64,
+                f64,
+                &str,
+                &str,
+                &str,
+            ); 3] = [
+                (
+                    "SMB-001",
+                    "8992761001014",
+                    "Beras Ramos Setra 5 Kg",
+                    "Sembako",
+                    "Zak",
+                    68000,
+                    75000,
+                    25.0,
+                    5.0,
+                    "A-01",
+                    "",
+                    "Beras pulen premium",
+                ),
+                (
+                    "SMB-002",
+                    "8992761002028",
+                    "Minyak Goreng Bimoli 2L",
+                    "Sembako",
+                    "Pouch",
+                    32500,
+                    36000,
+                    40.0,
+                    10.0,
+                    "A-02",
+                    "2027-06-30",
+                    "Kemasan refill 2 liter",
+                ),
+                (
+                    "SMB-003",
+                    "8992761003032",
+                    "Gula Pasir Gulaku 1 Kg",
+                    "Sembako",
+                    "Kg",
+                    15500,
+                    18000,
+                    30.5,
+                    8.0,
+                    "A-03",
+                    "2027-12-31",
+                    "Mendukung stok desimal",
+                ),
+            ];
+
+            for (i, ex) in examples.iter().enumerate() {
+                let r = (i + 1) as u32;
+                let tf = if i % 2 == 1 {
+                    &styles.text_alt
+                } else {
+                    &styles.text
+                };
+                let mf = if i % 2 == 1 {
+                    &styles.money_alt
+                } else {
+                    &styles.money
+                };
+                let qf = if i % 2 == 1 {
+                    &styles.qty_alt
+                } else {
+                    &styles.qty
+                };
+                ws.write_string_with_format(r, 0, ex.0, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 1, ex.1, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 2, ex.2, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 3, ex.3, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 4, ex.4, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 5, ex.5 as f64, mf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 6, ex.6 as f64, mf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 7, ex.7, qf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 8, ex.8, qf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 9, ex.9, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 10, ex.10, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 11, ex.11, tf)
+                    .map_err(map_xlsx_err)?;
+            }
+
+            write_guide_sheet(
+                &mut wb,
+                &styles,
+                "Panduan Import Master Produk & Stok Awal",
+                &[
+                    ("SKU", "Opsional", "Kode unik produk (mis. SMB-001). Jika kosong, sistem membuat otomatis."),
+                    ("Barcode", "Opsional", "EAN-13 atau kode batang kemasan. Jangan pakai tanda kutip atau spasi."),
+                    ("Nama Produk *", "Wajib", "Nama lengkap produk yang muncul di kasir dan struk."),
+                    ("Kategori", "Opsional", "Contoh: Sembako, Minuman, Pupuk. Kategori baru dapat dibuat otomatis."),
+                    ("Satuan *", "Wajib", "Satuan dasar stok: Pcs, Kg, Liter, Zak, Dus, Botol, Pouch."),
+                    ("Harga Beli (HPP)", "Opsional", "Angka Rupiah bulat tanpa 'Rp' (mis. 68000). Default 0 jika kosong."),
+                    ("Harga Jual *", "Wajib", "Angka Rupiah bulat tanpa 'Rp' (mis. 75000). Tidak boleh negatif."),
+                    ("Stok Awal", "Opsional", "Mendukung desimal (mis. 12.5 untuk Kg/Liter). Tidak boleh negatif."),
+                    ("Stok Minimum", "Opsional", "Batas peringatan stok menipis di dashboard."),
+                    ("Lokasi Rak", "Opsional", "Contoh: A-01, Etalase Depan, Gudang 2."),
+                    ("Kedaluwarsa", "Opsional", "Format YYYY-MM-DD (contoh: 2027-06-30). Kosongkan jika tidak ada."),
+                    ("Keterangan", "Opsional", "Catatan tambahan produk."),
+                ],
+                &[
+                    "• Hapus atau ganti 3 baris contoh di sheet 'Produk' sebelum mengunggah data asli toko Anda.",
+                    "• Simpan berkas dalam format .xlsx, .xls, .ods, atau .csv (UTF-8).",
+                    "• Stok awal hanya dicatat sebagai saldo pembuka (OPENING) untuk produk baru.",
+                    "• Pada mode 'Update', harga & info produk diperbarui tanpa menimpa stok berjalan agar transaksi kasir tetap aman.",
+                ],
+            )?;
+        }
+        TemplateKind::CategoriesSuppliers => {
+            let ws_cat = wb.add_worksheet();
+            ws_cat.set_name("Kategori").map_err(map_xlsx_err)?;
+            let cat_headers = [
+                ("Nama Kategori *", 26.0),
+                ("Deskripsi", 38.0),
+                ("Urutan", 12.0),
+            ];
+            apply_header_row(ws_cat, &cat_headers, &styles)?;
+            let cat_examples = [
+                ("Sembako", "Beras, minyak, gula, tepung, mie instan", 1),
+                ("Minuman", "Air mineral, teh, kopi, susu kemasan", 2),
+                (
+                    "Kebutuhan Rumah",
+                    "Sabun, deterjen, tisu, pembersih lantai",
+                    3,
+                ),
+            ];
+            for (i, ex) in cat_examples.iter().enumerate() {
+                let r = (i + 1) as u32;
+                let tf = if i % 2 == 1 {
+                    &styles.text_alt
+                } else {
+                    &styles.text
+                };
+                let qf = if i % 2 == 1 {
+                    &styles.qty_alt
+                } else {
+                    &styles.qty
+                };
+                ws_cat
+                    .write_string_with_format(r, 0, ex.0, tf)
+                    .map_err(map_xlsx_err)?;
+                ws_cat
+                    .write_string_with_format(r, 1, ex.1, tf)
+                    .map_err(map_xlsx_err)?;
+                ws_cat
+                    .write_number_with_format(r, 2, ex.2 as f64, qf)
+                    .map_err(map_xlsx_err)?;
+            }
+
+            let ws_sup = wb.add_worksheet();
+            ws_sup.set_name("Suplier").map_err(map_xlsx_err)?;
+            let sup_headers = [
+                ("Kode", 14.0),
+                ("Nama Suplier *", 30.0),
+                ("Nama Kontak", 22.0),
+                ("Telepon", 18.0),
+                ("Alamat", 36.0),
+                ("Catatan", 28.0),
+            ];
+            apply_header_row(ws_sup, &sup_headers, &styles)?;
+            let sup_examples = [
+                (
+                    "SUP-001",
+                    "CV Sumber Pangan Jaya",
+                    "Bpk. Hendra",
+                    "081234567890",
+                    "Jl. Raya Pasar Induk No. 12",
+                    "Tempo 14 hari",
+                ),
+                (
+                    "SUP-002",
+                    "PT Distribusi Nusantara",
+                    "Ibu Ratna",
+                    "085611223344",
+                    "Jl. Industri Barat Kav. 8",
+                    "Pengiriman Selasa & Jumat",
+                ),
+                (
+                    "SUP-003",
+                    "UD Berkah Makmur",
+                    "Bpk. Agus",
+                    "082199887766",
+                    "Jl. Ahmad Yani No. 45",
+                    "Minimal order 5 karton",
+                ),
+            ];
+            for (i, ex) in sup_examples.iter().enumerate() {
+                let r = (i + 1) as u32;
+                let tf = if i % 2 == 1 {
+                    &styles.text_alt
+                } else {
+                    &styles.text
+                };
+                ws_sup
+                    .write_string_with_format(r, 0, ex.0, tf)
+                    .map_err(map_xlsx_err)?;
+                ws_sup
+                    .write_string_with_format(r, 1, ex.1, tf)
+                    .map_err(map_xlsx_err)?;
+                ws_sup
+                    .write_string_with_format(r, 2, ex.2, tf)
+                    .map_err(map_xlsx_err)?;
+                ws_sup
+                    .write_string_with_format(r, 3, ex.3, tf)
+                    .map_err(map_xlsx_err)?;
+                ws_sup
+                    .write_string_with_format(r, 4, ex.4, tf)
+                    .map_err(map_xlsx_err)?;
+                ws_sup
+                    .write_string_with_format(r, 5, ex.5, tf)
+                    .map_err(map_xlsx_err)?;
+            }
+
+            write_guide_sheet(
+                &mut wb,
+                &styles,
+                "Panduan Import Kategori & Suplier",
+                &[
+                    ("Sheet 'Kategori'", "Info", "Berisi daftar kategori produk. Kolom wajib: Nama Kategori *."),
+                    ("Sheet 'Suplier'", "Info", "Berisi daftar pemasok barang. Kolom wajib: Nama Suplier *."),
+                    ("Kode Suplier", "Opsional", "Jika kosong, sistem membuat kode otomatis SUP-xxxx."),
+                    ("Urutan Kategori", "Opsional", "Angka urutan tampil kategori di layar kasir (0, 1, 2...)."),
+                ],
+                &[
+                    "• Anda dapat mengisi salah satu sheet saja (Kategori saja atau Suplier saja) maupun keduanya sekaligus.",
+                    "• Nama kategori yang sama (tidak membedakan huruf besar/kecil) akan terdeteksi sebagai duplikat.",
+                ],
+            )?;
+        }
+        TemplateKind::Customers => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Pelanggan").map_err(map_xlsx_err)?;
+            let headers = [
+                ("Kode", 14.0),
+                ("Nama Pelanggan *", 30.0),
+                ("Telepon", 18.0),
+                ("Alamat", 36.0),
+                ("Limit Kasbon", 18.0),
+                ("Catatan", 28.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+            let examples = [
+                (
+                    "PLG-001",
+                    "Warung Bu Siti",
+                    "081355667788",
+                    "RT 03 RW 02 Desa Sukamaju",
+                    2000000,
+                    "Langganan grosir mingguan",
+                ),
+                (
+                    "PLG-002",
+                    "Toko Barokah",
+                    "085744332211",
+                    "Jl. Kenanga No. 17",
+                    5000000,
+                    "Jatuh tempo 30 hari",
+                ),
+                (
+                    "PLG-003",
+                    "Bpk. Wahyu",
+                    "087812340000",
+                    "Perumahan Asri Blok B4",
+                    500000,
+                    "Member tetap",
+                ),
+            ];
+            for (i, ex) in examples.iter().enumerate() {
+                let r = (i + 1) as u32;
+                let tf = if i % 2 == 1 {
+                    &styles.text_alt
+                } else {
+                    &styles.text
+                };
+                let mf = if i % 2 == 1 {
+                    &styles.money_alt
+                } else {
+                    &styles.money
+                };
+                ws.write_string_with_format(r, 0, ex.0, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 1, ex.1, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 2, ex.2, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 3, ex.3, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 4, ex.4 as f64, mf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 5, ex.5, tf)
+                    .map_err(map_xlsx_err)?;
+            }
+
+            write_guide_sheet(
+                &mut wb,
+                &styles,
+                "Panduan Import Data Pelanggan",
+                &[
+                    ("Kode", "Opsional", "Kode unik pelanggan (mis. PLG-001). Kosongkan agar dibuat otomatis."),
+                    ("Nama Pelanggan *", "Wajib", "Nama lengkap pelanggan, warung, atau toko."),
+                    ("Telepon", "Opsional", "Nomor telepon/WhatsApp untuk penagihan atau struk."),
+                    ("Alamat", "Opsional", "Alamat pengiriman atau domisili."),
+                    ("Limit Kasbon", "Opsional", "Batas maksimal hutang (Rupiah bulat, 0 = tanpa batas/tunai saja)."),
+                    ("Catatan", "Opsional", "Catatan tambahan."),
+                ],
+                &[
+                    "• Saldo hutang awal tidak diubah lewat import pelanggan demi menjaga akurasi buku besar piutang.",
+                    "• Jika Kode sudah terdaftar di database, Anda dapat memilih mode Lewati atau Update saat commit.",
+                ],
+            )?;
+        }
+        TemplateKind::StockOpname => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Stock Opname").map_err(map_xlsx_err)?;
+            let headers = [
+                ("SKU / Barcode *", 22.0),
+                ("Nama Produk (Referensi)", 32.0),
+                ("Stok Sistem (Referensi)", 20.0),
+                ("Stok Fisik *", 16.0),
+                ("Catatan", 30.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+            let examples = [
+                (
+                    "SMB-001",
+                    "Beras Ramos Setra 5 Kg",
+                    25.0,
+                    24.0,
+                    "1 zak rusak di gudang",
+                ),
+                (
+                    "8992761002028",
+                    "Minyak Goreng Bimoli 2L",
+                    40.0,
+                    40.0,
+                    "Cocok",
+                ),
+                (
+                    "SMB-003",
+                    "Gula Pasir Gulaku 1 Kg",
+                    30.5,
+                    31.0,
+                    "Selisih +0.5 Kg",
+                ),
+            ];
+            for (i, ex) in examples.iter().enumerate() {
+                let r = (i + 1) as u32;
+                let tf = if i % 2 == 1 {
+                    &styles.text_alt
+                } else {
+                    &styles.text
+                };
+                let qf = if i % 2 == 1 {
+                    &styles.qty_alt
+                } else {
+                    &styles.qty
+                };
+                ws.write_string_with_format(r, 0, ex.0, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 1, ex.1, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 2, ex.2, qf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 3, ex.3, qf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 4, ex.4, tf)
+                    .map_err(map_xlsx_err)?;
+            }
+
+            write_guide_sheet(
+                &mut wb,
+                &styles,
+                "Panduan Import Stock Opname",
+                &[
+                    ("SKU / Barcode *", "Wajib", "Isi dengan SKU atau Barcode produk yang sudah terdaftar di TokoLoka."),
+                    ("Nama Produk (Referensi)", "Opsional", "Hanya sebagai bantuan baca; sistem mencocokkan lewat SKU / Barcode."),
+                    ("Stok Sistem (Referensi)", "Opsional", "Sistem otomatis membaca stok aktual database saat preview & commit."),
+                    ("Stok Fisik *", "Wajib", "Jumlah fisik hasil hitung ulang (mendukung desimal, minimal 0)."),
+                    ("Catatan", "Opsional", "Alasan selisih, mis. barang rusak, kedaluwarsa, atau salah hitung."),
+                ],
+                &[
+                    "• Saat di-commit, TokoLoka membuat sesi Stock Opname FINAL dan mencatat seluruh selisih ke Kartu Stok.",
+                    "• Pastikan semua kasir selesai memproses transaksi sebelum menjalankan opname massal.",
+                ],
+            )?;
+        }
+    }
+
+    wb.save_to_buffer().map_err(map_xlsx_err)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Parsing helpers for Import Preview
+// ---------------------------------------------------------------------------
+
+type SheetRows = (String, Vec<Vec<String>>);
+
+fn data_to_string(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => s.trim().to_string(),
+        Data::Float(f) => {
+            if (f.fract()).abs() < 1e-9 && f.abs() < 1e15 {
+                format!("{:.0}", f)
+            } else {
+                f.to_string()
+            }
+        }
+        Data::Int(i) => i.to_string(),
+        Data::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        Data::DateTime(dt) => {
+            let serial = dt.as_f64();
+            if serial.is_finite() && (1.0..2_958_466.0).contains(&serial) {
+                let days = serial.floor() as i64;
+                if let Some(epoch) = NaiveDate::from_ymd_opt(1899, 12, 30) {
+                    if let Some(date) = epoch.checked_add_signed(chrono::Duration::days(days)) {
+                        return date.format("%Y-%m-%d").to_string();
+                    }
+                }
+            }
+            dt.to_string()
+        }
+        Data::DateTimeIso(s) | Data::DurationIso(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() >= 10 && NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d").is_ok()
+            {
+                trimmed[..10].to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Data::Error(_) => String::new(),
+    }
+}
+
+fn read_sheets_from_bytes(bytes: &[u8]) -> AppResult<Vec<SheetRows>> {
+    if bytes.is_empty() {
+        return Err(AppError::Validation("Berkas import kosong.".to_string()));
+    }
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(AppError::Validation(
+            "Ukuran berkas import melebihi batas maksimal 25 MB.".to_string(),
+        ));
+    }
+
+    if let Ok(mut workbook) = open_workbook_auto_from_rs(Cursor::new(bytes)) {
+        let names = workbook.sheet_names().to_vec();
+        let mut sheets = Vec::new();
+        for name in names {
+            if let Ok(range) = workbook.worksheet_range(&name) {
+                let rows: Vec<Vec<String>> = range
+                    .rows()
+                    .map(|row| row.iter().map(data_to_string).collect())
+                    .collect();
+                sheets.push((name, rows));
+            }
+        }
+        if !sheets.is_empty() {
+            return Ok(sheets);
+        }
+    }
+
+    // Fallback ke CSV (deteksi pemisah `;` atau `,`, buang UTF-8 BOM)
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        AppError::Validation(
+            "Format berkas tidak dikenali. Gunakan berkas Excel (.xlsx, .xls, .ods) atau CSV UTF-8."
+                .to_string(),
+        )
+    })?;
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first_line = clean.lines().next().unwrap_or("");
+    let delimiter = if first_line.matches(';').count() > first_line.matches(',').count() {
+        b';'
+    } else if first_line.matches('\t').count() > first_line.matches(',').count() {
+        b'\t'
+    } else {
+        b','
+    };
+
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .delimiter(delimiter)
+        .flexible(true)
+        .from_reader(clean.as_bytes());
+
+    let mut rows = Vec::new();
+    for result in rdr.records() {
+        let rec =
+            result.map_err(|e| AppError::Validation(format!("Gagal membaca baris CSV: {e}")))?;
+        rows.push(rec.iter().map(|s| s.trim().to_string()).collect());
+    }
+    if rows.is_empty() {
+        return Err(AppError::Validation(
+            "Berkas CSV tidak berisi data.".to_string(),
+        ));
+    }
+    Ok(vec![("CSV".to_string(), rows)])
+}
+
+fn norm_header(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .replace('*', "")
+        .replace(['(', ')', '/', '-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_header_map(headers: &[String]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for (idx, h) in headers.iter().enumerate() {
+        let key = norm_header(h);
+        if !key.is_empty() {
+            map.entry(key).or_insert(idx);
+        }
+    }
+    map
+}
+
+fn get_cell<'a>(row: &'a [String], hmap: &HashMap<String, usize>, aliases: &[&str]) -> &'a str {
+    for alias in aliases {
+        if let Some(&idx) = hmap.get(&norm_header(alias)) {
+            if let Some(val) = row.get(idx) {
+                return val.trim();
+            }
+        }
+    }
+    ""
+}
+
+fn parse_rupiah_i64(raw: &str) -> Result<i64, String> {
+    let cleaned = raw
+        .trim()
+        .replace("Rp", "")
+        .replace("rp", "")
+        .replace(' ', "");
+    if cleaned.is_empty() {
+        return Ok(0);
+    }
+    // Tangani angka Indonesia seperti "15.000" atau "15.000,00" maupun "15000.0"
+    let normalized = if cleaned.contains(',') && cleaned.contains('.') {
+        // Jika koma muncul setelah titik -> format ID "15.000,50"
+        if cleaned.rfind(',') > cleaned.rfind('.') {
+            cleaned.replace('.', "").replace(',', ".")
+        } else {
+            cleaned.replace(',', "")
+        }
+    } else if cleaned.contains(',') {
+        // "15,000" (ribuan EN) vs "15,5" (desimal ID)
+        let parts: Vec<&str> = cleaned.split(',').collect();
+        if parts.len() == 2
+            && parts[1].len() == 3
+            && parts[0].chars().all(|c| c.is_ascii_digit() || c == '-')
+        {
+            cleaned.replace(',', "")
+        } else {
+            cleaned.replace(',', ".")
+        }
+    } else if cleaned.matches('.').count() > 1 {
+        cleaned.replace('.', "")
+    } else {
+        // Satu titik: "15.000" -> ribuan, sedangkan "15000.0" -> float
+        let parts: Vec<&str> = cleaned.split('.').collect();
+        if parts.len() == 2 && parts[1].len() == 3 && parts[0].len() <= 3 {
+            cleaned.replace('.', "")
+        } else {
+            cleaned
+        }
+    };
+
+    let val: f64 = normalized
+        .parse()
+        .map_err(|_| format!("Nilai angka '{raw}' tidak valid."))?;
+    if !val.is_finite() {
+        return Err(format!("Nilai angka '{raw}' tidak valid."));
+    }
+    Ok(val.round() as i64)
+}
+
+fn parse_qty_f64(raw: &str) -> Result<f64, String> {
+    let cleaned = raw.trim().replace(' ', "");
+    if cleaned.is_empty() {
+        return Ok(0.0);
+    }
+    let normalized = if cleaned.contains(',') && cleaned.contains('.') {
+        if cleaned.rfind(',') > cleaned.rfind('.') {
+            cleaned.replace('.', "").replace(',', ".")
+        } else {
+            cleaned.replace(',', "")
+        }
+    } else if cleaned.contains(',') {
+        cleaned.replace(',', ".")
+    } else {
+        cleaned
+    };
+
+    let val: f64 = normalized
+        .parse()
+        .map_err(|_| format!("Jumlah '{raw}' bukan angka yang valid."))?;
+    if !val.is_finite() {
+        return Err(format!("Jumlah '{raw}' tidak valid."));
+    }
+    Ok(round_qty(val))
+}
+
+fn is_blank_row(row: &[String]) -> bool {
+    row.iter().all(|c| c.trim().is_empty())
+}
+
+fn validate_ymd(raw: &str) -> Result<Option<String>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if t.len() >= 10 { &t[..10] } else { t };
+    if NaiveDate::parse_from_str(candidate, "%Y-%m-%d").is_ok() {
+        Ok(Some(candidate.to_string()))
+    } else if let Ok(d) = NaiveDate::parse_from_str(t, "%d/%m/%Y") {
+        Ok(Some(d.format("%Y-%m-%d").to_string()))
+    } else if let Ok(d) = NaiveDate::parse_from_str(t, "%d-%m-%Y") {
+        Ok(Some(d.format("%Y-%m-%d").to_string()))
+    } else {
+        Err(format!(
+            "Format tanggal '{t}' tidak valid. Gunakan YYYY-MM-DD (mis. 2027-06-30)."
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Preview Import
+// ---------------------------------------------------------------------------
+
+pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResult<ImportPreview> {
+    let sheets = read_sheets_from_bytes(bytes)?;
+    let mut rows_out = Vec::new();
+    let mut errors_out = Vec::new();
+    let mut warnings = Vec::new();
+    let mut missing_cats = BTreeSet::new();
+
+    match kind {
+        ImportKind::Products => {
+            let (_name, sheet_rows) =
+                pick_data_sheet(&sheets, &["produk", "product", "master produk"]);
+            if sheet_rows.len() < 2 {
+                return Err(AppError::Validation(
+                    "Sheet produk tidak memiliki baris data di bawah baris judul.".to_string(),
+                ));
+            }
+            let hmap = build_header_map(&sheet_rows[0]);
+            if !has_any_header(&hmap, &["nama produk", "nama", "name", "product name"]) {
+                return Err(AppError::Validation(
+                    "Kolom wajib 'Nama Produk' tidak ditemukan pada baris judul. Gunakan template resmi TokoLoka."
+                        .to_string(),
+                ));
+            }
+
+            let (existing_skus, existing_barcodes, existing_cats) = db.with_conn(|conn| {
+                let skus = load_string_set(conn, "SELECT UPPER(sku) FROM products")?;
+                let bcs = load_string_set(
+                    conn,
+                    "SELECT barcode FROM products WHERE is_active = 1 AND barcode IS NOT NULL AND barcode != ''",
+                )?;
+                let cats = load_string_set(conn, "SELECT LOWER(name) FROM categories")?;
+                Ok((skus, bcs, cats))
+            })?;
+
+            let mut seen_skus = HashSet::new();
+            let mut seen_bcs = HashSet::new();
+
+            for (i, row) in sheet_rows.iter().enumerate().skip(1) {
+                if is_blank_row(row) {
+                    continue;
+                }
+                let excel_row = i + 1;
+                let mut row_errs = Vec::new();
+                let mut is_dup = false;
+
+                let sku =
+                    get_cell(row, &hmap, &["sku", "kode sku", "kode produk", "kode"]).to_string();
+                let barcode =
+                    get_cell(row, &hmap, &["barcode", "kode batang", "ean", "ean13"]).to_string();
+                let name = get_cell(row, &hmap, &["nama produk", "nama", "name", "product name"])
+                    .to_string();
+                let category = get_cell(row, &hmap, &["kategori", "category"]).to_string();
+                let base_unit_raw =
+                    get_cell(row, &hmap, &["satuan", "satuan dasar", "unit", "base unit"]);
+                let base_unit = if base_unit_raw.is_empty() {
+                    "Pcs".to_string()
+                } else {
+                    base_unit_raw.to_string()
+                };
+                let buy_raw = get_cell(
+                    row,
+                    &hmap,
+                    &["harga beli hpp", "harga beli", "hpp", "buy price", "modal"],
+                );
+                let sell_raw = get_cell(row, &hmap, &["harga jual", "sell price", "harga"]);
+                let stock_raw = get_cell(row, &hmap, &["stok awal", "stok", "stock", "stock qty"]);
+                let min_raw = get_cell(row, &hmap, &["stok minimum", "stok min", "min stock"]);
+                let rack = get_cell(row, &hmap, &["lokasi rak", "rak", "rack", "rack location"])
+                    .to_string();
+                let exp_raw = get_cell(
+                    row,
+                    &hmap,
+                    &[
+                        "kedaluwarsa yyyy mm dd",
+                        "kedaluwarsa",
+                        "expired",
+                        "expired date",
+                        "exp",
+                    ],
+                );
+                let desc = get_cell(
+                    row,
+                    &hmap,
+                    &["keterangan", "deskripsi", "catatan", "description"],
+                )
+                .to_string();
+
+                if name.is_empty() {
+                    push_err(
+                        &mut row_errs,
+                        &mut errors_out,
+                        excel_row,
+                        "Nama Produk",
+                        "Nama produk wajib diisi.",
+                    );
+                }
+
+                let buy_price = match parse_rupiah_i64(buy_raw) {
+                    Ok(v) if v < 0 => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Harga Beli",
+                            "Harga beli tidak boleh negatif.",
+                        );
+                        0
+                    }
+                    Ok(v) => v,
+                    Err(msg) => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Harga Beli",
+                            &msg,
+                        );
+                        0
+                    }
+                };
+
+                let sell_price = if sell_raw.is_empty() {
+                    push_err(
+                        &mut row_errs,
+                        &mut errors_out,
+                        excel_row,
+                        "Harga Jual",
+                        "Harga jual wajib diisi.",
+                    );
+                    0
+                } else {
+                    match parse_rupiah_i64(sell_raw) {
+                        Ok(v) if v < 0 => {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "Harga Jual",
+                                "Harga jual tidak boleh negatif.",
+                            );
+                            0
+                        }
+                        Ok(v) => v,
+                        Err(msg) => {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "Harga Jual",
+                                &msg,
+                            );
+                            0
+                        }
+                    }
+                };
+
+                let stock_qty = match parse_qty_f64(stock_raw) {
+                    Ok(v) if v < 0.0 => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Stok Awal",
+                            "Stok awal tidak boleh negatif.",
+                        );
+                        0.0
+                    }
+                    Ok(v) => v,
+                    Err(msg) => {
+                        push_err(&mut row_errs, &mut errors_out, excel_row, "Stok Awal", &msg);
+                        0.0
+                    }
+                };
+
+                let min_stock = match parse_qty_f64(min_raw) {
+                    Ok(v) if v < 0.0 => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Stok Minimum",
+                            "Stok minimum tidak boleh negatif.",
+                        );
+                        0.0
+                    }
+                    Ok(v) => v,
+                    Err(msg) => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Stok Minimum",
+                            &msg,
+                        );
+                        0.0
+                    }
+                };
+
+                let expired_date = match validate_ymd(exp_raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Kedaluwarsa",
+                            &msg,
+                        );
+                        None
+                    }
+                };
+
+                if !sku.is_empty() {
+                    let up = sku.to_uppercase();
+                    if !seen_skus.insert(up.clone()) {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "SKU",
+                            &format!("SKU '{sku}' duplikat di dalam berkas import."),
+                        );
+                    } else if existing_skus.contains(&up) {
+                        is_dup = true;
+                    }
+                }
+
+                if !barcode.is_empty() {
+                    if !seen_bcs.insert(barcode.clone()) {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Barcode",
+                            &format!("Barcode '{barcode}' duplikat di dalam berkas import."),
+                        );
+                    } else if existing_barcodes.contains(&barcode) {
+                        is_dup = true;
+                    }
+                }
+
+                if !category.is_empty() && !existing_cats.contains(&category.to_lowercase()) {
+                    missing_cats.insert(category.clone());
+                }
+
+                let is_valid = row_errs.is_empty();
+                rows_out.push(ImportPreviewRow {
+                    row: excel_row,
+                    data: json!({
+                        "row": excel_row,
+                        "sku": sku,
+                        "barcode": barcode,
+                        "name": name,
+                        "category": category,
+                        "base_unit": base_unit,
+                        "buy_price_avg": buy_price,
+                        "sell_price": sell_price,
+                        "stock_qty": stock_qty,
+                        "min_stock": min_stock,
+                        "rack_location": rack,
+                        "expired_date": expired_date,
+                        "description": desc,
+                    }),
+                    is_valid,
+                    is_duplicate: is_dup,
+                    errors: row_errs,
+                });
+            }
+
+            if !missing_cats.is_empty() {
+                warnings.push(format!(
+                    "Ditemukan {} kategori baru yang belum ada di database. Centang opsi 'Buat kategori baru otomatis' saat menyimpan.",
+                    missing_cats.len()
+                ));
+            }
+        }
+        ImportKind::CategoriesSuppliers => {
+            let (existing_cats, existing_sup_codes) = db.with_conn(|conn| {
+                let cats = load_string_set(conn, "SELECT LOWER(name) FROM categories")?;
+                let codes = load_string_set(conn, "SELECT UPPER(code) FROM suppliers")?;
+                Ok((cats, codes))
+            })?;
+
+            let mut seen_cats = HashSet::new();
+            let mut seen_sup_codes = HashSet::new();
+            let mut matched_any_sheet = false;
+
+            for (sheet_name, sheet_rows) in &sheets {
+                let lower_name = sheet_name.to_lowercase();
+                if lower_name.contains("panduan") || sheet_rows.len() < 2 {
+                    continue;
+                }
+                let hmap = build_header_map(&sheet_rows[0]);
+                let is_cat_sheet = lower_name.contains("kategori")
+                    || lower_name.contains("category")
+                    || has_any_header(&hmap, &["nama kategori", "category name"]);
+                let is_sup_sheet = lower_name.contains("suplier")
+                    || lower_name.contains("supplier")
+                    || has_any_header(&hmap, &["nama suplier", "nama supplier", "supplier name"]);
+
+                if is_cat_sheet && !is_sup_sheet {
+                    matched_any_sheet = true;
+                    for (i, row) in sheet_rows.iter().enumerate().skip(1) {
+                        if is_blank_row(row) {
+                            continue;
+                        }
+                        let excel_row = i + 1;
+                        let mut row_errs = Vec::new();
+                        let mut is_dup = false;
+
+                        let name =
+                            get_cell(row, &hmap, &["nama kategori", "nama", "name"]).to_string();
+                        let desc =
+                            get_cell(row, &hmap, &["deskripsi", "keterangan", "description"])
+                                .to_string();
+                        let sort_raw = get_cell(row, &hmap, &["urutan", "sort", "sort order"]);
+                        let sort_order = match parse_rupiah_i64(sort_raw) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                push_err(&mut row_errs, &mut errors_out, excel_row, "Urutan", &msg);
+                                0
+                            }
+                        };
+
+                        if name.is_empty() {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "Nama Kategori",
+                                "Nama kategori wajib diisi.",
+                            );
+                        } else {
+                            let lc = name.to_lowercase();
+                            if !seen_cats.insert(lc.clone()) {
+                                push_err(
+                                    &mut row_errs,
+                                    &mut errors_out,
+                                    excel_row,
+                                    "Nama Kategori",
+                                    &format!("Kategori '{name}' duplikat di dalam berkas."),
+                                );
+                            } else if existing_cats.contains(&lc) {
+                                is_dup = true;
+                            }
+                        }
+
+                        rows_out.push(ImportPreviewRow {
+                            row: excel_row,
+                            data: json!({
+                                "row": excel_row,
+                                "entity": "category",
+                                "name": name,
+                                "description": desc,
+                                "sort_order": sort_order,
+                            }),
+                            is_valid: row_errs.is_empty(),
+                            is_duplicate: is_dup,
+                            errors: row_errs,
+                        });
+                    }
+                } else if is_sup_sheet {
+                    matched_any_sheet = true;
+                    for (i, row) in sheet_rows.iter().enumerate().skip(1) {
+                        if is_blank_row(row) {
+                            continue;
+                        }
+                        let excel_row = i + 1;
+                        let mut row_errs = Vec::new();
+                        let mut is_dup = false;
+
+                        let code =
+                            get_cell(row, &hmap, &["kode", "kode suplier", "code"]).to_string();
+                        let name = get_cell(
+                            row,
+                            &hmap,
+                            &["nama suplier", "nama supplier", "nama", "name"],
+                        )
+                        .to_string();
+                        let contact = get_cell(
+                            row,
+                            &hmap,
+                            &["nama kontak", "kontak", "pic", "contact person"],
+                        )
+                        .to_string();
+                        let phone =
+                            get_cell(row, &hmap, &["telepon", "hp", "telp", "whatsapp", "phone"])
+                                .to_string();
+                        let address = get_cell(row, &hmap, &["alamat", "address"]).to_string();
+                        let notes =
+                            get_cell(row, &hmap, &["catatan", "keterangan", "notes"]).to_string();
+
+                        if name.is_empty() {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "Nama Suplier",
+                                "Nama suplier wajib diisi.",
+                            );
+                        }
+                        if !code.is_empty() {
+                            let up = code.to_uppercase();
+                            if !seen_sup_codes.insert(up.clone()) {
+                                push_err(
+                                    &mut row_errs,
+                                    &mut errors_out,
+                                    excel_row,
+                                    "Kode",
+                                    &format!("Kode suplier '{code}' duplikat di dalam berkas."),
+                                );
+                            } else if existing_sup_codes.contains(&up) {
+                                is_dup = true;
+                            }
+                        }
+
+                        rows_out.push(ImportPreviewRow {
+                            row: excel_row,
+                            data: json!({
+                                "row": excel_row,
+                                "entity": "supplier",
+                                "code": code,
+                                "name": name,
+                                "contact_person": contact,
+                                "phone": phone,
+                                "address": address,
+                                "notes": notes,
+                            }),
+                            is_valid: row_errs.is_empty(),
+                            is_duplicate: is_dup,
+                            errors: row_errs,
+                        });
+                    }
+                }
+            }
+
+            if !matched_any_sheet {
+                return Err(AppError::Validation(
+                    "Tidak ditemukan sheet 'Kategori' atau 'Suplier' yang valid. Gunakan template resmi TokoLoka."
+                        .to_string(),
+                ));
+            }
+        }
+        ImportKind::Customers => {
+            let (_name, sheet_rows) = pick_data_sheet(&sheets, &["pelanggan", "customer"]);
+            if sheet_rows.len() < 2 {
+                return Err(AppError::Validation(
+                    "Sheet pelanggan tidak memiliki baris data di bawah baris judul.".to_string(),
+                ));
+            }
+            let hmap = build_header_map(&sheet_rows[0]);
+            if !has_any_header(&hmap, &["nama pelanggan", "nama", "name"]) {
+                return Err(AppError::Validation(
+                    "Kolom wajib 'Nama Pelanggan' tidak ditemukan pada baris judul.".to_string(),
+                ));
+            }
+
+            let existing_codes =
+                db.with_conn(|conn| load_string_set(conn, "SELECT UPPER(code) FROM customers"))?;
+            let mut seen_codes = HashSet::new();
+
+            for (i, row) in sheet_rows.iter().enumerate().skip(1) {
+                if is_blank_row(row) {
+                    continue;
+                }
+                let excel_row = i + 1;
+                let mut row_errs = Vec::new();
+                let mut is_dup = false;
+
+                let code = get_cell(row, &hmap, &["kode", "kode pelanggan", "code"]).to_string();
+                let name = get_cell(row, &hmap, &["nama pelanggan", "nama", "name"]).to_string();
+                let phone = get_cell(row, &hmap, &["telepon", "hp", "telp", "whatsapp", "phone"])
+                    .to_string();
+                let address = get_cell(row, &hmap, &["alamat", "address"]).to_string();
+                let limit_raw = get_cell(
+                    row,
+                    &hmap,
+                    &["limit kasbon", "batas kasbon", "credit limit", "limit"],
+                );
+                let notes = get_cell(row, &hmap, &["catatan", "keterangan", "notes"]).to_string();
+
+                if name.is_empty() {
+                    push_err(
+                        &mut row_errs,
+                        &mut errors_out,
+                        excel_row,
+                        "Nama Pelanggan",
+                        "Nama pelanggan wajib diisi.",
+                    );
+                }
+                let credit_limit = match parse_rupiah_i64(limit_raw) {
+                    Ok(v) if v < 0 => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Limit Kasbon",
+                            "Limit kasbon tidak boleh negatif.",
+                        );
+                        0
+                    }
+                    Ok(v) => v,
+                    Err(msg) => {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Limit Kasbon",
+                            &msg,
+                        );
+                        0
+                    }
+                };
+                if !code.is_empty() {
+                    let up = code.to_uppercase();
+                    if !seen_codes.insert(up.clone()) {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "Kode",
+                            &format!("Kode pelanggan '{code}' duplikat di dalam berkas."),
+                        );
+                    } else if existing_codes.contains(&up) {
+                        is_dup = true;
+                    }
+                }
+
+                rows_out.push(ImportPreviewRow {
+                    row: excel_row,
+                    data: json!({
+                        "row": excel_row,
+                        "code": code,
+                        "name": name,
+                        "phone": phone,
+                        "address": address,
+                        "credit_limit": credit_limit,
+                        "notes": notes,
+                    }),
+                    is_valid: row_errs.is_empty(),
+                    is_duplicate: is_dup,
+                    errors: row_errs,
+                });
+            }
+        }
+        ImportKind::StockOpname => {
+            let (_name, sheet_rows) = pick_data_sheet(&sheets, &["opname", "stock", "stok"]);
+            if sheet_rows.len() < 2 {
+                return Err(AppError::Validation(
+                    "Sheet stock opname tidak memiliki baris data di bawah baris judul."
+                        .to_string(),
+                ));
+            }
+            let hmap = build_header_map(&sheet_rows[0]);
+            if !has_any_header(&hmap, &["sku barcode", "sku", "barcode", "kode"]) {
+                return Err(AppError::Validation(
+                    "Kolom wajib 'SKU / Barcode' tidak ditemukan pada baris judul.".to_string(),
+                ));
+            }
+
+            let mut seen_product_ids = HashSet::new();
+
+            for (i, row) in sheet_rows.iter().enumerate().skip(1) {
+                if is_blank_row(row) {
+                    continue;
+                }
+                let excel_row = i + 1;
+                let mut row_errs = Vec::new();
+
+                let key = get_cell(
+                    row,
+                    &hmap,
+                    &["sku barcode", "sku", "barcode", "kode produk", "kode"],
+                )
+                .to_string();
+                let counted_raw = get_cell(
+                    row,
+                    &hmap,
+                    &[
+                        "stok fisik",
+                        "fisik",
+                        "counted qty",
+                        "qty fisik",
+                        "hasil hitung",
+                    ],
+                );
+                let notes = get_cell(row, &hmap, &["catatan", "keterangan", "notes"]).to_string();
+
+                let mut matched: Option<(String, String, String, f64)> = None;
+                if key.is_empty() {
+                    push_err(
+                        &mut row_errs,
+                        &mut errors_out,
+                        excel_row,
+                        "SKU / Barcode",
+                        "SKU atau Barcode wajib diisi.",
+                    );
+                } else {
+                    matched = db.with_conn(|conn| {
+                        conn.query_row(
+                            "SELECT id, sku, name, stock_qty FROM products
+                             WHERE (UPPER(sku) = UPPER(?1) OR barcode = ?1) AND is_active = 1
+                             LIMIT 1",
+                            params![key],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()
+                        .map_err(Into::into)
+                    })?;
+                    if let Some((ref pid, _, _, _)) = matched {
+                        if !seen_product_ids.insert(pid.clone()) {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "SKU / Barcode",
+                                &format!("Produk '{key}' muncul lebih dari satu kali dalam berkas opname."),
+                            );
+                        }
+                    } else {
+                        push_err(
+                            &mut row_errs,
+                            &mut errors_out,
+                            excel_row,
+                            "SKU / Barcode",
+                            &format!(
+                                "Produk dengan SKU/Barcode '{key}' tidak ditemukan di database."
+                            ),
+                        );
+                    }
+                }
+
+                let counted_qty = if counted_raw.is_empty() {
+                    push_err(
+                        &mut row_errs,
+                        &mut errors_out,
+                        excel_row,
+                        "Stok Fisik",
+                        "Stok fisik wajib diisi.",
+                    );
+                    0.0
+                } else {
+                    match parse_qty_f64(counted_raw) {
+                        Ok(v) if v < 0.0 => {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "Stok Fisik",
+                                "Stok fisik tidak boleh negatif.",
+                            );
+                            0.0
+                        }
+                        Ok(v) => v,
+                        Err(msg) => {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "Stok Fisik",
+                                &msg,
+                            );
+                            0.0
+                        }
+                    }
+                };
+
+                let (pid, sku, name, sys_qty) = matched.unwrap_or_default();
+                let diff_qty = round_qty(counted_qty - sys_qty);
+
+                rows_out.push(ImportPreviewRow {
+                    row: excel_row,
+                    data: json!({
+                        "row": excel_row,
+                        "product_id": pid,
+                        "key": key,
+                        "sku": sku,
+                        "name": name,
+                        "system_qty": sys_qty,
+                        "counted_qty": counted_qty,
+                        "diff_qty": diff_qty,
+                        "notes": notes,
+                    }),
+                    is_valid: row_errs.is_empty(),
+                    is_duplicate: false,
+                    errors: row_errs,
+                });
+            }
+        }
+    }
+
+    let total_rows = rows_out.len();
+    let error_rows = rows_out.iter().filter(|r| !r.is_valid).count();
+    let valid_rows = total_rows - error_rows;
+    let duplicate_rows = rows_out.iter().filter(|r| r.is_duplicate).count();
+
+    if duplicate_rows > 0 {
+        warnings.push(format!(
+            "Terdeteksi {duplicate_rows} baris yang sudah ada di database. Anda dapat memilih Lewati atau Update sebelum menyimpan."
+        ));
+    }
+
+    Ok(ImportPreview {
+        kind,
+        total_rows,
+        valid_rows,
+        error_rows,
+        duplicate_rows,
+        missing_categories: missing_cats.into_iter().collect(),
+        errors: errors_out,
+        rows: rows_out,
+        warnings,
+    })
+}
+
+fn pick_data_sheet<'a>(
+    sheets: &'a [SheetRows],
+    preferred_keywords: &[&str],
+) -> (&'a str, &'a [Vec<String>]) {
+    for (name, rows) in sheets {
+        let lower = name.to_lowercase();
+        if lower.contains("panduan") {
+            continue;
+        }
+        if preferred_keywords.iter().any(|k| lower.contains(k)) && !rows.is_empty() {
+            return (name.as_str(), rows.as_slice());
+        }
+    }
+    for (name, rows) in sheets {
+        if !name.to_lowercase().contains("panduan") && !rows.is_empty() {
+            return (name.as_str(), rows.as_slice());
+        }
+    }
+    sheets
+        .first()
+        .map(|(n, r)| (n.as_str(), r.as_slice()))
+        .unwrap_or(("", &[]))
+}
+
+fn has_any_header(hmap: &HashMap<String, usize>, aliases: &[&str]) -> bool {
+    aliases.iter().any(|a| hmap.contains_key(&norm_header(a)))
+}
+
+fn push_err(
+    row_errs: &mut Vec<String>,
+    all_errs: &mut Vec<ImportRowError>,
+    row: usize,
+    column: &str,
+    message: &str,
+) {
+    row_errs.push(format!("{column}: {message}"));
+    all_errs.push(ImportRowError {
+        row,
+        column: column.to_string(),
+        message: message.to_string(),
+    });
+}
+
+fn load_string_set(conn: &rusqlite::Connection, sql: &str) -> AppResult<HashSet<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut set = HashSet::new();
+    for item in iter {
+        set.insert(item?);
+    }
+    Ok(set)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Commit Import (single SQLite transaction)
+// ---------------------------------------------------------------------------
+
+fn val_str<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn val_i64(v: &Value, key: &str) -> i64 {
+    match v.get(key) {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f.round() as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => parse_rupiah_i64(s).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn val_f64(v: &Value, key: &str) -> f64 {
+    match v.get(key) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => parse_qty_f64(s).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn val_opt_str(v: &Value, key: &str) -> Option<String> {
+    let s = val_str(v, key);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+pub fn commit_import(
+    db: &Database,
+    actor: &AuthContext,
+    req: ImportCommitRequest,
+) -> AppResult<ImportCommitResult> {
+    if actor.user_id != "system"
+        && matches!(
+            req.kind,
+            ImportKind::Products | ImportKind::CategoriesSuppliers | ImportKind::StockOpname
+        )
+        && !actor.role.can_manage_catalog()
+    {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik atau Manajer yang dapat melakukan import katalog dan stock opname."
+                .to_string(),
+        ));
+    }
+
+    if req.rows.is_empty() {
+        return Err(AppError::Validation(
+            "Tidak ada baris data yang dipilih untuk di-import.".to_string(),
+        ));
+    }
+
+    db.with_tx(|tx| {
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut categories_created = 0usize;
+        let mut errors = Vec::new();
+        let now = now_iso();
+        let note_text = req
+            .note
+            .clone()
+            .unwrap_or_else(|| "Import data Excel TokoLoka".to_string());
+
+        match req.kind {
+            ImportKind::Products => {
+                let ref_no = next_doc_no(tx, "IMP")?;
+                let mut cat_cache: HashMap<String, String> = HashMap::new();
+                {
+                    let mut stmt = tx.prepare("SELECT id, name FROM categories")?;
+                    let iter = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                    for row in iter {
+                        let (id, name) = row?;
+                        cat_cache.insert(name.to_lowercase(), id);
+                    }
+                }
+
+                for (idx, row) in req.rows.iter().enumerate() {
+                    let row_no = row.get("row").and_then(Value::as_u64).map(|u| u as usize).unwrap_or(idx + 2);
+                    let name = val_str(row, "name");
+                    if name.is_empty() {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "Nama Produk".to_string(),
+                            message: "Nama produk kosong.".to_string(),
+                        });
+                        continue;
+                    }
+                    let sell_price = val_i64(row, "sell_price");
+                    let buy_price = val_i64(row, "buy_price_avg");
+                    let stock_qty = round_qty(val_f64(row, "stock_qty"));
+                    let min_stock = round_qty(val_f64(row, "min_stock"));
+                    if sell_price < 0 || buy_price < 0 || stock_qty < 0.0 || min_stock < 0.0 {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "Harga/Stok".to_string(),
+                            message: "Harga atau stok tidak boleh bernilai negatif.".to_string(),
+                        });
+                        continue;
+                    }
+
+                    let sku_in = val_str(row, "sku");
+                    let barcode_in = val_opt_str(row, "barcode");
+                    let base_unit = {
+                        let u = val_str(row, "base_unit");
+                        if u.is_empty() { "Pcs" } else { u }
+                    };
+                    let rack = val_str(row, "rack_location");
+                    let desc = val_str(row, "description");
+                    let expired_date = val_opt_str(row, "expired_date");
+                    let cat_name = val_str(row, "category");
+
+                    let category_id: Option<String> = if cat_name.is_empty() {
+                        None
+                    } else if let Some(cid) = cat_cache.get(&cat_name.to_lowercase()) {
+                        Some(cid.clone())
+                    } else if req.auto_create_categories {
+                        let cid = new_id();
+                        tx.execute(
+                            "INSERT INTO categories (id, name, description, sort_order, is_active, created_at, updated_at)
+                             VALUES (?1, ?2, '', 0, 1, ?3, ?3)",
+                            params![cid, cat_name, now],
+                        )?;
+                        cat_cache.insert(cat_name.to_lowercase(), cid.clone());
+                        categories_created += 1;
+                        Some(cid)
+                    } else {
+                        None
+                    };
+
+                    // Cari produk existing lewat SKU atau barcode aktif
+                    let existing_id: Option<String> = if !sku_in.is_empty() {
+                        tx.query_row(
+                            "SELECT id FROM products WHERE UPPER(sku) = UPPER(?1) LIMIT 1",
+                            params![sku_in],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if let Some(ref bc) = barcode_in {
+                            tx.query_row(
+                                "SELECT id FROM products WHERE barcode = ?1 AND is_active = 1 LIMIT 1",
+                                params![bc],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        }
+                    });
+
+                    if let Some(pid) = existing_id {
+                        match req.duplicate_strategy {
+                            DuplicateStrategy::Skip => {
+                                skipped += 1;
+                            }
+                            DuplicateStrategy::Update => {
+                                // Pastikan barcode tidak bentrok dengan produk lain
+                                let safe_bc: Option<String> = if let Some(ref bc) = barcode_in {
+                                    let taken: Option<String> = tx
+                                        .query_row(
+                                            "SELECT id FROM products WHERE barcode = ?1 AND is_active = 1 AND id != ?2 LIMIT 1",
+                                            params![bc, pid],
+                                            |r| r.get(0),
+                                        )
+                                        .optional()?;
+                                    if taken.is_some() { None } else { Some(bc.clone()) }
+                                } else {
+                                    None
+                                };
+                                tx.execute(
+                                    "UPDATE products SET
+                                        name = ?1,
+                                        category_id = COALESCE(?2, category_id),
+                                        base_unit = ?3,
+                                        buy_price_avg = CASE WHEN ?4 > 0 THEN ?4 ELSE buy_price_avg END,
+                                        buy_price_last = CASE WHEN ?4 > 0 THEN ?4 ELSE buy_price_last END,
+                                        sell_price = ?5,
+                                        min_stock = ?6,
+                                        rack_location = CASE WHEN ?7 != '' THEN ?7 ELSE rack_location END,
+                                        description = CASE WHEN ?8 != '' THEN ?8 ELSE description END,
+                                        expired_date = COALESCE(?9, expired_date),
+                                        barcode = COALESCE(?10, barcode),
+                                        is_active = 1,
+                                        updated_at = ?11
+                                     WHERE id = ?12",
+                                    params![
+                                        name, category_id, base_unit, buy_price, sell_price,
+                                        min_stock, rack, desc, expired_date, safe_bc, now, pid
+                                    ],
+                                )?;
+                                updated += 1;
+                            }
+                        }
+                    } else {
+                        let pid = new_id();
+                        let sku = if sku_in.is_empty() {
+                            next_doc_no(tx, "PRD")?
+                        } else {
+                            sku_in.to_string()
+                        };
+                        tx.execute(
+                            "INSERT INTO products (
+                                id, sku, barcode, name, category_id, base_unit,
+                                buy_price_avg, buy_price_last, sell_price, stock_qty,
+                                min_stock, rack_location, description, expired_date,
+                                is_active, created_at, updated_at
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?14)",
+                            params![
+                                pid, sku, barcode_in, name, category_id, base_unit,
+                                buy_price, sell_price, stock_qty, min_stock, rack, desc,
+                                expired_date, now
+                            ],
+                        )?;
+                        if stock_qty > 0.0 {
+                            record_stock_movement(
+                                tx,
+                                &pid,
+                                "OPENING",
+                                0.0,
+                                stock_qty,
+                                stock_qty,
+                                buy_price,
+                                Some("IMPORT"),
+                                None,
+                                Some(&ref_no),
+                                &format!("Stok awal import Excel ({name})"),
+                                actor,
+                            )?;
+                        }
+                        inserted += 1;
+                    }
+                }
+            }
+            ImportKind::CategoriesSuppliers => {
+                for (idx, row) in req.rows.iter().enumerate() {
+                    let row_no = row.get("row").and_then(Value::as_u64).map(|u| u as usize).unwrap_or(idx + 2);
+                    let entity = val_str(row, "entity");
+                    let name = val_str(row, "name");
+                    if name.is_empty() {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "Nama".to_string(),
+                            message: "Nama wajib diisi.".to_string(),
+                        });
+                        continue;
+                    }
+
+                    if entity.eq_ignore_ascii_case("supplier") {
+                        let code_in = val_str(row, "code");
+                        let contact = val_str(row, "contact_person");
+                        let phone = val_str(row, "phone");
+                        let address = val_str(row, "address");
+                        let notes = val_str(row, "notes");
+
+                        let existing: Option<String> = if !code_in.is_empty() {
+                            tx.query_row(
+                                "SELECT id FROM suppliers WHERE UPPER(code) = UPPER(?1) LIMIT 1",
+                                params![code_in],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                        } else {
+                            tx.query_row(
+                                "SELECT id FROM suppliers WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+                                params![name],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                        };
+
+                        if let Some(sid) = existing {
+                            match req.duplicate_strategy {
+                                DuplicateStrategy::Skip => skipped += 1,
+                                DuplicateStrategy::Update => {
+                                    tx.execute(
+                                        "UPDATE suppliers SET name = ?1, contact_person = ?2, phone = ?3, address = ?4, notes = ?5, is_active = 1, updated_at = ?6 WHERE id = ?7",
+                                        params![name, contact, phone, address, notes, now, sid],
+                                    )?;
+                                    updated += 1;
+                                }
+                            }
+                        } else {
+                            let sid = new_id();
+                            let code = if code_in.is_empty() {
+                                next_doc_no(tx, "SUP")?
+                            } else {
+                                code_in.to_string()
+                            };
+                            tx.execute(
+                                "INSERT INTO suppliers (id, code, name, contact_person, phone, address, notes, total_debt, is_active, created_at, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 1, ?8, ?8)",
+                                params![sid, code, name, contact, phone, address, notes, now],
+                            )?;
+                            inserted += 1;
+                        }
+                    } else {
+                        let desc = val_str(row, "description");
+                        let sort_order = val_i64(row, "sort_order");
+                        let existing: Option<String> = tx
+                            .query_row(
+                                "SELECT id FROM categories WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+                                params![name],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if let Some(cid) = existing {
+                            match req.duplicate_strategy {
+                                DuplicateStrategy::Skip => skipped += 1,
+                                DuplicateStrategy::Update => {
+                                    tx.execute(
+                                        "UPDATE categories SET description = ?1, sort_order = ?2, is_active = 1, updated_at = ?3 WHERE id = ?4",
+                                        params![desc, sort_order, now, cid],
+                                    )?;
+                                    updated += 1;
+                                }
+                            }
+                        } else {
+                            let cid = new_id();
+                            tx.execute(
+                                "INSERT INTO categories (id, name, description, sort_order, is_active, created_at, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+                                params![cid, name, desc, sort_order, now],
+                            )?;
+                            categories_created += 1;
+                            inserted += 1;
+                        }
+                    }
+                }
+            }
+            ImportKind::Customers => {
+                for (idx, row) in req.rows.iter().enumerate() {
+                    let row_no = row.get("row").and_then(Value::as_u64).map(|u| u as usize).unwrap_or(idx + 2);
+                    let name = val_str(row, "name");
+                    if name.is_empty() {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "Nama Pelanggan".to_string(),
+                            message: "Nama pelanggan kosong.".to_string(),
+                        });
+                        continue;
+                    }
+                    let code_in = val_str(row, "code");
+                    let phone = val_str(row, "phone");
+                    let address = val_str(row, "address");
+                    let notes = val_str(row, "notes");
+                    let credit_limit = val_i64(row, "credit_limit");
+                    if credit_limit < 0 {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "Limit Kasbon".to_string(),
+                            message: "Limit kasbon tidak boleh negatif.".to_string(),
+                        });
+                        continue;
+                    }
+
+                    let existing: Option<String> = if !code_in.is_empty() {
+                        tx.query_row(
+                            "SELECT id FROM customers WHERE UPPER(code) = UPPER(?1) LIMIT 1",
+                            params![code_in],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                    } else {
+                        tx.query_row(
+                            "SELECT id FROM customers WHERE LOWER(name) = LOWER(?1) AND phone = ?2 LIMIT 1",
+                            params![name, phone],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                    };
+
+                    if let Some(cid) = existing {
+                        match req.duplicate_strategy {
+                            DuplicateStrategy::Skip => skipped += 1,
+                            DuplicateStrategy::Update => {
+                                tx.execute(
+                                    "UPDATE customers SET name = ?1, phone = ?2, address = ?3, credit_limit = ?4, notes = ?5, is_active = 1, updated_at = ?6 WHERE id = ?7",
+                                    params![name, phone, address, credit_limit, notes, now, cid],
+                                )?;
+                                updated += 1;
+                            }
+                        }
+                    } else {
+                        let cid = new_id();
+                        let code = if code_in.is_empty() {
+                            next_doc_no(tx, "PLG")?
+                        } else {
+                            code_in.to_string()
+                        };
+                        tx.execute(
+                            "INSERT INTO customers (id, code, name, phone, address, notes, credit_limit, total_debt, points, is_active, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 1, ?8, ?8)",
+                            params![cid, code, name, phone, address, notes, credit_limit, now],
+                        )?;
+                        inserted += 1;
+                    }
+                }
+            }
+            ImportKind::StockOpname => {
+                let opname_id = new_id();
+                let opname_no = next_doc_no(tx, "OPN")?;
+                let title = req
+                    .note
+                    .clone()
+                    .unwrap_or_else(|| format!("Stock Opname Import Excel ({})", today_ymd()));
+
+                tx.execute(
+                    "INSERT INTO stock_opnames (
+                        id, opname_no, status, title, notes, user_id, user_name,
+                        finalized_by, total_items, total_diff_qty, total_diff_value,
+                        created_at, finalized_at
+                    ) VALUES (?1, ?2, 'FINALIZED', ?3, ?4, ?5, ?6, ?6, 0, 0, 0, ?7, ?7)",
+                    params![
+                        opname_id,
+                        opname_no,
+                        title,
+                        "Hasil import berkas Excel Stock Opname",
+                        actor.user_id,
+                        actor.full_name,
+                        now
+                    ],
+                )?;
+
+                let mut total_items = 0i64;
+                let mut total_diff_qty = 0.0f64;
+                let mut total_diff_val = 0i64;
+
+                for (idx, row) in req.rows.iter().enumerate() {
+                    let row_no = row.get("row").and_then(Value::as_u64).map(|u| u as usize).unwrap_or(idx + 2);
+                    let pid_hint = val_str(row, "product_id");
+                    let key_hint = val_str(row, "key");
+                    let sku_hint = val_str(row, "sku");
+                    let counted_qty = round_qty(val_f64(row, "counted_qty"));
+                    let notes = val_str(row, "notes");
+
+                    if counted_qty < 0.0 {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "Stok Fisik".to_string(),
+                            message: "Stok fisik tidak boleh negatif.".to_string(),
+                        });
+                        continue;
+                    }
+
+                    let lookup = if !pid_hint.is_empty() {
+                        tx.query_row(
+                            "SELECT id, sku, name, base_unit, stock_qty, buy_price_avg FROM products WHERE id = ?1 LIMIT 1",
+                            params![pid_hint],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?)),
+                        )
+                        .optional()?
+                    } else {
+                        let search_key = if !key_hint.is_empty() { key_hint } else { sku_hint };
+                        tx.query_row(
+                            "SELECT id, sku, name, base_unit, stock_qty, buy_price_avg FROM products WHERE (UPPER(sku) = UPPER(?1) OR barcode = ?1) AND is_active = 1 LIMIT 1",
+                            params![search_key],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?)),
+                        )
+                        .optional()?
+                    };
+
+                    let Some((pid, sku, pname, base_unit, sys_qty, unit_cost)) = lookup else {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "SKU / Barcode".to_string(),
+                            message: "Produk tidak ditemukan di database.".to_string(),
+                        });
+                        continue;
+                    };
+
+                    let diff_qty = round_qty(counted_qty - sys_qty);
+                    let diff_val = (diff_qty * unit_cost as f64).round() as i64;
+                    let item_id = new_id();
+
+                    tx.execute(
+                        "INSERT INTO stock_opname_items (
+                            id, opname_id, product_id, product_sku, product_name, base_unit,
+                            system_qty, counted_qty, diff_qty, unit_cost, diff_value,
+                            notes, updated_at, updated_by
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                        ON CONFLICT(opname_id, product_id) DO UPDATE SET
+                            counted_qty = excluded.counted_qty,
+                            diff_qty = excluded.diff_qty,
+                            diff_value = excluded.diff_value,
+                            notes = excluded.notes,
+                            updated_at = excluded.updated_at,
+                            updated_by = excluded.updated_by",
+                        params![
+                            item_id, opname_id, pid, sku, pname, base_unit,
+                            sys_qty, counted_qty, diff_qty, unit_cost, diff_val,
+                            notes, now, actor.full_name
+                        ],
+                    )?;
+
+                    if diff_qty.abs() > 1e-9 {
+                        tx.execute(
+                            "UPDATE products SET stock_qty = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![counted_qty, now, pid],
+                        )?;
+                        record_stock_movement(
+                            tx,
+                            &pid,
+                            "OPNAME",
+                            sys_qty,
+                            diff_qty,
+                            counted_qty,
+                            unit_cost,
+                            Some("OPNAME"),
+                            Some(&opname_id),
+                            Some(&opname_no),
+                            if notes.is_empty() { "Penyesuaian import Stock Opname" } else { notes },
+                            actor,
+                        )?;
+                        updated += 1;
+                    } else {
+                        skipped += 1;
+                    }
+
+                    total_items += 1;
+                    total_diff_qty = round_qty(total_diff_qty + diff_qty);
+                    total_diff_val += diff_val;
+                }
+
+                tx.execute(
+                    "UPDATE stock_opnames SET total_items = ?1, total_diff_qty = ?2, total_diff_value = ?3 WHERE id = ?4",
+                    params![total_items, total_diff_qty, total_diff_val, opname_id],
+                )?;
+                inserted = total_items as usize;
+            }
+        }
+
+        let summary = format!(
+            "Import Excel ({:?}): {} ditambahkan, {} diperbarui, {} dilewati, {} gagal.",
+            req.kind, inserted, updated, skipped, failed
+        );
+        write_audit(
+            tx,
+            actor,
+            "EXCEL_IMPORT",
+            "excel",
+            None,
+            &summary,
+            Some(&json!({
+                "kind": req.kind,
+                "inserted": inserted,
+                "updated": updated,
+                "skipped": skipped,
+                "failed": failed,
+                "categories_created": categories_created,
+                "note": note_text,
+            })),
+        )?;
+
+        Ok(ImportCommitResult {
+            inserted,
+            updated,
+            skipped,
+            failed,
+            categories_created,
+            errors,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Styled Excel Exports with Rupiah Format & Formula SUM Totals
+// ---------------------------------------------------------------------------
+
+fn date_range(filter: &ReportFilter) -> (String, String) {
+    let from = filter
+        .date_from
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "1970-01-01".to_string());
+    let to = filter
+        .date_to
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(today_ymd);
+    (from, to)
+}
+
+fn date_end_iso(ymd: &str) -> String {
+    format!("{ymd}T23:59:59Z")
+}
+
+fn date_start_iso(ymd: &str) -> String {
+    format!("{ymd}T00:00:00Z")
+}
+
+fn write_sum_row(
+    ws: &mut Worksheet,
+    styles: &ExcelStyles,
+    row: u32,
+    label_col_end: u16,
+    money_cols: &[u16],
+    qty_cols: &[u16],
+    total_cols: u16,
+) -> AppResult<()> {
+    if row <= 1 {
+        return Ok(());
+    }
+    ws.set_row_height(row, 24).map_err(map_xlsx_err)?;
+    for c in 0..total_cols {
+        if c == label_col_end {
+            ws.write_string_with_format(row, c, "TOTAL", &styles.total_label)
+                .map_err(map_xlsx_err)?;
+        } else if money_cols.contains(&c) {
+            let letter = col_letter(c);
+            let formula = format!("=SUM({letter}2:{letter}{row})");
+            ws.write_formula_with_format(row, c, Formula::new(formula), &styles.total_money)
+                .map_err(map_xlsx_err)?;
+        } else if qty_cols.contains(&c) {
+            let letter = col_letter(c);
+            let formula = format!("=SUM({letter}2:{letter}{row})");
+            ws.write_formula_with_format(row, c, Formula::new(formula), &styles.total_qty)
+                .map_err(map_xlsx_err)?;
+        } else {
+            ws.write_string_with_format(row, c, "", &styles.total_label)
+                .map_err(map_xlsx_err)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> AppResult<Vec<u8>> {
+    let mut wb = Workbook::new();
+    let styles = ExcelStyles::new();
+    let (from_ymd, to_ymd) = date_range(filter);
+    let from_iso = date_start_iso(&from_ymd);
+    let to_iso = date_end_iso(&to_ymd);
+
+    match kind {
+        ExportKind::Products => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Katalog Produk").map_err(map_xlsx_err)?;
+            let headers = [
+                ("SKU", 16.0),
+                ("Barcode", 18.0),
+                ("Nama Produk", 32.0),
+                ("Kategori", 20.0),
+                ("Satuan", 10.0),
+                ("HPP Rata-rata", 16.0),
+                ("HPP Terakhir", 16.0),
+                ("Harga Jual", 16.0),
+                ("Stok", 12.0),
+                ("Stok Min", 12.0),
+                ("Nilai Stok (HPP)", 18.0),
+                ("Lokasi Rak", 14.0),
+                ("Kedaluwarsa", 14.0),
+                ("Status", 12.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT p.sku, COALESCE(p.barcode, ''), p.name, COALESCE(c.name, '-'),
+                            p.base_unit, p.buy_price_avg, p.buy_price_last, p.sell_price,
+                            p.stock_qty, p.min_stock, p.rack_location, COALESCE(p.expired_date, ''),
+                            p.is_active
+                     FROM products p
+                     LEFT JOIN categories c ON c.id = p.category_id
+                     ORDER BY p.is_active DESC, p.name ASC",
+                )?;
+                let iter = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, f64>(8)?,
+                        r.get::<_, f64>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, i64>(12)?,
+                    ))
+                })?;
+
+                for item in iter {
+                    let (
+                        sku,
+                        bc,
+                        name,
+                        cat,
+                        unit,
+                        hpp_avg,
+                        hpp_last,
+                        sell,
+                        stock,
+                        min_s,
+                        rack,
+                        exp,
+                        active,
+                    ) = item?;
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    let qf = if alt { &styles.qty_alt } else { &styles.qty };
+                    let stock_val = (stock * hpp_avg as f64).round() as i64;
+
+                    ws.write_string_with_format(row, 0, &sku, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 1, &bc, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 2, &name, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 3, &cat, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 4, &unit, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 5, hpp_avg as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 6, hpp_last as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 7, sell as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 8, stock, qf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 9, min_s, qf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 10, stock_val as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 11, &rack, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 12, &exp, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(
+                        row,
+                        13,
+                        if active == 1 { "Aktif" } else { "Nonaktif" },
+                        tf,
+                    )
+                    .map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(ws, &styles, row, 7, &[10], &[8], 14)?;
+        }
+        ExportKind::SalesSummary => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Ringkasan Penjualan").map_err(map_xlsx_err)?;
+            let headers = [
+                ("No. Faktur", 20.0),
+                ("Tanggal", 20.0),
+                ("Kasir", 18.0),
+                ("Pelanggan", 22.0),
+                ("Status", 16.0),
+                ("Subtotal", 16.0),
+                ("Diskon Item", 14.0),
+                ("Diskon Nota", 14.0),
+                ("Pajak", 14.0),
+                ("Total", 16.0),
+                ("HPP", 16.0),
+                ("Laba Kotor", 16.0),
+                ("Dibayar", 16.0),
+                ("Kasbon", 16.0),
+                ("Retur", 14.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT invoice_no, created_at, user_name, customer_name, status,
+                            subtotal, item_discount_total, cart_discount_amount, tax_amount,
+                            grand_total, hpp_total, paid_total, debt_amount, returned_amount
+                     FROM sales
+                     WHERE created_at >= ?1 AND created_at <= ?2 AND status != 'HOLD'
+                     ORDER BY created_at DESC",
+                )?;
+                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, i64>(11)?,
+                        r.get::<_, i64>(12)?,
+                        r.get::<_, i64>(13)?,
+                    ))
+                })?;
+
+                for item in iter {
+                    let (
+                        inv,
+                        dt,
+                        cashier,
+                        cust,
+                        status,
+                        sub,
+                        idisc,
+                        cdisc,
+                        tax,
+                        grand,
+                        hpp,
+                        paid,
+                        debt,
+                        ret,
+                    ) = item?;
+                    let gross = if status == "VOID" {
+                        0
+                    } else {
+                        grand - tax - ret - hpp
+                    };
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    ws.write_string_with_format(row, 0, &inv, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 1, &dt, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 2, &cashier, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 3, &cust, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 4, &status, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 5, sub as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 6, idisc as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 7, cdisc as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 8, tax as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 9, grand as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 10, hpp as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 11, gross as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 12, paid as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 13, debt as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 14, ret as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(
+                ws,
+                &styles,
+                row,
+                4,
+                &[5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                &[],
+                15,
+            )?;
+        }
+        ExportKind::SalesDetail => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Detail Penjualan").map_err(map_xlsx_err)?;
+            let headers = [
+                ("No. Faktur", 20.0),
+                ("Tanggal", 20.0),
+                ("Pelanggan", 22.0),
+                ("SKU", 14.0),
+                ("Nama Produk", 30.0),
+                ("Satuan", 10.0),
+                ("Qty", 10.0),
+                ("Harga Satuan", 16.0),
+                ("Diskon", 14.0),
+                ("Total Baris", 16.0),
+                ("HPP Satuan", 14.0),
+                ("Total HPP", 16.0),
+                ("Laba Kotor", 16.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT s.invoice_no, s.created_at, s.customer_name, si.product_sku,
+                            si.product_name, si.unit_name, si.qty, si.unit_price,
+                            si.discount_amount, si.line_total, si.unit_cost_snapshot, si.base_qty
+                     FROM sale_items si
+                     INNER JOIN sales s ON s.id = si.sale_id
+                     WHERE s.created_at >= ?1 AND s.created_at <= ?2 AND s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+                     ORDER BY s.created_at DESC, si.product_name ASC",
+                )?;
+                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, f64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, f64>(11)?,
+                    ))
+                })?;
+
+                for item in iter {
+                    let (inv, dt, cust, sku, pname, unit, qty, price, disc, total, hpp_unit, base_qty) = item?;
+                    let hpp_total = (base_qty * hpp_unit as f64).round() as i64;
+                    let gross = total - hpp_total;
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt { &styles.money_alt } else { &styles.money };
+                    let qf = if alt { &styles.qty_alt } else { &styles.qty };
+                    ws.write_string_with_format(row, 0, &inv, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 1, &dt, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 2, &cust, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 3, &sku, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 4, &pname, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 5, &unit, tf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 6, qty, qf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 7, price as f64, mf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 8, disc as f64, mf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 9, total as f64, mf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 10, hpp_unit as f64, mf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 11, hpp_total as f64, mf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 12, gross as f64, mf).map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(ws, &styles, row, 5, &[8, 9, 11, 12], &[6], 13)?;
+        }
+        ExportKind::Purchases => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Pembelian").map_err(map_xlsx_err)?;
+            let headers = [
+                ("No. Pembelian", 20.0),
+                ("Tanggal", 20.0),
+                ("Suplier", 24.0),
+                ("No. Referensi", 18.0),
+                ("Metode HPP", 12.0),
+                ("Pembayaran", 14.0),
+                ("Subtotal", 16.0),
+                ("Diskon", 14.0),
+                ("Pajak", 14.0),
+                ("Total", 16.0),
+                ("Dibayar", 16.0),
+                ("Hutang", 16.0),
+                ("Jatuh Tempo", 14.0),
+                ("Status", 12.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT purchase_no, created_at, supplier_name, invoice_ref, hpp_method,
+                            payment_method, subtotal, discount_amount, tax_amount, grand_total,
+                            paid_amount, debt_amount, COALESCE(due_date, ''), status
+                     FROM purchases
+                     WHERE created_at >= ?1 AND created_at <= ?2
+                     ORDER BY created_at DESC",
+                )?;
+                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, i64>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                    ))
+                })?;
+
+                for item in iter {
+                    let (
+                        pno,
+                        dt,
+                        sup,
+                        iref,
+                        hpp_m,
+                        pm,
+                        sub,
+                        disc,
+                        tax,
+                        grand,
+                        paid,
+                        debt,
+                        due,
+                        status,
+                    ) = item?;
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    ws.write_string_with_format(row, 0, &pno, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 1, &dt, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 2, &sup, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 3, &iref, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 4, &hpp_m, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 5, &pm, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 6, sub as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 7, disc as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 8, tax as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 9, grand as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 10, paid as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 11, debt as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 12, &due, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 13, &status, tf)
+                        .map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(ws, &styles, row, 5, &[6, 7, 8, 9, 10, 11], &[], 14)?;
+        }
+        ExportKind::StockLedger => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Kartu Stok").map_err(map_xlsx_err)?;
+            let headers = [
+                ("Waktu", 20.0),
+                ("SKU", 14.0),
+                ("Nama Produk", 30.0),
+                ("Satuan", 10.0),
+                ("Jenis Mutasi", 16.0),
+                ("Stok Sebelum", 13.0),
+                ("Perubahan", 13.0),
+                ("Stok Sesudah", 13.0),
+                ("HPP Satuan", 14.0),
+                ("No. Referensi", 20.0),
+                ("Catatan", 30.0),
+                ("Petugas", 18.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT m.created_at, p.sku, p.name, p.base_unit, m.movement_type,
+                            m.qty_before, m.qty_delta, m.qty_after, m.unit_cost,
+                            COALESCE(m.reference_no, ''), m.notes, m.user_name
+                     FROM stock_movements m
+                     INNER JOIN products p ON p.id = m.product_id
+                     WHERE m.created_at >= ?1 AND m.created_at <= ?2
+                     ORDER BY m.id DESC",
+                )?;
+                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, f64>(5)?,
+                        r.get::<_, f64>(6)?,
+                        r.get::<_, f64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                    ))
+                })?;
+
+                for item in iter {
+                    let (dt, sku, pname, unit, mtype, qb, qd, qa, cost, rno, notes, uname) = item?;
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    let qf = if alt { &styles.qty_alt } else { &styles.qty };
+                    ws.write_string_with_format(row, 0, &dt, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 1, &sku, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 2, &pname, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 3, &unit, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 4, &mtype, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 5, qb, qf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 6, qd, qf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 7, qa, qf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 8, cost as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 9, &rno, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 10, &notes, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 11, &uname, tf)
+                        .map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(ws, &styles, row, 5, &[], &[6], 12)?;
+        }
+        ExportKind::Debts => {
+            let today = today_ymd();
+            let ws_rec = wb.add_worksheet();
+            ws_rec.set_name("Piutang Pelanggan").map_err(map_xlsx_err)?;
+            let headers_rec = [
+                ("Pelanggan", 26.0),
+                ("No. Faktur", 20.0),
+                ("Tanggal", 20.0),
+                ("Jatuh Tempo", 14.0),
+                ("Total Faktur", 16.0),
+                ("Sisa Piutang", 16.0),
+                ("Status", 20.0),
+            ];
+            apply_header_row(ws_rec, &headers_rec, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT customer_name, invoice_no, created_at, COALESCE(due_date, ''),
+                            grand_total, debt_amount
+                     FROM sales
+                     WHERE status IN ('COMPLETED', 'PARTIAL_RETURN') AND debt_amount > 0
+                     ORDER BY COALESCE(due_date, '9999-12-31') ASC",
+                )?;
+                let iter = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?;
+                for item in iter {
+                    let (cust, inv, dt, due, grand, debt) = item?;
+                    let overdue = !due.is_empty() && due < today;
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    ws_rec
+                        .write_string_with_format(row, 0, &cust, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_rec
+                        .write_string_with_format(row, 1, &inv, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_rec
+                        .write_string_with_format(row, 2, &dt, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_rec
+                        .write_string_with_format(row, 3, &due, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_rec
+                        .write_number_with_format(row, 4, grand as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws_rec
+                        .write_number_with_format(row, 5, debt as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws_rec
+                        .write_string_with_format(
+                            row,
+                            6,
+                            if overdue {
+                                "LEWAT JATUH TEMPO"
+                            } else {
+                                "BELUM JATUH TEMPO"
+                            },
+                            tf,
+                        )
+                        .map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(ws_rec, &styles, row, 3, &[4, 5], &[], 7)?;
+
+            let ws_pay = wb.add_worksheet();
+            ws_pay.set_name("Hutang Suplier").map_err(map_xlsx_err)?;
+            let headers_pay = [
+                ("Suplier", 26.0),
+                ("No. Pembelian", 20.0),
+                ("Tanggal", 20.0),
+                ("Jatuh Tempo", 14.0),
+                ("Total Pembelian", 16.0),
+                ("Sisa Hutang", 16.0),
+                ("Status", 20.0),
+            ];
+            apply_header_row(ws_pay, &headers_pay, &styles)?;
+
+            let mut prow = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT supplier_name, purchase_no, created_at, COALESCE(due_date, ''),
+                            grand_total, debt_amount
+                     FROM purchases
+                     WHERE status = 'RECEIVED' AND debt_amount > 0
+                     ORDER BY COALESCE(due_date, '9999-12-31') ASC",
+                )?;
+                let iter = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?;
+                for item in iter {
+                    let (sup, pno, dt, due, grand, debt) = item?;
+                    let overdue = !due.is_empty() && due < today;
+                    let alt = (prow - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    ws_pay
+                        .write_string_with_format(prow, 0, &sup, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_pay
+                        .write_string_with_format(prow, 1, &pno, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_pay
+                        .write_string_with_format(prow, 2, &dt, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_pay
+                        .write_string_with_format(prow, 3, &due, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws_pay
+                        .write_number_with_format(prow, 4, grand as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws_pay
+                        .write_number_with_format(prow, 5, debt as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws_pay
+                        .write_string_with_format(
+                            prow,
+                            6,
+                            if overdue {
+                                "LEWAT JATUH TEMPO"
+                            } else {
+                                "BELUM JATUH TEMPO"
+                            },
+                            tf,
+                        )
+                        .map_err(map_xlsx_err)?;
+                    prow += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(ws_pay, &styles, prow, 3, &[4, 5], &[], 7)?;
+        }
+        ExportKind::ProfitLoss => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Laba Rugi").map_err(map_xlsx_err)?;
+            ws.set_column_width(0, 38.0).map_err(map_xlsx_err)?;
+            ws.set_column_width(1, 22.0).map_err(map_xlsx_err)?;
+            ws.set_column_width(2, 16.0).map_err(map_xlsx_err)?;
+
+            let (
+                store_name,
+                gross_sales,
+                item_disc,
+                cart_disc,
+                returns,
+                tax,
+                hpp,
+                tx_count,
+                other_inc,
+                op_exp,
+                exp_cats,
+            ) = db.with_conn(|conn| {
+                let sname: String = conn
+                    .query_row("SELECT name FROM store_profile WHERE id = 1", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or_else(|_| "TokoLoka".to_string());
+                let (gs, id, cd, ret, tx, h, cnt): (i64, i64, i64, i64, i64, i64, i64) = conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(subtotal),0),
+                                COALESCE(SUM(item_discount_total),0),
+                                COALESCE(SUM(cart_discount_amount),0),
+                                COALESCE(SUM(returned_amount),0),
+                                COALESCE(SUM(tax_amount),0),
+                                COALESCE(SUM(hpp_total),0),
+                                COUNT(*)
+                         FROM sales
+                         WHERE created_at >= ?1 AND created_at <= ?2
+                           AND status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')",
+                        params![from_iso, to_iso],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
+                    )?;
+                let inc: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(amount),0) FROM cash_entries
+                         WHERE entry_type = 'INCOME' AND entry_date >= ?1 AND entry_date <= ?2",
+                    params![from_ymd, to_ymd],
+                    |r| r.get(0),
+                )?;
+                let exp: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(amount),0) FROM cash_entries
+                         WHERE entry_type = 'EXPENSE' AND entry_date >= ?1 AND entry_date <= ?2",
+                    params![from_ymd, to_ymd],
+                    |r| r.get(0),
+                )?;
+                let mut stmt = conn.prepare(
+                    "SELECT category, SUM(amount) FROM cash_entries
+                         WHERE entry_type = 'EXPENSE' AND entry_date >= ?1 AND entry_date <= ?2
+                         GROUP BY category ORDER BY SUM(amount) DESC",
+                )?;
+                let mut cats = Vec::new();
+                let iter = stmt.query_map(params![from_ymd, to_ymd], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for c in iter {
+                    cats.push(c?);
+                }
+                Ok((sname, gs, id, cd, ret, tx, h, cnt, inc, exp, cats))
+            })?;
+
+            let net_sales = gross_sales - item_disc - cart_disc - returns;
+            let gross_profit = net_sales - hpp;
+            let net_profit = gross_profit + other_inc - op_exp;
+            let gross_margin = if net_sales > 0 {
+                (gross_profit as f64 / net_sales as f64) * 100.0
+            } else {
+                0.0
+            };
+            let net_margin = if net_sales > 0 {
+                (net_profit as f64 / net_sales as f64) * 100.0
+            } else {
+                0.0
+            };
+
+            ws.write_string_with_format(
+                0,
+                0,
+                format!("Laporan Laba Rugi — {store_name}"),
+                &styles.title,
+            )
+            .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(
+                1,
+                0,
+                format!("Periode: {from_ymd} s.d. {to_ymd}"),
+                &styles.subtitle,
+            )
+            .map_err(map_xlsx_err)?;
+
+            ws.set_row_height(3, 24).map_err(map_xlsx_err)?;
+            ws.write_string_with_format(3, 0, "Komponen", &styles.header)
+                .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(3, 1, "Jumlah (Rp)", &styles.header)
+                .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(3, 2, "Catatan / %", &styles.header)
+                .map_err(map_xlsx_err)?;
+            ws.set_freeze_panes(4, 0).map_err(map_xlsx_err)?;
+
+            let mut r = 4u32;
+            let write_line = |ws: &mut Worksheet,
+                              row: u32,
+                              label: &str,
+                              amount: i64,
+                              note: &str,
+                              highlight: bool|
+             -> AppResult<()> {
+                let lf = if highlight {
+                    &styles.section_label
+                } else {
+                    &styles.text
+                };
+                let mf = if highlight {
+                    &styles.section_money
+                } else {
+                    &styles.money
+                };
+                let nf = if highlight {
+                    &styles.section_label
+                } else {
+                    &styles.text_center
+                };
+                ws.write_string_with_format(row, 0, label, lf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(row, 1, amount as f64, mf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(row, 2, note, nf)
+                    .map_err(map_xlsx_err)?;
+                Ok(())
+            };
+
+            write_line(
+                ws,
+                r,
+                "Penjualan Kotor",
+                gross_sales,
+                &format!("{tx_count} transaksi"),
+                false,
+            )?;
+            r += 1;
+            write_line(ws, r, "(-) Diskon Item", -item_disc, "", false)?;
+            r += 1;
+            write_line(ws, r, "(-) Diskon Nota", -cart_disc, "", false)?;
+            r += 1;
+            write_line(ws, r, "(-) Retur Penjualan", -returns, "", false)?;
+            r += 1;
+            write_line(ws, r, "Penjualan Bersih", net_sales, "100.0%", true)?;
+            r += 1;
+            write_line(ws, r, "(-) Harga Pokok Penjualan (HPP)", -hpp, "", false)?;
+            r += 1;
+            write_line(
+                ws,
+                r,
+                "Laba Kotor",
+                gross_profit,
+                &format!("{gross_margin:.1}%"),
+                true,
+            )?;
+            r += 1;
+            write_line(ws, r, "(+) Pendapatan Lain-lain", other_inc, "", false)?;
+            r += 1;
+
+            ws.write_string_with_format(r, 0, "Rincian Biaya Operasional", &styles.subheader)
+                .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(r, 1, "", &styles.subheader)
+                .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(r, 2, "", &styles.subheader)
+                .map_err(map_xlsx_err)?;
+            r += 1;
+            let exp_start = r;
+            if exp_cats.is_empty() {
+                write_line(
+                    ws,
+                    r,
+                    "  Tidak ada pengeluaran pada periode ini",
+                    0,
+                    "",
+                    false,
+                )?;
+                r += 1;
+            } else {
+                for (cat, amt) in exp_cats {
+                    write_line(ws, r, &format!("  {cat}"), -amt, "", false)?;
+                    r += 1;
+                }
+            }
+            let exp_end = r;
+            ws.write_string_with_format(r, 0, "Total Biaya Operasional", &styles.section_label)
+                .map_err(map_xlsx_err)?;
+            ws.write_formula_with_format(
+                r,
+                1,
+                Formula::new(format!("=SUM(B{}:B{})", exp_start + 1, exp_end)),
+                &styles.section_money,
+            )
+            .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(r, 2, "", &styles.section_label)
+                .map_err(map_xlsx_err)?;
+            r += 1;
+
+            ws.set_row_height(r, 26).map_err(map_xlsx_err)?;
+            ws.write_string_with_format(r, 0, "LABA BERSIH", &styles.total_label)
+                .map_err(map_xlsx_err)?;
+            ws.write_number_with_format(r, 1, net_profit as f64, &styles.total_money)
+                .map_err(map_xlsx_err)?;
+            ws.write_number_with_format(r, 2, net_margin, &styles.percent)
+                .map_err(map_xlsx_err)?;
+            r += 2;
+            write_line(
+                ws,
+                r,
+                "Info: Pajak (PPN) Dipungut",
+                tax,
+                "Bukan pendapatan",
+                false,
+            )?;
+        }
+        ExportKind::Shifts => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Shift Kasir").map_err(map_xlsx_err)?;
+            let headers = [
+                ("Waktu Buka", 20.0),
+                ("Waktu Tutup", 20.0),
+                ("Kasir", 18.0),
+                ("Status", 10.0),
+                ("Modal Awal", 15.0),
+                ("Kas Seharusnya", 15.0),
+                ("Kas Aktual", 15.0),
+                ("Selisih", 14.0),
+                ("Jml Transaksi", 13.0),
+                ("Tunai", 15.0),
+                ("Non-Tunai", 15.0),
+                ("Kasbon", 14.0),
+                ("Retur", 14.0),
+                ("Kas Masuk", 14.0),
+                ("Kas Keluar", 14.0),
+                ("Catatan", 24.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT opened_at, COALESCE(closed_at, '-'), user_name, status,
+                            opening_cash, COALESCE(expected_cash, 0), COALESCE(closing_cash, 0),
+                            COALESCE(discrepancy, 0), total_sales_count, total_cash_sales,
+                            total_non_cash_sales, total_debt_sales, total_returns_amount,
+                            total_cash_in, total_cash_out, notes
+                     FROM cashier_shifts
+                     WHERE opened_at >= ?1 AND opened_at <= ?2
+                     ORDER BY opened_at DESC",
+                )?;
+                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, i64>(11)?,
+                        r.get::<_, i64>(12)?,
+                        r.get::<_, i64>(13)?,
+                        r.get::<_, i64>(14)?,
+                        r.get::<_, String>(15)?,
+                    ))
+                })?;
+
+                for item in iter {
+                    let (oa, ca, un, st, oc, ec, cc, disc, cnt, cs, ncs, ds, ret, ci, co, notes) =
+                        item?;
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    let qf = if alt { &styles.qty_alt } else { &styles.qty };
+                    ws.write_string_with_format(row, 0, &oa, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 1, &ca, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 2, &un, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 3, &st, tf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 4, oc as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 5, ec as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 6, cc as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 7, disc as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 8, cnt as f64, qf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 9, cs as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 10, ncs as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 11, ds as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 12, ret as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 13, ci as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 14, co as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 15, &notes, tf)
+                        .map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(
+                ws,
+                &styles,
+                row,
+                3,
+                &[4, 5, 6, 7, 9, 10, 11, 12, 13, 14],
+                &[8],
+                16,
+            )?;
+        }
+        ExportKind::Expenses => {
+            let ws = wb.add_worksheet();
+            ws.set_name("Kas & Pengeluaran").map_err(map_xlsx_err)?;
+            let headers = [
+                ("Tanggal", 14.0),
+                ("Jenis", 14.0),
+                ("Kategori", 22.0),
+                ("Metode", 14.0),
+                ("Jumlah (Rp)", 18.0),
+                ("Keterangan", 36.0),
+                ("Petugas", 18.0),
+            ];
+            apply_header_row(ws, &headers, &styles)?;
+
+            let mut row = 1u32;
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT entry_date, entry_type, category, payment_method, amount, description, user_name
+                     FROM cash_entries
+                     WHERE entry_date >= ?1 AND entry_date <= ?2
+                     ORDER BY entry_date DESC, created_at DESC",
+                )?;
+                let iter = stmt.query_map(params![from_ymd, to_ymd], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?;
+
+                for item in iter {
+                    let (dt, et, cat, pm, amt, desc, un) = item?;
+                    let label = if et == "INCOME" { "Pemasukan" } else { "Pengeluaran" };
+                    let alt = (row - 1) % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt { &styles.money_alt } else { &styles.money };
+                    ws.write_string_with_format(row, 0, &dt, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 1, label, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 2, &cat, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 3, &pm, tf).map_err(map_xlsx_err)?;
+                    ws.write_number_with_format(row, 4, amt as f64, mf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 5, &desc, tf).map_err(map_xlsx_err)?;
+                    ws.write_string_with_format(row, 6, &un, tf).map_err(map_xlsx_err)?;
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            write_sum_row(ws, &styles, row, 3, &[4], &[], 7)?;
+        }
+    }
+
+    wb.save_to_buffer().map_err(map_xlsx_err)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AuthContext, UserRole};
+
+    fn owner_actor() -> AuthContext {
+        AuthContext {
+            user_id: "usr-owner".to_string(),
+            username: "pemilik".to_string(),
+            full_name: "Budi Pemilik".to_string(),
+            role: UserRole::Owner,
+            device_id: None,
+            permissions: vec!["*".to_string()],
+        }
+    }
+
+    fn setup_db() -> Database {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO users (id, username, full_name, role, password_hash, is_active)
+                 VALUES ('usr-owner', 'pemilik', 'Budi Pemilik', 'OWNER', 'hash', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed user");
+        db
+    }
+
+    #[test]
+    fn templates_generate_and_contain_panduan() {
+        for kind in [
+            TemplateKind::Products,
+            TemplateKind::CategoriesSuppliers,
+            TemplateKind::Customers,
+            TemplateKind::StockOpname,
+        ] {
+            let bytes = generate_template(kind).expect("template bytes");
+            assert!(!bytes.is_empty());
+            let wb = open_workbook_auto_from_rs(Cursor::new(&bytes)).expect("parse xlsx");
+            assert!(wb.sheet_names().iter().any(|s| s == "Panduan"));
+        }
+    }
+
+    #[test]
+    fn csv_preview_and_commit_products_with_opening_stock_and_skip_update() {
+        let db = setup_db();
+        let actor = owner_actor();
+        let csv = "\u{feff}SKU;Barcode;Nama Produk *;Kategori;Satuan *;Harga Beli (HPP);Harga Jual *;Stok Awal;Stok Minimum;Lokasi Rak;Kedaluwarsa;Keterangan\n\
+BRS-1;8990000000017;Beras Pandan 5kg;Sembako;Zak;65000;72000;10,5;3;A-1;2027-10-01;Pulen\n\
+;8990000000024;Produk Tanpa Nama;Sembako;Pcs;1000;2000;5;1;;;;\n\
+NEG-1;;Harga Negatif;Minuman;Pcs;-500;2000;2;1;;;;\n\
+BRS-1;;Duplikat Dalam File;Sembako;Zak;60000;70000;2;1;;;;\n";
+
+        let preview = preview_import(&db, ImportKind::Products, csv.as_bytes()).expect("preview");
+        assert_eq!(preview.total_rows, 4);
+        assert_eq!(preview.valid_rows, 2); // row 2 and row 3 (name is filled)
+        assert_eq!(preview.error_rows, 2); // neg price + duplicate sku in file
+        assert!(preview.missing_categories.contains(&"Sembako".to_string()));
+
+        let valid_rows: Vec<Value> = preview
+            .rows
+            .iter()
+            .filter(|r| r.is_valid)
+            .map(|r| r.data.clone())
+            .collect();
+        let commit = commit_import(
+            &db,
+            &actor,
+            ImportCommitRequest {
+                kind: ImportKind::Products,
+                rows: valid_rows,
+                duplicate_strategy: DuplicateStrategy::Skip,
+                auto_create_categories: true,
+                note: Some("Import awal".to_string()),
+            },
+        )
+        .expect("commit");
+        assert_eq!(commit.inserted, 2);
+        assert_eq!(commit.categories_created, 1);
+
+        // Pastikan opening stock tercatat di stock_movements
+        let mov_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM stock_movements WHERE movement_type = 'OPENING'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("mov count");
+        assert_eq!(mov_count, 2);
+
+        // Preview ulang -> BRS-1 terdeteksi duplicate DB
+        let csv2 = "SKU,Barcode,Nama Produk,Kategori,Satuan,Harga Beli,Harga Jual,Stok Awal\nBRS-1,8990000000017,Beras Pandan Super 5kg,Sembako,Zak,66000,75000,99\n";
+        let preview2 =
+            preview_import(&db, ImportKind::Products, csv2.as_bytes()).expect("preview2");
+        assert_eq!(preview2.duplicate_rows, 1);
+
+        let rows2: Vec<Value> = preview2.rows.into_iter().map(|r| r.data).collect();
+        let upd = commit_import(
+            &db,
+            &actor,
+            ImportCommitRequest {
+                kind: ImportKind::Products,
+                rows: rows2,
+                duplicate_strategy: DuplicateStrategy::Update,
+                auto_create_categories: false,
+                note: None,
+            },
+        )
+        .expect("update commit");
+        assert_eq!(upd.updated, 1);
+
+        // Pastikan harga terupdate tapi stok berjalan (10.5) tidak tertimpa 99
+        let (name, sell, stock): (String, i64, f64) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT name, sell_price, stock_qty FROM products WHERE sku = 'BRS-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(Into::into)
+            })
+            .expect("query product");
+        assert_eq!(name, "Beras Pandan Super 5kg");
+        assert_eq!(sell, 75000);
+        assert!((stock - 10.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stock_opname_import_and_all_exports_work() {
+        let db = setup_db();
+        let actor = owner_actor();
+        let tpl = generate_template(TemplateKind::Products).expect("tpl");
+        let p = preview_import(&db, ImportKind::Products, &tpl).expect("preview tpl");
+        assert_eq!(p.valid_rows, 3);
+        let rows: Vec<Value> = p
+            .rows
+            .into_iter()
+            .filter(|r| r.is_valid)
+            .map(|r| r.data)
+            .collect();
+        commit_import(
+            &db,
+            &actor,
+            ImportCommitRequest {
+                kind: ImportKind::Products,
+                rows,
+                duplicate_strategy: DuplicateStrategy::Skip,
+                auto_create_categories: true,
+                note: None,
+            },
+        )
+        .expect("commit products");
+
+        // Import opname from template
+        let op_tpl = generate_template(TemplateKind::StockOpname).expect("op tpl");
+        let op_prev = preview_import(&db, ImportKind::StockOpname, &op_tpl).expect("op preview");
+        assert_eq!(op_prev.valid_rows, 3);
+        let op_rows: Vec<Value> = op_prev.rows.into_iter().map(|r| r.data).collect();
+        let op_res = commit_import(
+            &db,
+            &actor,
+            ImportCommitRequest {
+                kind: ImportKind::StockOpname,
+                rows: op_rows,
+                duplicate_strategy: DuplicateStrategy::Update,
+                auto_create_categories: false,
+                note: Some("Opname akhir tahun".to_string()),
+            },
+        )
+        .expect("op commit");
+        assert_eq!(op_res.inserted, 3);
+        assert_eq!(op_res.updated, 2); // SMB-001 (25->24) & SMB-003 (30.5->31)
+
+        // All 9 exports succeed and produce readable XLSX
+        let filter = ReportFilter::default();
+        for kind in [
+            ExportKind::Products,
+            ExportKind::SalesSummary,
+            ExportKind::SalesDetail,
+            ExportKind::Purchases,
+            ExportKind::StockLedger,
+            ExportKind::Debts,
+            ExportKind::ProfitLoss,
+            ExportKind::Shifts,
+            ExportKind::Expenses,
+        ] {
+            let bytes = export_excel(&db, kind, &filter).expect("export xlsx");
+            let wb = open_workbook_auto_from_rs(Cursor::new(&bytes)).expect("re-open export");
+            assert!(!wb.sheet_names().is_empty());
+        }
+    }
+
+    #[test]
+    fn categories_suppliers_and_customers_template_roundtrip() {
+        let db = setup_db();
+        let actor = owner_actor();
+
+        let cs_bytes = generate_template(TemplateKind::CategoriesSuppliers).expect("cs tpl");
+        let cs_prev =
+            preview_import(&db, ImportKind::CategoriesSuppliers, &cs_bytes).expect("cs prev");
+        assert_eq!(cs_prev.valid_rows, 6);
+        let cs_res = commit_import(
+            &db,
+            &actor,
+            ImportCommitRequest {
+                kind: ImportKind::CategoriesSuppliers,
+                rows: cs_prev.rows.into_iter().map(|r| r.data).collect(),
+                duplicate_strategy: DuplicateStrategy::Skip,
+                auto_create_categories: true,
+                note: None,
+            },
+        )
+        .expect("cs commit");
+        assert_eq!(cs_res.inserted, 6);
+
+        let cu_bytes = generate_template(TemplateKind::Customers).expect("cu tpl");
+        let cu_prev = preview_import(&db, ImportKind::Customers, &cu_bytes).expect("cu prev");
+        assert_eq!(cu_prev.valid_rows, 3);
+        let cu_res = commit_import(
+            &db,
+            &actor,
+            ImportCommitRequest {
+                kind: ImportKind::Customers,
+                rows: cu_prev.rows.into_iter().map(|r| r.data).collect(),
+                duplicate_strategy: DuplicateStrategy::Skip,
+                auto_create_categories: false,
+                note: None,
+            },
+        )
+        .expect("cu commit");
+        assert_eq!(cu_res.inserted, 3);
+    }
+
+    #[test]
+    fn cashier_cannot_commit_product_import() {
+        let db = setup_db();
+        let cashier = AuthContext {
+            user_id: "usr-kasir".to_string(),
+            username: "kasir".to_string(),
+            full_name: "Ani Kasir".to_string(),
+            role: UserRole::Cashier,
+            device_id: None,
+            permissions: vec![],
+        };
+        let err = commit_import(
+            &db,
+            &cashier,
+            ImportCommitRequest {
+                kind: ImportKind::Products,
+                rows: vec![json!({"name": "Item", "sell_price": 5000})],
+                duplicate_strategy: DuplicateStrategy::Skip,
+                auto_create_categories: false,
+                note: None,
+            },
+        )
+        .expect_err("cashier should be forbidden");
+        assert_eq!(err.status_code(), 403);
+    }
+}

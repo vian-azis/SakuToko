@@ -1,0 +1,336 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use parking_lot::{Mutex, RwLock};
+use qrcode::render::svg;
+use qrcode::QrCode;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use tokoloka_core::db::{now_iso, Database};
+use tokoloka_core::error::{AppError, AppResult};
+use tokoloka_core::models::{AuthContext, UserRole};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const KV_HMAC_SECRET: &str = "wifi_hmac_secret";
+const SESSION_TTL_SECS: i64 = 60 * 60 * 24; // 24 jam
+const PAIR_MAX_ATTEMPTS: usize = 10;
+const PAIR_WINDOW: Duration = Duration::from_secs(300);
+
+pub const ALLOWED_PERMISSIONS: &[&str] =
+    &["scanner_only", "stock_view", "stock_opname", "mobile_pos"];
+
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    pub context: AuthContext,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerRuntimeInfo {
+    pub running: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WifiServerStatus {
+    pub running: bool,
+    pub host: String,
+    pub port: u16,
+    pub lan_ips: Vec<String>,
+    pub primary_ip: String,
+    pub url: String,
+    pub connected_clients: usize,
+    pub active_devices: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingCodeResponse {
+    pub id: String,
+    pub pairing_code: String,
+    pub url: String,
+    pub qr_svg: String,
+    pub expires_at: String,
+    pub ttl_secs: i64,
+    pub role: UserRole,
+    pub permissions: Vec<String>,
+    pub lan_ips: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct PairAttemptTracker {
+    by_ip: HashMap<String, Vec<Instant>>,
+}
+
+impl PairAttemptTracker {
+    fn check_and_record(&mut self, ip: &str) -> bool {
+        let now = Instant::now();
+        let entry = self.by_ip.entry(ip.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < PAIR_WINDOW);
+        if entry.len() >= PAIR_MAX_ATTEMPTS {
+            return false;
+        }
+        entry.push(now);
+        true
+    }
+
+    fn reset(&mut self, ip: &str) {
+        self.by_ip.remove(ip);
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub web_dist: Option<PathBuf>,
+    pub sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
+    pub events_tx: broadcast::Sender<String>,
+    pub revoked_tx: broadcast::Sender<String>,
+    pub connected_ws: Arc<AtomicUsize>,
+    pub runtime: Arc<RwLock<ServerRuntimeInfo>>,
+    hmac_secret: Arc<Vec<u8>>,
+    pair_attempts: Arc<Mutex<PairAttemptTracker>>,
+}
+
+impl AppState {
+    pub fn new(
+        db: Database,
+        web_dist: Option<PathBuf>,
+        host: String,
+        port: u16,
+    ) -> AppResult<Self> {
+        let hmac_secret = load_or_create_hmac_secret(&db)?;
+        let (events_tx, _) = broadcast::channel(512);
+        let (revoked_tx, _) = broadcast::channel(64);
+        Ok(Self {
+            db,
+            web_dist,
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            events_tx,
+            revoked_tx,
+            connected_ws: Arc::new(AtomicUsize::new(0)),
+            runtime: Arc::new(RwLock::new(ServerRuntimeInfo {
+                running: false,
+                host,
+                port,
+            })),
+            hmac_secret: Arc::new(hmac_secret),
+            pair_attempts: Arc::new(Mutex::new(PairAttemptTracker::default())),
+        })
+    }
+
+    pub fn create_session(&self, context: AuthContext) -> String {
+        let token = generate_bearer_token("ses");
+        let hash = sha256_hex(&token);
+        let entry = SessionEntry {
+            context,
+            expires_at: Utc::now() + chrono::Duration::seconds(SESSION_TTL_SECS),
+        };
+        let mut sessions = self.sessions.write();
+        let now = Utc::now();
+        sessions.retain(|_, v| v.expires_at > now);
+        sessions.insert(hash, entry);
+        token
+    }
+
+    pub fn lookup_session(&self, token: &str) -> Option<AuthContext> {
+        let hash = sha256_hex(token);
+        let now = Utc::now();
+        let mut sessions = self.sessions.write();
+        if let Some(entry) = sessions.get(&hash) {
+            if entry.expires_at > now {
+                return Some(entry.context.clone());
+            }
+            sessions.remove(&hash);
+        }
+        None
+    }
+
+    pub fn remove_session(&self, token: &str) {
+        let hash = sha256_hex(token);
+        self.sessions.write().remove(&hash);
+    }
+
+    pub fn hmac_pairing_code(&self, code: &str) -> AppResult<String> {
+        let mut mac = HmacSha256::new_from_slice(&self.hmac_secret)
+            .map_err(|e| AppError::Internal(format!("Gagal menginisialisasi HMAC: {e}")))?;
+        mac.update(code.trim().as_bytes());
+        Ok(hex::encode(mac.finalize().into_bytes()))
+    }
+
+    pub fn check_pair_rate_limit(&self, ip: &str) -> bool {
+        self.pair_attempts.lock().check_and_record(ip)
+    }
+
+    pub fn reset_pair_rate_limit(&self, ip: &str) {
+        self.pair_attempts.lock().reset(ip);
+    }
+
+    pub fn broadcast_event(&self, event: &str, mut payload: Value) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("event".to_string(), json!(event));
+            obj.entry("ts".to_string())
+                .or_insert_with(|| json!(now_iso()));
+        } else {
+            payload = json!({
+                "event": event,
+                "data": payload,
+                "ts": now_iso(),
+            });
+        }
+        if let Ok(text) = serde_json::to_string(&payload) {
+            let _ = self.events_tx.send(text);
+        }
+    }
+
+    pub fn notify_device_revoked(&self, device_id: &str) {
+        let _ = self.revoked_tx.send(device_id.to_string());
+        self.broadcast_event("device_revoked", json!({ "device_id": device_id }));
+    }
+
+    pub fn set_running(&self, running: bool, host: String, port: u16) {
+        let mut rt = self.runtime.write();
+        rt.running = running;
+        rt.host = host;
+        rt.port = port;
+    }
+
+    pub fn runtime_info(&self) -> ServerRuntimeInfo {
+        self.runtime.read().clone()
+    }
+
+    pub fn connected_ws_count(&self) -> usize {
+        self.connected_ws.load(Ordering::Relaxed)
+    }
+}
+
+fn load_or_create_hmac_secret(db: &Database) -> AppResult<Vec<u8>> {
+    if let Some(existing_hex) = db.get_kv(KV_HMAC_SECRET)? {
+        if let Ok(bytes) = hex::decode(existing_hex.trim()) {
+            if bytes.len() >= 32 {
+                return Ok(bytes);
+            }
+        }
+    }
+    let mut secret = vec![0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    db.set_kv(KV_HMAC_SECRET, &hex::encode(&secret))?;
+    Ok(secret)
+}
+
+pub fn generate_bearer_token(prefix: &str) -> String {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    format!("{prefix}_{}", hex::encode(raw))
+}
+
+pub fn generate_6_digit_code() -> String {
+    let mut bytes = [0u8; 4];
+    OsRng.fill_bytes(&mut bytes);
+    let n = u32::from_le_bytes(bytes) % 1_000_000;
+    format!("{n:06}")
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn sanitize_permissions(perms: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in perms {
+        let trimmed = p.trim().to_ascii_lowercase();
+        if ALLOWED_PERMISSIONS.contains(&trimmed.as_str()) && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    }
+    if out.is_empty() {
+        out.push("scanner_only".to_string());
+    }
+    out
+}
+
+/// Deteksi semua alamat IPv4 LAN lokal secara reliable (lintas Windows & Linux).
+pub fn detect_lan_ips() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+
+    if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
+        for (_name, ip) in interfaces {
+            if let IpAddr::V4(v4) = ip {
+                if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
+                    let s = v4.to_string();
+                    if !ips.contains(&s) {
+                        ips.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback menggunakan UDP socket trick (tidak mengirim paket ke internet).
+    if ips.is_empty() {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("192.168.1.1:80").is_ok() || sock.connect("8.8.8.8:80").is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if !v4.is_loopback() && !v4.is_unspecified() {
+                            ips.push(v4.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prioritaskan IP privat RFC 1918 (192.168.x.x, 10.x.x.x, 172.16-31.x.x).
+    ips.sort_by_key(|ip| {
+        if ip.starts_with("192.168.") {
+            0
+        } else if ip.starts_with("10.") {
+            1
+        } else if ip.starts_with("172.") {
+            2
+        } else {
+            3
+        }
+    });
+
+    if ips.is_empty() {
+        ips.push("127.0.0.1".to_string());
+    }
+    ips
+}
+
+pub fn render_qr_svg(content: &str) -> AppResult<String> {
+    let code = QrCode::new(content.as_bytes())
+        .map_err(|e| AppError::Internal(format!("Gagal membuat QR code: {e}")))?;
+    let svg_xml = code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(260, 260)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#0f172a"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    Ok(svg_xml)
+}
+
+pub fn is_valid_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}

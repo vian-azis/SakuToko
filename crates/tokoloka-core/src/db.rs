@@ -1,0 +1,481 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::{Local, Utc};
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{AuthContext, StorageStats};
+
+const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (1, "001_init", include_str!("../migrations/001_init.sql")),
+    (
+        2,
+        "002_fts_and_indexes",
+        include_str!("../migrations/002_fts_and_indexes.sql"),
+    ),
+    (
+        3,
+        "003_wifi_and_extensions",
+        include_str!("../migrations/003_wifi_and_extensions.sql"),
+    ),
+];
+
+/// Lokasi direktori data TokoLoka beserta status mode portabel.
+#[derive(Debug, Clone)]
+pub struct ResolvedDataDir {
+    pub path: PathBuf,
+    pub portable_mode: bool,
+}
+
+/// Menentukan folder data secara otomatis:
+/// 1. Override env `TOKOLOKA_DATA_DIR` (berguna untuk Linux/CI/pengujian).
+/// 2. Mode Portable jika terdapat berkas `portable.flag` di samping binary `.exe`.
+/// 3. Windows default: `%APPDATA%\TokoLoka\`.
+/// 4. Linux/macOS default: `$XDG_DATA_HOME/tokoloka` atau `$HOME/.local/share/tokoloka`.
+pub fn resolve_data_dir() -> AppResult<ResolvedDataDir> {
+    if let Some(env_dir) = std::env::var_os("TOKOLOKA_DATA_DIR") {
+        let p = PathBuf::from(env_dir);
+        if !p.as_os_str().is_empty() {
+            return Ok(ResolvedDataDir {
+                path: p,
+                portable_mode: false,
+            });
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let flag = exe_dir.join("portable.flag");
+            if flag.exists() {
+                return Ok(ResolvedDataDir {
+                    path: exe_dir.join("data"),
+                    portable_mode: true,
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Ok(ResolvedDataDir {
+                path: PathBuf::from(appdata).join("TokoLoka"),
+                portable_mode: false,
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return Ok(ResolvedDataDir {
+                    path: p.join("tokoloka"),
+                    portable_mode: false,
+                });
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(ResolvedDataDir {
+                path: PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("tokoloka"),
+                portable_mode: false,
+            });
+        }
+    }
+
+    Ok(ResolvedDataDir {
+        path: PathBuf::from("data"),
+        portable_mode: true,
+    })
+}
+
+/// Wrapper thread-safe SQLite database dengan WAL, auto-migrations, dan helper transaksi.
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    portable_mode: bool,
+}
+
+impl Database {
+    pub fn open_default() -> AppResult<Self> {
+        let resolved = resolve_data_dir()?;
+        Self::open_internal(&resolved.path, resolved.portable_mode)
+    }
+
+    pub fn open_at_dir(data_dir: impl AsRef<Path>) -> AppResult<Self> {
+        let dir = data_dir.as_ref();
+        let portable_flag = dir
+            .parent()
+            .map(|p| p.join("portable.flag").exists())
+            .unwrap_or(false)
+            || dir.join("portable.flag").exists();
+        Self::open_internal(dir, portable_flag)
+    }
+
+    pub fn open_in_memory() -> AppResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        apply_pragmas(&conn, true)?;
+        run_migrations(&conn)?;
+        let temp_dir = std::env::temp_dir().join(format!("tokoloka-mem-{}", Uuid::new_v4()));
+        fs::create_dir_all(temp_dir.join("media").join("products"))?;
+        fs::create_dir_all(temp_dir.join("backups"))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            data_dir: temp_dir.clone(),
+            db_path: temp_dir.join(":memory:"),
+            portable_mode: false,
+        })
+    }
+
+    fn open_internal(data_dir: &Path, portable_mode: bool) -> AppResult<Self> {
+        fs::create_dir_all(data_dir)?;
+        fs::create_dir_all(data_dir.join("media").join("products"))?;
+        fs::create_dir_all(data_dir.join("media").join("store"))?;
+        fs::create_dir_all(data_dir.join("backups"))?;
+
+        let db_path = data_dir.join("tokoloka.db");
+        let conn = Connection::open(&db_path)?;
+        apply_pragmas(&conn, false)?;
+        run_migrations(&conn)?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            data_dir: data_dir.to_path_buf(),
+            db_path,
+            portable_mode,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn media_dir(&self) -> PathBuf {
+        self.data_dir.join("media")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    pub fn is_portable(&self) -> bool {
+        self.portable_mode
+    }
+
+    pub fn with_conn<F, R>(&self, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Connection) -> AppResult<R>,
+    {
+        let guard = self.conn.lock();
+        f(&guard)
+    }
+
+    pub fn with_conn_mut<F, R>(&self, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&mut Connection) -> AppResult<R>,
+    {
+        let mut guard = self.conn.lock();
+        f(&mut guard)
+    }
+
+    pub fn with_tx<F, R>(&self, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Transaction<'_>) -> AppResult<R>,
+    {
+        let mut guard = self.conn.lock();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn schema_version(&self) -> AppResult<i64> {
+        self.with_conn(|conn| {
+            let v: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            Ok(v)
+        })
+    }
+
+    pub fn wal_checkpoint(&self) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
+        })
+    }
+
+    pub fn integrity_check(&self) -> AppResult<String> {
+        self.with_conn(|conn| {
+            let result: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+            if result.eq_ignore_ascii_case("ok") {
+                Ok(result)
+            } else {
+                Err(AppError::Database(format!(
+                    "Pemeriksaan integritas database gagal: {result}"
+                )))
+            }
+        })
+    }
+
+    pub fn storage_stats(&self) -> AppResult<StorageStats> {
+        let db_bytes = file_len_or_zero(&self.db_path);
+        let wal_path = self.data_dir.join("tokoloka.db-wal");
+        let wal_bytes = file_len_or_zero(&wal_path);
+        let (media_files, media_bytes) = dir_stats(&self.media_dir());
+        let (backup_files, backup_bytes) = dir_stats(&self.backups_dir());
+
+        Ok(StorageStats {
+            db_bytes,
+            wal_bytes,
+            media_files,
+            media_bytes,
+            backup_files,
+            backup_bytes,
+            data_dir: self.data_dir.to_string_lossy().to_string(),
+            portable_mode: self.portable_mode,
+        })
+    }
+
+    /// Membaca nilai kv dari tabel `app_kv`.
+    pub fn get_kv(&self, key: &str) -> AppResult<Option<String>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT value FROM app_kv WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    /// Menyimpan nilai kv ke tabel `app_kv`.
+    pub fn set_kv(&self, key: &str, value: &str) -> AppResult<()> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO app_kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, now],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+pub fn apply_pragmas(conn: &Connection, in_memory: bool) -> AppResult<()> {
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    if in_memory {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
+    } else {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -16000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 67108864;",
+        )?;
+    }
+    Ok(())
+}
+
+pub fn run_migrations(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        );",
+    )?;
+
+    for (version, name, sql) in MIGRATIONS {
+        let applied: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                params![version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if applied.is_some() {
+            continue;
+        }
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql).map_err(|e| {
+            AppError::Database(format!("Gagal menjalankan migrasi {version} ({name}): {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![version, name, now_iso()],
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(())
+}
+
+pub fn new_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+pub fn now_iso() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+pub fn today_ymd() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn today_compact() -> String {
+    Local::now().format("%Y%m%d").to_string()
+}
+
+/// Menghasilkan nomor dokumen berurutan atomik harian, mis. `INV-20261231-0001`.
+pub fn next_doc_no(conn: &Connection, prefix: &str) -> AppResult<String> {
+    let clean_prefix = prefix.trim().trim_end_matches('-');
+    let safe_prefix = if clean_prefix.is_empty() {
+        "DOC"
+    } else {
+        clean_prefix
+    };
+    let date_part = today_compact();
+    let seq_key = format!("{safe_prefix}-{date_part}");
+
+    conn.execute(
+        "INSERT INTO doc_sequences (seq_key, last_val) VALUES (?1, 1)
+         ON CONFLICT(seq_key) DO UPDATE SET last_val = last_val + 1",
+        params![seq_key],
+    )?;
+
+    let val: i64 = conn.query_row(
+        "SELECT last_val FROM doc_sequences WHERE seq_key = ?1",
+        params![seq_key],
+        |row| row.get(0),
+    )?;
+
+    Ok(format!("{safe_prefix}-{date_part}-{val:04}"))
+}
+
+/// Menulis entri audit log yang bersifat permanen (append-only).
+pub fn write_audit(
+    conn: &Connection,
+    actor: &AuthContext,
+    action: &str,
+    entity_type: &str,
+    entity_id: Option<&str>,
+    summary: &str,
+    details: Option<&Value>,
+) -> AppResult<()> {
+    let details_json = details.map(serde_json::to_string).transpose()?;
+    conn.execute(
+        "INSERT INTO audit_logs (user_id, username, user_role, action, entity_type, entity_id, summary, details_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            actor.user_id,
+            actor.username,
+            actor.role.as_str(),
+            action,
+            entity_type,
+            entity_id,
+            summary,
+            details_json,
+            now_iso()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Mencatat perubahan stok ke tabel `stock_movements` (immutable ledger).
+#[allow(clippy::too_many_arguments)]
+pub fn record_stock_movement(
+    conn: &Connection,
+    product_id: &str,
+    movement_type: &str,
+    qty_before: f64,
+    qty_delta: f64,
+    qty_after: f64,
+    unit_cost: i64,
+    reference_type: Option<&str>,
+    reference_id: Option<&str>,
+    reference_no: Option<&str>,
+    notes: &str,
+    actor: &AuthContext,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO stock_movements (
+            product_id, movement_type, qty_before, qty_delta, qty_after,
+            unit_cost, reference_type, reference_id, reference_no, notes,
+            user_id, user_name, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            product_id,
+            movement_type,
+            round_qty(qty_before),
+            round_qty(qty_delta),
+            round_qty(qty_after),
+            unit_cost.max(0),
+            reference_type,
+            reference_id,
+            reference_no,
+            notes,
+            actor.user_id,
+            actor.full_name,
+            now_iso(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Membulatkan kuantitas ke 4 angka desimal untuk mencegah derau floating-point (0.30000000004).
+pub fn round_qty(q: f64) -> f64 {
+    (q * 10_000.0).round() / 10_000.0
+}
+
+fn file_len_or_zero(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn dir_stats(root: &Path) -> (usize, u64) {
+    if !root.exists() {
+        return (0, 0);
+    }
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if entry.file_type().is_file() {
+            files += 1;
+            if let Ok(meta) = entry.metadata() {
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
+}

@@ -1,0 +1,1984 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokoloka_core::db::now_iso;
+use tokoloka_core::error::AppError;
+use tokoloka_core::models::*;
+use tokoloka_core::{
+    auth, backup, excel, inventory, media, printer, products, reports, sales, store,
+};
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+use crate::auth_mw::{
+    require_desktop, require_desktop_or_device_perm, require_role, scrub_product_cost_if_needed,
+    Caller,
+};
+use crate::error::{ApiError, ApiResult, TooManyRequests};
+use crate::state::{
+    detect_lan_ips, generate_bearer_token, is_valid_safe_filename, render_qr_svg,
+    sanitize_permissions, sha256_hex, AppState, PairingCodeResponse, WifiServerStatus,
+};
+use crate::ws::ws_handler;
+
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        // Public health, onboarding, auth, pairing, media
+        .route("/health", get(health_handler))
+        .route("/onboarding/status", get(onboarding_status_handler))
+        .route("/onboarding/complete", post(onboarding_complete_handler))
+        .route("/auth/login", post(login_password_handler))
+        .route("/auth/pin", post(login_pin_handler))
+        .route("/auth/logout", post(logout_handler))
+        .route("/auth/me", get(auth_me_handler))
+        .route("/auth/verify-pin", post(verify_pin_handler))
+        .route("/wifi/pair", post(wifi_pair_handler))
+        .route("/media/{*path}", get(serve_media_handler))
+        // Store, Users, Audit
+        .route("/store", get(get_store_handler).put(update_store_handler))
+        .route("/store/logo", post(upload_store_logo_handler))
+        .route("/store/seed-demo", post(seed_demo_handler))
+        .route("/users", get(list_users_handler).post(create_user_handler))
+        .route(
+            "/users/{id}",
+            get(get_user_handler).put(update_user_handler),
+        )
+        .route("/audit", get(list_audit_handler))
+        // Categories, Suppliers, Customers
+        .route(
+            "/categories",
+            get(list_categories_handler).post(create_category_handler),
+        )
+        .route(
+            "/categories/{id}",
+            put(update_category_handler).delete(delete_category_handler),
+        )
+        .route(
+            "/suppliers",
+            get(list_suppliers_handler).post(create_supplier_handler),
+        )
+        .route(
+            "/suppliers/{id}",
+            get(get_supplier_handler).put(update_supplier_handler),
+        )
+        .route(
+            "/customers",
+            get(list_customers_handler).post(create_customer_handler),
+        )
+        .route(
+            "/customers/{id}",
+            get(get_customer_handler).put(update_customer_handler),
+        )
+        // Products, Multi-units, Barcodes, Media upload/cleanup
+        .route(
+            "/products",
+            get(list_products_handler).post(create_product_handler),
+        )
+        .route("/products/generate-sku", get(generate_sku_handler))
+        .route("/products/generate-ean13", get(generate_ean13_handler))
+        .route("/products/barcode/{code}", get(lookup_barcode_handler))
+        .route(
+            "/products/{id}",
+            get(get_product_handler)
+                .put(update_product_handler)
+                .delete(delete_product_handler),
+        )
+        .route("/barcode-svg/{code}", get(barcode_svg_handler))
+        .route("/media/product", post(upload_product_image_handler))
+        .route("/media/cleanup", post(cleanup_media_handler))
+        // Shifts
+        .route("/shifts", get(list_shifts_handler))
+        .route("/shifts/active", get(active_shift_handler))
+        .route("/shifts/open", post(open_shift_handler))
+        .route("/shifts/{id}/close", post(close_shift_handler))
+        // Sales, Holds, Void, Returns
+        .route("/sales", get(list_sales_handler))
+        .route("/sales/checkout", post(checkout_handler))
+        .route("/sales/hold", post(hold_sale_handler))
+        .route("/sales/held", get(list_held_sales_handler))
+        .route("/sales/held/{id}", delete(delete_held_sale_handler))
+        .route("/sales/returns", post(create_sale_return_handler))
+        .route("/sales/{id}", get(get_sale_handler))
+        .route("/sales/{id}/void", post(void_sale_handler))
+        .route("/sales/{id}/returns", get(list_sale_returns_handler))
+        // Inventory, Purchases, Stock Movements, Opname, Debt Payments, Cash Entries
+        .route(
+            "/purchases",
+            get(list_purchases_handler).post(create_purchase_handler),
+        )
+        .route("/purchases/{id}", get(get_purchase_handler))
+        .route("/stock-movements", get(list_stock_movements_handler))
+        .route("/stock-movements/adjust", post(adjust_stock_handler))
+        .route(
+            "/opname",
+            get(list_opnames_handler).post(create_opname_handler),
+        )
+        .route("/opname/{id}", get(get_opname_handler))
+        .route("/opname/{id}/count", post(upsert_opname_count_handler))
+        .route("/opname/{id}/finalize", post(finalize_opname_handler))
+        .route("/opname/{id}/cancel", post(cancel_opname_handler))
+        .route(
+            "/debt-payments",
+            get(list_debt_payments_handler).post(create_debt_payment_handler),
+        )
+        .route(
+            "/cash-entries",
+            get(list_cash_entries_handler).post(create_cash_entry_handler),
+        )
+        .route("/cash-entries/{id}", delete(delete_cash_entry_handler))
+        // Reports
+        .route("/reports/dashboard", get(dashboard_report_handler))
+        .route("/reports/profit-loss", get(profit_loss_report_handler))
+        .route("/reports/sales-summary", get(sales_summary_report_handler))
+        .route(
+            "/reports/inventory-valuation",
+            get(inventory_valuation_handler),
+        )
+        .route("/reports/debts", get(debt_summary_handler))
+        // Excel Import / Export
+        .route("/excel/template/{kind}", get(excel_template_handler))
+        .route("/excel/preview", post(excel_preview_handler))
+        .route("/excel/commit", post(excel_commit_handler))
+        .route("/excel/export/{kind}", get(excel_export_handler))
+        // Printer & Receipts
+        .route("/printer/receipt-html/{sale_id}", get(receipt_html_handler))
+        .route("/printer/invoice-html/{sale_id}", get(invoice_html_handler))
+        .route("/printer/escpos/{sale_id}", get(escpos_handler))
+        .route("/printer/labels-html", post(labels_html_handler))
+        // Backups & Storage
+        .route("/backups/stats", get(storage_stats_handler))
+        .route(
+            "/backups",
+            get(list_backups_handler).post(create_backup_handler),
+        )
+        .route("/backups/verify", post(verify_backup_handler))
+        .route("/backups/restore", post(restore_backup_handler))
+        .route(
+            "/backups/download/{file_name}",
+            get(download_backup_handler),
+        )
+        // WiFi Companion Management & Scan Push
+        .route("/wifi/status", get(wifi_status_handler))
+        .route("/wifi/start", post(wifi_start_handler))
+        .route("/wifi/stop", post(wifi_stop_handler))
+        .route("/wifi/pairing-code", post(wifi_create_pairing_handler))
+        .route("/wifi/devices", get(wifi_list_devices_handler))
+        .route("/wifi/devices/{id}", delete(wifi_revoke_device_handler))
+        .route("/wifi/scan", post(wifi_scan_handler));
+
+    // Izinkan CORS hanya dari same-origin / loopback / jaringan LAN privat (RFC 1918).
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _req| {
+            let Ok(s) = origin.to_str() else {
+                return false;
+            };
+            is_lan_or_local_origin(s)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT]);
+
+    Router::new()
+        .nest("/api", api)
+        .route("/ws", get(ws_handler))
+        .fallback(static_or_spa_handler)
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
+        .layer(CompressionLayer::new().gzip(true).br(true))
+        .layer(cors)
+        .layer(middleware::from_fn(security_headers_mw))
+        .layer(TraceLayer::new_for_http())
+}
+
+fn is_lan_or_local_origin(origin: &str) -> bool {
+    if origin == "tauri://localhost"
+        || origin == "http://tauri.localhost"
+        || origin == "https://tauri.localhost"
+    {
+        return true;
+    }
+    let stripped = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or("");
+    let host = stripped.split('/').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+        || is_172_private(host)
+}
+
+fn is_172_private(host: &str) -> bool {
+    let mut parts = host.split('.');
+    match (parts.next(), parts.next()) {
+        (Some("172"), Some(second)) => second
+            .parse::<u8>()
+            .map(|n| (16..=31).contains(&n))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Static file serving + SPA fallback (for web/dist & Mobile Companion /pair)
+// ---------------------------------------------------------------------------
+
+async fn static_or_spa_handler(State(state): State<AppState>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "code": "NOT_FOUND",
+                "message": "Endpoint API tidak ditemukan."
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(web_dist) = state.web_dist.as_ref() else {
+        return (
+            StatusCode::OK,
+            Html("<h1>TokoLoka API Server</h1><p>Server aktif. Bangun frontend di <code>web/dist</code> untuk membuka antarmuka web.</p>"),
+        )
+            .into_response();
+    };
+
+    let rel = path.trim_start_matches('/');
+    if !rel.is_empty() && !rel.contains("..") && !rel.contains('\\') {
+        let candidate = web_dist.join(rel);
+        if candidate.is_file() {
+            return serve_static_file(&candidate, rel.starts_with("assets/")).await;
+        }
+    }
+
+    // SPA fallback ke index.html (termasuk /pair?code=..., /mobile, dll.)
+    let index_path = web_dist.join("index.html");
+    if index_path.is_file() {
+        return serve_static_file(&index_path, false).await;
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Html("<h1>Frontend belum dibangun</h1><p>Jalankan <code>pnpm --dir web build</code> terlebih dahulu.</p>"),
+    )
+        .into_response()
+}
+
+async fn serve_static_file(file_path: &PathBuf, immutable: bool) -> Response {
+    match tokio::fs::read(file_path).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(file_path).first_or_octet_stream();
+            let cache = if immutable {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::CACHE_CONTROL, cache.to_string()),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Berkas tidak ditemukan.").into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health, Onboarding & Auth
+// ---------------------------------------------------------------------------
+
+async fn health_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let ob = auth::onboarding_status(&state.db)?;
+    let schema_version = state.db.schema_version().unwrap_or(0);
+    let rt = state.runtime_info();
+    Ok(Json(json!({
+        "ok": true,
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "store_name": ob.store_name,
+        "initialized": ob.onboarding_completed,
+        "portable_mode": ob.portable_mode,
+        "schema_version": schema_version,
+        "server_running": rt.running,
+        "ts": now_iso(),
+    })))
+}
+
+async fn onboarding_status_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<OnboardingStatus>> {
+    Ok(Json(auth::onboarding_status(&state.db)?))
+}
+
+async fn onboarding_complete_handler(
+    State(state): State<AppState>,
+    Json(req): Json<OnboardingRequest>,
+) -> ApiResult<Json<LoginResponse>> {
+    let mut resp = auth::complete_onboarding(&state.db, &req)?;
+    let token = state.create_session(resp.context.clone());
+    resp.token = Some(token);
+    Ok(Json(resp))
+}
+
+async fn login_password_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LoginPasswordRequest>,
+) -> ApiResult<Json<LoginResponse>> {
+    let mut resp = auth::login_password(&state.db, &req)?;
+    let token = state.create_session(resp.context.clone());
+    resp.token = Some(token);
+    Ok(Json(resp))
+}
+
+async fn login_pin_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LoginPinRequest>,
+) -> ApiResult<Json<LoginResponse>> {
+    let mut resp = auth::login_pin(&state.db, &req)?;
+    let token = state.create_session(resp.context.clone());
+    resp.token = Some(token);
+    Ok(Json(resp))
+}
+
+async fn logout_handler(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth_hdr
+            .trim()
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.trim().strip_prefix("bearer "))
+        {
+            state.remove_session(tok.trim());
+        }
+    }
+    Json(json!({ "ok": true }))
+}
+
+async fn auth_me_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    if caller.device_id.is_none() {
+        let user = auth::get_user(&state.db, &caller.user_id)?;
+        return Ok(Json(serde_json::to_value(user).map_err(AppError::from)?));
+    }
+    Ok(Json(json!({
+        "id": caller.user_id,
+        "username": caller.username,
+        "full_name": caller.full_name,
+        "role": caller.role,
+        "phone": "",
+        "has_pin": false,
+        "is_active": true,
+        "device_id": caller.device_id,
+        "permissions": caller.permissions,
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyPinBody {
+    pin: String,
+}
+
+async fn verify_pin_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<VerifyPinBody>,
+) -> ApiResult<Json<Value>> {
+    require_desktop(&caller)?;
+    match auth::verify_supervisor_pin(&state.db, &body.pin) {
+        Ok(user) => Ok(Json(json!({ "valid": true, "user": user }))),
+        Err(AppError::Unauthorized(_))
+        | Err(AppError::Forbidden(_))
+        | Err(AppError::Validation(_)) => Ok(Json(json!({ "valid": false, "user": Value::Null }))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store, Users, Audit
+// ---------------------------------------------------------------------------
+
+async fn get_store_handler(
+    State(state): State<AppState>,
+    Caller(_caller): Caller,
+) -> ApiResult<Json<StoreProfile>> {
+    Ok(Json(store::get_store_profile(&state.db)?))
+}
+
+async fn update_store_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<UpdateStoreProfileRequest>,
+) -> ApiResult<Json<StoreProfile>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    Ok(Json(store::update_store_profile(&state.db, &caller, &req)?))
+}
+
+async fn upload_store_logo_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    multipart: Multipart,
+) -> ApiResult<Json<MediaSaveResult>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let bytes = extract_multipart_file(multipart, "file").await?;
+    let saved = media::save_store_logo(state.db.data_dir(), &bytes)?;
+    let _ = store::update_store_profile(
+        &state.db,
+        &caller,
+        &UpdateStoreProfileRequest {
+            logo_path: Some(saved.relative_path.clone()),
+            ..Default::default()
+        },
+    )?;
+    Ok(Json(saved))
+}
+
+async fn seed_demo_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let count = auth::seed_demo_data(&state.db, &caller)?;
+    state.broadcast_event("stock_updated", json!({ "reason": "seed_demo" }));
+    Ok(Json(json!({ "ok": true, "seeded_products": count })))
+}
+
+async fn list_users_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Vec<User>>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(auth::list_users(&state.db)?))
+}
+
+async fn get_user_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<User>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(auth::get_user(&state.db, &id)?))
+}
+
+async fn create_user_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<CreateUserRequest>,
+) -> ApiResult<Json<User>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    Ok(Json(auth::create_user(&state.db, &caller, &req)?))
+}
+
+async fn update_user_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateUserRequest>,
+) -> ApiResult<Json<User>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    Ok(Json(auth::update_user(&state.db, &caller, &id, &req)?))
+}
+
+async fn list_audit_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<AuditFilter>,
+) -> ApiResult<Json<PagedResult<AuditLog>>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(auth::list_audit_logs(&state.db, &filter)?))
+}
+
+// ---------------------------------------------------------------------------
+// Categories, Suppliers, Customers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct IncludeInactiveQuery {
+    include_inactive: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartyListQuery {
+    search: Option<String>,
+    include_inactive: Option<bool>,
+}
+
+async fn list_categories_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<IncludeInactiveQuery>,
+) -> ApiResult<Json<Vec<Category>>> {
+    require_desktop_or_device_perm(
+        &caller,
+        &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+    )?;
+    Ok(Json(store::list_categories(
+        &state.db,
+        q.include_inactive.unwrap_or(false),
+    )?))
+}
+
+async fn create_category_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<UpsertCategoryRequest>,
+) -> ApiResult<Json<Category>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::create_category(&state.db, &caller, &req)?))
+}
+
+async fn update_category_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertCategoryRequest>,
+) -> ApiResult<Json<Category>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::update_category(&state.db, &caller, &id, &req)?))
+}
+
+async fn delete_category_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    store::delete_category(&state.db, &caller, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_suppliers_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<PartyListQuery>,
+) -> ApiResult<Json<Vec<Supplier>>> {
+    require_desktop(&caller)?;
+    Ok(Json(store::list_suppliers(
+        &state.db,
+        q.search.as_deref(),
+        q.include_inactive.unwrap_or(false),
+    )?))
+}
+
+async fn get_supplier_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Supplier>> {
+    require_desktop(&caller)?;
+    Ok(Json(store::get_supplier(&state.db, &id)?))
+}
+
+async fn create_supplier_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<UpsertSupplierRequest>,
+) -> ApiResult<Json<Supplier>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::create_supplier(&state.db, &caller, &req)?))
+}
+
+async fn update_supplier_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertSupplierRequest>,
+) -> ApiResult<Json<Supplier>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::update_supplier(&state.db, &caller, &id, &req)?))
+}
+
+async fn list_customers_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<PartyListQuery>,
+) -> ApiResult<Json<Vec<Customer>>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    Ok(Json(store::list_customers(
+        &state.db,
+        q.search.as_deref(),
+        q.include_inactive.unwrap_or(false),
+    )?))
+}
+
+async fn get_customer_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Customer>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    Ok(Json(store::get_customer(&state.db, &id)?))
+}
+
+async fn create_customer_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<UpsertCustomerRequest>,
+) -> ApiResult<Json<Customer>> {
+    require_desktop(&caller)?;
+    Ok(Json(store::create_customer(&state.db, &caller, &req)?))
+}
+
+async fn update_customer_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertCustomerRequest>,
+) -> ApiResult<Json<Customer>> {
+    require_desktop(&caller)?;
+    Ok(Json(store::update_customer(&state.db, &caller, &id, &req)?))
+}
+
+// ---------------------------------------------------------------------------
+// Products, Multi-units, Barcodes, Media
+// ---------------------------------------------------------------------------
+
+async fn list_products_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<ProductFilter>,
+) -> ApiResult<Json<PagedResult<ProductDetail>>> {
+    require_desktop_or_device_perm(
+        &caller,
+        &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+    )?;
+    let mut res = products::list_products(&state.db, &filter)?;
+    for item in &mut res.items {
+        scrub_product_cost_if_needed(&caller, &mut item.product);
+    }
+    Ok(Json(res))
+}
+
+async fn get_product_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ProductDetail>> {
+    require_desktop_or_device_perm(
+        &caller,
+        &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+    )?;
+    let mut detail = products::get_product_detail(&state.db, &id)?;
+    scrub_product_cost_if_needed(&caller, &mut detail.product);
+    Ok(Json(detail))
+}
+
+async fn lookup_barcode_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(code): Path<String>,
+) -> ApiResult<Json<BarcodeLookupResult>> {
+    require_desktop_or_device_perm(
+        &caller,
+        &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+    )?;
+    let mut res = products::lookup_by_barcode(&state.db, &code)?;
+    scrub_product_cost_if_needed(&caller, &mut res.product.product);
+    Ok(Json(res))
+}
+
+async fn create_product_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<UpsertProductRequest>,
+) -> ApiResult<Json<ProductDetail>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let detail = products::create_product(&state.db, &caller, &req)?;
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "product_created", "product_ids": [detail.product.id] }),
+    );
+    Ok(Json(detail))
+}
+
+async fn update_product_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertProductRequest>,
+) -> ApiResult<Json<ProductDetail>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let detail = products::update_product(&state.db, &caller, &id, &req)?;
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "product_updated", "product_ids": [detail.product.id] }),
+    );
+    Ok(Json(detail))
+}
+
+async fn delete_product_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    products::delete_product(&state.db, &caller, &id)?;
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "product_deleted", "product_ids": [id] }),
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PrefixQuery {
+    prefix: Option<String>,
+}
+
+async fn generate_sku_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<PrefixQuery>,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let sku = products::generate_sku(&state.db, q.prefix.as_deref())?;
+    Ok(Json(json!({ "sku": sku })))
+}
+
+async fn generate_ean13_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let barcode = products::generate_ean13(&state.db)?;
+    Ok(Json(json!({ "barcode": barcode })))
+}
+
+async fn barcode_svg_handler(Caller(_caller): Caller, Path(code): Path<String>) -> Response {
+    let svg = printer::render_barcode_svg(&code);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        svg,
+    )
+        .into_response()
+}
+
+async fn upload_product_image_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    multipart: Multipart,
+) -> ApiResult<Json<MediaSaveResult>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let bytes = extract_multipart_file(multipart, "file").await?;
+    Ok(Json(media::save_product_image(
+        state.db.data_dir(),
+        &bytes,
+    )?))
+}
+
+async fn cleanup_media_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let deleted = media::delete_orphan_media(&state.db)?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn serve_media_handler(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+) -> Result<Response, ApiError> {
+    let rel = path.trim_start_matches('/');
+    let bytes = media::read_media_bytes(state.db.data_dir(), rel)?;
+    let mime = mime_guess::from_path(rel).first_or_octet_stream();
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime.as_ref().to_string()),
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Shifts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ShiftListQuery {
+    date_from: Option<String>,
+    date_to: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn active_shift_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Option<CashierShift>>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    Ok(Json(sales::get_active_shift(&state.db, &caller.user_id)?))
+}
+
+async fn open_shift_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<OpenShiftRequest>,
+) -> ApiResult<Json<CashierShift>> {
+    require_desktop(&caller)?;
+    Ok(Json(sales::open_shift(&state.db, &caller, &req)?))
+}
+
+async fn close_shift_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<CloseShiftRequest>,
+) -> ApiResult<Json<CashierShift>> {
+    require_desktop(&caller)?;
+    Ok(Json(sales::close_shift(&state.db, &caller, &id, &req)?))
+}
+
+async fn list_shifts_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<ShiftListQuery>,
+) -> ApiResult<Json<PagedResult<CashierShift>>> {
+    require_desktop(&caller)?;
+    let all = sales::list_shifts(&state.db, q.date_from.as_deref(), q.date_to.as_deref(), 500)?;
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(25).clamp(1, 200);
+    let total = all.len() as i64;
+    let start = ((page - 1) * page_size) as usize;
+    let items: Vec<CashierShift> = all
+        .into_iter()
+        .skip(start)
+        .take(page_size as usize)
+        .collect();
+    Ok(Json(PagedResult::new(items, total, page, page_size)))
+}
+
+// ---------------------------------------------------------------------------
+// Sales, Holds, Void, Returns
+// ---------------------------------------------------------------------------
+
+async fn list_sales_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<SaleFilter>,
+) -> ApiResult<Json<PagedResult<Sale>>> {
+    require_desktop(&caller)?;
+    Ok(Json(sales::list_sales(&state.db, &filter)?))
+}
+
+async fn get_sale_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SaleDetail>> {
+    require_desktop(&caller)?;
+    Ok(Json(sales::get_sale_detail(&state.db, &id)?))
+}
+
+async fn checkout_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<CheckoutRequest>,
+) -> ApiResult<Json<SaleDetail>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    let detail = sales::checkout(&state.db, &caller, &req)?;
+    let product_ids: Vec<String> = detail.items.iter().map(|i| i.product_id.clone()).collect();
+    state.broadcast_event(
+        "sale_created",
+        json!({
+            "sale_id": detail.sale.id,
+            "invoice_no": detail.sale.invoice_no,
+            "grand_total": detail.sale.grand_total,
+            "device_id": caller.device_id,
+            "user_name": caller.full_name,
+        }),
+    );
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "sale_checkout", "product_ids": product_ids }),
+    );
+    Ok(Json(detail))
+}
+
+async fn hold_sale_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<HoldSaleRequest>,
+) -> ApiResult<Json<SaleDetail>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    Ok(Json(sales::hold_sale(&state.db, &caller, &req)?))
+}
+
+async fn list_held_sales_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Vec<Sale>>> {
+    require_desktop(&caller)?;
+    let details = sales::list_held_sales(&state.db)?;
+    Ok(Json(details.into_iter().map(|d| d.sale).collect()))
+}
+
+async fn delete_held_sale_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_desktop(&caller)?;
+    sales::delete_held_sale(&state.db, &caller, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn void_sale_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<VoidSaleRequest>,
+) -> ApiResult<Json<SaleDetail>> {
+    require_desktop(&caller)?;
+    let detail = sales::void_sale(&state.db, &caller, &id, &req)?;
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "sale_void", "sale_id": detail.sale.id }),
+    );
+    Ok(Json(detail))
+}
+
+async fn create_sale_return_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<CreateSaleReturnRequest>,
+) -> ApiResult<Json<SaleReturnDetail>> {
+    require_desktop(&caller)?;
+    let detail = sales::create_sale_return(&state.db, &caller, &req)?;
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "sale_return", "sale_id": detail.sale_return.sale_id }),
+    );
+    Ok(Json(detail))
+}
+
+async fn list_sale_returns_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<SaleReturn>>> {
+    require_desktop(&caller)?;
+    let details = sales::list_sale_returns(&state.db, Some(&id))?;
+    Ok(Json(details.into_iter().map(|d| d.sale_return).collect()))
+}
+
+// ---------------------------------------------------------------------------
+// Purchases, Stock Movements, Opname, Debt Payments, Cash Entries
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct PurchaseListQuery {
+    date_from: Option<String>,
+    date_to: Option<String>,
+    supplier_id: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn list_purchases_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<PurchaseListQuery>,
+) -> ApiResult<Json<PagedResult<Purchase>>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(inventory::list_purchases(
+        &state.db,
+        q.date_from.as_deref(),
+        q.date_to.as_deref(),
+        q.supplier_id.as_deref(),
+        q.page.unwrap_or(1),
+        q.page_size.unwrap_or(25),
+    )?))
+}
+
+async fn get_purchase_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<PurchaseDetail>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(inventory::get_purchase_detail(&state.db, &id)?))
+}
+
+async fn create_purchase_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<CreatePurchaseRequest>,
+) -> ApiResult<Json<PurchaseDetail>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let detail = inventory::create_purchase(&state.db, &caller, &req)?;
+    let product_ids: Vec<String> = detail.items.iter().map(|i| i.product_id.clone()).collect();
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "purchase_created", "product_ids": product_ids }),
+    );
+    Ok(Json(detail))
+}
+
+async fn list_stock_movements_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<StockMovementFilter>,
+) -> ApiResult<Json<PagedResult<StockMovement>>> {
+    require_desktop(&caller)?;
+    Ok(Json(inventory::list_stock_movements(&state.db, &filter)?))
+}
+
+async fn adjust_stock_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<ManualStockAdjustRequest>,
+) -> ApiResult<Json<Product>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let _new_qty = inventory::adjust_stock(&state.db, &caller, &req)?;
+    let detail = products::get_product_detail(&state.db, &req.product_id)?;
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "manual_adjust", "product_ids": [detail.product.id] }),
+    );
+    Ok(Json(detail.product))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpnameListQuery {
+    status: Option<String>,
+}
+
+async fn list_opnames_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<OpnameListQuery>,
+) -> ApiResult<Json<Vec<StockOpname>>> {
+    require_desktop_or_device_perm(&caller, &["stock_opname"])?;
+    Ok(Json(inventory::list_opnames(
+        &state.db,
+        q.status.as_deref(),
+    )?))
+}
+
+async fn create_opname_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<CreateOpnameRequest>,
+) -> ApiResult<Json<StockOpnameDetail>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(inventory::create_opname(&state.db, &caller, &req)?))
+}
+
+async fn get_opname_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<StockOpnameDetail>> {
+    require_desktop_or_device_perm(&caller, &["stock_opname"])?;
+    Ok(Json(inventory::get_opname_detail(&state.db, &id)?))
+}
+
+async fn upsert_opname_count_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertOpnameCountRequest>,
+) -> ApiResult<Json<StockOpnameDetail>> {
+    require_desktop_or_device_perm(&caller, &["stock_opname"])?;
+    let detail = inventory::upsert_opname_count(&state.db, &caller, &id, &req)?;
+    state.broadcast_event(
+        "opname_submitted",
+        json!({
+            "opname_id": id,
+            "product_id": req.product_id,
+            "counted_qty": req.counted_qty,
+            "device_id": caller.device_id,
+            "device_name": caller.full_name,
+        }),
+    );
+    Ok(Json(detail))
+}
+
+async fn finalize_opname_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<StockOpnameDetail>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let detail = inventory::finalize_opname(&state.db, &caller, &id)?;
+    state.broadcast_event(
+        "stock_updated",
+        json!({ "reason": "opname_finalized", "opname_id": id }),
+    );
+    Ok(Json(detail))
+}
+
+async fn cancel_opname_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<StockOpnameDetail>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let _ = inventory::cancel_opname(&state.db, &caller, &id)?;
+    Ok(Json(inventory::get_opname_detail(&state.db, &id)?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DebtListQuery {
+    party_type: Option<String>,
+    party_id: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn list_debt_payments_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<DebtListQuery>,
+) -> ApiResult<Json<PagedResult<DebtPayment>>> {
+    require_desktop(&caller)?;
+    Ok(Json(inventory::list_debt_payments(
+        &state.db,
+        q.party_type.as_deref(),
+        q.party_id.as_deref(),
+        q.page.unwrap_or(1),
+        q.page_size.unwrap_or(25),
+    )?))
+}
+
+async fn create_debt_payment_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<CreateDebtPaymentRequest>,
+) -> ApiResult<Json<DebtPayment>> {
+    require_desktop(&caller)?;
+    Ok(Json(inventory::create_debt_payment(
+        &state.db, &caller, &req,
+    )?))
+}
+
+async fn list_cash_entries_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<CashEntryFilter>,
+) -> ApiResult<Json<PagedResult<CashEntry>>> {
+    require_desktop(&caller)?;
+    Ok(Json(inventory::list_cash_entries(&state.db, &filter)?))
+}
+
+async fn create_cash_entry_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<CreateCashEntryRequest>,
+) -> ApiResult<Json<CashEntry>> {
+    require_desktop(&caller)?;
+    Ok(Json(inventory::create_cash_entry(
+        &state.db, &caller, &req,
+    )?))
+}
+
+async fn delete_cash_entry_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    inventory::delete_cash_entry(&state.db, &caller, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+async fn dashboard_report_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<ReportFilter>,
+) -> ApiResult<Json<DashboardSummary>> {
+    require_desktop(&caller)?;
+    Ok(Json(reports::dashboard_summary(&state.db, &filter)?))
+}
+
+async fn profit_loss_report_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<ReportFilter>,
+) -> ApiResult<Json<ProfitLossReport>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(reports::profit_loss_report(&state.db, &filter)?))
+}
+
+async fn sales_summary_report_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(filter): Query<ReportFilter>,
+) -> ApiResult<Json<SalesSummaryReport>> {
+    require_desktop(&caller)?;
+    Ok(Json(reports::sales_summary_report(&state.db, &filter)?))
+}
+
+async fn inventory_valuation_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<InventoryValuationReport>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(reports::inventory_valuation_report(&state.db)?))
+}
+
+async fn debt_summary_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<DebtSummaryReport>> {
+    require_desktop(&caller)?;
+    Ok(Json(reports::debt_summary_report(&state.db)?))
+}
+
+// ---------------------------------------------------------------------------
+// Excel Import / Export
+// ---------------------------------------------------------------------------
+
+const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+fn parse_template_kind(raw: &str) -> Result<TemplateKind, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "products" => Ok(TemplateKind::Products),
+        "categories_suppliers" => Ok(TemplateKind::CategoriesSuppliers),
+        "customers" => Ok(TemplateKind::Customers),
+        "stock_opname" => Ok(TemplateKind::StockOpname),
+        _ => Err(ApiError::bad_request(format!(
+            "Jenis template Excel tidak dikenal: {raw}"
+        ))),
+    }
+}
+
+fn parse_export_kind(raw: &str) -> Result<ExportKind, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "products" => Ok(ExportKind::Products),
+        "sales_summary" => Ok(ExportKind::SalesSummary),
+        "sales_detail" => Ok(ExportKind::SalesDetail),
+        "purchases" => Ok(ExportKind::Purchases),
+        "stock_ledger" => Ok(ExportKind::StockLedger),
+        "debts" => Ok(ExportKind::Debts),
+        "profit_loss" => Ok(ExportKind::ProfitLoss),
+        "shifts" => Ok(ExportKind::Shifts),
+        "expenses" => Ok(ExportKind::Expenses),
+        _ => Err(ApiError::bad_request(format!(
+            "Jenis export Excel tidak dikenal: {raw}"
+        ))),
+    }
+}
+
+async fn excel_template_handler(
+    Caller(caller): Caller,
+    Path(kind_str): Path<String>,
+) -> Result<Response, ApiError> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let kind = parse_template_kind(&kind_str)?;
+    let bytes = excel::generate_template(kind)?;
+    let fname = format!("template_tokoloka_{kind_str}.xlsx");
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, XLSX_MIME.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{fname}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn excel_preview_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    mut multipart: Multipart,
+) -> ApiResult<Json<ImportPreview>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let mut kind_raw = None;
+    let mut file_bytes = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Gagal membaca form upload: {e}")))?
+    {
+        match field.name() {
+            Some("kind") => {
+                kind_raw = Some(field.text().await.map_err(|e| {
+                    ApiError::bad_request(format!("Gagal membaca jenis import: {e}"))
+                })?);
+            }
+            Some("file") => {
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::bad_request(format!("Gagal membaca file Excel: {e}")))?;
+                file_bytes = Some(data.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    let kind = parse_template_kind(kind_raw.as_deref().unwrap_or("products"))?;
+    let bytes = file_bytes.ok_or_else(|| ApiError::bad_request("File Excel wajib diunggah."))?;
+    Ok(Json(excel::preview_import(&state.db, kind, &bytes)?))
+}
+
+async fn excel_commit_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<ImportCommitRequest>,
+) -> ApiResult<Json<ImportCommitResult>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let res = excel::commit_import(&state.db, &caller, req)?;
+    state.broadcast_event("stock_updated", json!({ "reason": "excel_import" }));
+    Ok(Json(res))
+}
+
+async fn excel_export_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(kind_str): Path<String>,
+    Query(filter): Query<ReportFilter>,
+) -> Result<Response, ApiError> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let kind = parse_export_kind(&kind_str)?;
+    let bytes = excel::export_excel(&state.db, kind, &filter)?;
+    let fname = format!("export_tokoloka_{kind_str}.xlsx");
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, XLSX_MIME.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{fname}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Printer & Receipts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ReceiptQuery {
+    width: Option<String>,
+    paper_width: Option<String>,
+    open_drawer: Option<bool>,
+}
+
+async fn receipt_html_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(sale_id): Path<String>,
+    Query(q): Query<ReceiptQuery>,
+) -> Result<Response, ApiError> {
+    require_desktop(&caller)?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let detail = sales::get_sale_detail(&state.db, &sale_id)?;
+    let mut cfg = ReceiptConfig::from(&store_profile);
+    if let Some(w) = q.width.or(q.paper_width) {
+        cfg.paper_width = w;
+    }
+    let html = printer::render_receipt_html(
+        &store_profile,
+        &detail.sale,
+        &detail.items,
+        &detail.payments,
+        &cfg,
+    );
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response())
+}
+
+async fn invoice_html_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(sale_id): Path<String>,
+) -> Result<Response, ApiError> {
+    require_desktop(&caller)?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let detail = sales::get_sale_detail(&state.db, &sale_id)?;
+    let html = printer::render_invoice_a4_html(
+        &store_profile,
+        &detail.sale,
+        &detail.items,
+        &detail.payments,
+    );
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response())
+}
+
+async fn escpos_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(sale_id): Path<String>,
+    Query(q): Query<ReceiptQuery>,
+) -> Result<Response, ApiError> {
+    require_desktop(&caller)?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let detail = sales::get_sale_detail(&state.db, &sale_id)?;
+    let mut cfg = ReceiptConfig::from(&store_profile);
+    if let Some(w) = q.width.or(q.paper_width) {
+        cfg.paper_width = w;
+    }
+    if let Some(open) = q.open_drawer {
+        cfg.open_cash_drawer = open;
+    }
+    let bytes = printer::build_escpos_receipt(
+        &store_profile,
+        &detail.sale,
+        &detail.items,
+        &detail.payments,
+        &cfg,
+    );
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!(
+                    "attachment; filename=\"struk_{}.bin\"",
+                    detail.sale.invoice_no
+                ),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct LabelsHtmlBody {
+    items: Vec<BarcodeLabelItem>,
+    #[serde(default)]
+    config: Option<BarcodeLabelConfig>,
+}
+
+async fn labels_html_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<LabelsHtmlBody>,
+) -> Result<Response, ApiError> {
+    require_desktop(&caller)?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let cfg = body.config.unwrap_or(BarcodeLabelConfig {
+        store_name: store_profile.name,
+        show_store_name: true,
+        show_price: true,
+        show_rack: false,
+        columns: 3,
+    });
+    let html = printer::render_barcode_labels_html(&body.items, &cfg);
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Backups & Storage
+// ---------------------------------------------------------------------------
+
+async fn storage_stats_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<StorageStats>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(state.db.storage_stats()?))
+}
+
+async fn list_backups_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Vec<BackupInfo>>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    Ok(Json(backup::list_backups(state.db.data_dir())?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateBackupBody {
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    dest_dir: Option<String>,
+}
+
+async fn create_backup_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    body: Option<Json<CreateBackupBody>>,
+) -> ApiResult<Json<BackupInfo>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let note = payload.note.as_deref().unwrap_or("Backup manual");
+    let dest = payload.dest_dir.as_deref().map(PathBuf::from);
+    Ok(Json(backup::create_backup(
+        &state.db,
+        dest.as_deref(),
+        note,
+        false,
+    )?))
+}
+
+#[derive(Debug, Deserialize)]
+struct BackupRefBody {
+    file_name: Option<String>,
+    file_path: Option<String>,
+}
+
+fn resolve_backup_path(state: &AppState, body: &BackupRefBody) -> Result<PathBuf, ApiError> {
+    if let Some(ref name) = body.file_name {
+        if !is_valid_safe_filename(name) {
+            return Err(ApiError::bad_request("Nama berkas backup tidak valid."));
+        }
+        return Ok(state.db.backups_dir().join(name));
+    }
+    if let Some(ref p) = body.file_path {
+        let candidate = PathBuf::from(p);
+        let name = candidate.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_valid_safe_filename(name) {
+            return Err(ApiError::bad_request("Lokasi berkas backup tidak valid."));
+        }
+        return Ok(candidate);
+    }
+    Err(ApiError::bad_request(
+        "Nama berkas backup wajib disertakan.",
+    ))
+}
+
+async fn verify_backup_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<BackupRefBody>,
+) -> ApiResult<Json<BackupManifest>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let path = resolve_backup_path(&state, &body)?;
+    Ok(Json(backup::verify_backup(&path)?))
+}
+
+async fn restore_backup_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<BackupRefBody>,
+) -> ApiResult<Json<BackupManifest>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let path = resolve_backup_path(&state, &body)?;
+    let manifest = backup::restore_backup(&state.db, &path)?;
+    state.broadcast_event("stock_updated", json!({ "reason": "backup_restored" }));
+    Ok(Json(manifest))
+}
+
+async fn download_backup_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(file_name): Path<String>,
+) -> Result<Response, ApiError> {
+    require_role(&caller, &[UserRole::Owner])?;
+    if !is_valid_safe_filename(&file_name) {
+        return Err(ApiError::bad_request("Nama berkas backup tidak valid."));
+    }
+    let path = state.db.backups_dir().join(&file_name);
+    let bytes = tokio::fs::read(&path).await.map_err(|_| {
+        ApiError(AppError::NotFound(
+            "Berkas backup tidak ditemukan.".to_string(),
+        ))
+    })?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{file_name}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// WiFi Companion Management, Pairing & Scan Push
+// ---------------------------------------------------------------------------
+
+async fn wifi_status_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<WifiServerStatus>> {
+    require_desktop(&caller)?;
+    let rt = state.runtime_info();
+    let lan_ips = detect_lan_ips();
+    let primary_ip = lan_ips
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let active_devices = auth::list_paired_devices(&state.db)?
+        .into_iter()
+        .filter(|d| d.approved && d.revoked_at.is_none())
+        .count();
+    Ok(Json(WifiServerStatus {
+        running: rt.running,
+        host: rt.host,
+        port: rt.port,
+        lan_ips,
+        url: format!("http://{primary_ip}:{}", rt.port),
+        primary_ip,
+        connected_clients: state.connected_ws_count(),
+        active_devices,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WifiStartBody {
+    port: Option<u16>,
+}
+
+async fn wifi_start_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    body: Option<Json<WifiStartBody>>,
+) -> ApiResult<Json<WifiServerStatus>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let rt = state.runtime_info();
+    let target_port = body.and_then(|b| b.port).unwrap_or(rt.port);
+    // Di mode standalone server, server HTTP ini sendiri sudah aktif melayani permintaan ini.
+    state.set_running(true, rt.host.clone(), target_port);
+    wifi_status_handler(State(state), Caller(caller)).await
+}
+
+async fn wifi_stop_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<WifiServerStatus>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    // Catatan: jika dipanggil melalui HTTP standalone, menghentikan listener sendiri akan memutus koneksi;
+    // manajemen stop penuh tersedia di desktop wrapper (Tauri WifiServerManager::stop).
+    wifi_status_handler(State(state), Caller(caller)).await
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatePairingBody {
+    #[serde(default = "default_cashier_role")]
+    role: UserRole,
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+    #[serde(default, alias = "preferred_ip")]
+    selected_ip: Option<String>,
+}
+
+fn default_cashier_role() -> UserRole {
+    UserRole::Cashier
+}
+
+async fn wifi_create_pairing_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<CreatePairingBody>,
+) -> ApiResult<Json<PairingCodeResponse>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let ttl = body.ttl_secs.unwrap_or(300).clamp(60, 900);
+    let safe_perms = sanitize_permissions(&body.permissions);
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    let mut chosen_code = String::new();
+    let mut chosen_id = String::new();
+    let mut last_err = None;
+    for _ in 0..8 {
+        let code = crate::state::generate_6_digit_code();
+        let code_hmac = state.hmac_pairing_code(&code)?;
+        match auth::create_pairing_code_record(
+            &state.db,
+            &code_hmac,
+            body.role,
+            &safe_perms,
+            &caller.user_id,
+            &expires_at,
+        ) {
+            Ok(rec) => {
+                chosen_code = code;
+                chosen_id = rec.id;
+                last_err = None;
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(err.into());
+    }
+
+    let lan_ips = detect_lan_ips();
+    let chosen_ip = body
+        .selected_ip
+        .as_deref()
+        .filter(|ip| lan_ips.iter().any(|c| c == ip))
+        .map(str::to_string)
+        .or_else(|| lan_ips.first().cloned())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let rt = state.runtime_info();
+    let url = format!("http://{chosen_ip}:{}/pair?code={chosen_code}", rt.port);
+    let qr_svg = render_qr_svg(&url)?;
+
+    Ok(Json(PairingCodeResponse {
+        id: chosen_id,
+        pairing_code: chosen_code,
+        url,
+        qr_svg,
+        expires_at,
+        ttl_secs: ttl,
+        role: body.role,
+        permissions: safe_perms,
+        lan_ips,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PairDeviceBody {
+    #[serde(alias = "code")]
+    pairing_code: String,
+    #[serde(default)]
+    device_name: String,
+}
+
+async fn wifi_pair_handler(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PairDeviceBody>,
+) -> Response {
+    let client_ip = addr.ip().to_string();
+    if !state.check_pair_rate_limit(&client_ip) {
+        return TooManyRequests(
+            "Terlalu banyak percobaan kode pairing. Silakan tunggu 5 menit lalu coba lagi."
+                .to_string(),
+        )
+        .into_response();
+    }
+
+    let code = body.pairing_code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return ApiError::bad_request("Kode pairing harus berupa 6 digit angka.").into_response();
+    }
+
+    let code_hmac = match state.hmac_pairing_code(code) {
+        Ok(h) => h,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let bearer_token = generate_bearer_token("tlk");
+    let token_hash = sha256_hex(&bearer_token);
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect::<String>();
+
+    let dev_name = if body.device_name.trim().is_empty() {
+        "HP Kasir".to_string()
+    } else {
+        body.device_name.trim().chars().take(60).collect::<String>()
+    };
+
+    match auth::consume_pairing_code_and_register_device(
+        &state.db,
+        &code_hmac,
+        &dev_name,
+        &token_hash,
+        &client_ip,
+        &user_agent,
+    ) {
+        Ok(device) => {
+            state.reset_pair_rate_limit(&client_ip);
+            state.broadcast_event("device_paired", json!({ "device": device }));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "token": bearer_token,
+                    "device": device,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+async fn wifi_list_devices_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Vec<PairedDevice>>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(auth::list_paired_devices(&state.db)?))
+}
+
+async fn wifi_revoke_device_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    auth::revoke_paired_device(&state.db, &caller, &id)?;
+    state.notify_device_revoked(&id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanPushBody {
+    barcode: String,
+    #[serde(default = "default_scan_mode")]
+    mode: String,
+}
+
+fn default_scan_mode() -> String {
+    "pos".to_string()
+}
+
+async fn wifi_scan_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<ScanPushBody>,
+) -> ApiResult<Json<Value>> {
+    require_desktop_or_device_perm(
+        &caller,
+        &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+    )?;
+    let barcode = body.barcode.trim();
+    if barcode.is_empty() {
+        return Err(ApiError::bad_request("Barcode tidak boleh kosong."));
+    }
+
+    let scan_count = if let Some(ref dev_id) = caller.device_id {
+        auth::increment_device_scan(&state.db, dev_id)?
+    } else {
+        0
+    };
+
+    let mut found = products::lookup_by_barcode(&state.db, barcode).ok();
+    if let Some(ref mut f) = found {
+        scrub_product_cost_if_needed(&caller, &mut f.product.product);
+    }
+
+    let product_detail = found.as_ref().map(|f| &f.product);
+    let matched_unit = found.as_ref().and_then(|f| f.matched_unit.as_ref());
+
+    state.broadcast_event(
+        "barcode_scanned",
+        json!({
+            "barcode": barcode,
+            "device_id": caller.device_id,
+            "device_name": caller.full_name,
+            "mode": body.mode,
+            "product": product_detail,
+            "matched_unit": matched_unit,
+        }),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "barcode": barcode,
+        "scan_count": scan_count,
+        "product": product_detail,
+        "matched_unit": matched_unit,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Multipart helper
+// ---------------------------------------------------------------------------
+
+async fn extract_multipart_file(
+    mut multipart: Multipart,
+    field_name: &str,
+) -> Result<Vec<u8>, ApiError> {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Gagal membaca data unggahan: {e}")))?
+    {
+        if field.name() == Some(field_name) {
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("Gagal membaca isi berkas: {e}")))?;
+            if bytes.is_empty() {
+                return Err(ApiError::bad_request("Berkas yang diunggah kosong."));
+            }
+            return Ok(bytes.to_vec());
+        }
+    }
+    Err(ApiError::bad_request(format!(
+        "Kolom unggahan \"{field_name}\" tidak ditemukan."
+    )))
+}

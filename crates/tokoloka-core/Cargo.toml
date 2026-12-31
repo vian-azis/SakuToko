@@ -1,0 +1,36 @@
+[package]
+name = "tokoloka-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Core database, domain engine, Excel I/O, media, thermal printer, and backup library for TokoLoka POS"
+
+[dependencies]
+# Database (bundled SQLite includes FTS5 and JSON1)
+rusqlite = { version = "0.32", features = ["bundled", "backup", "chrono", "serde_json", "unlock_notify", "trace"] }
+
+# Serialization, time, identifiers, concurrency
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+parking_lot = { workspace = true }
+
+# Security & crypto (Argon2id + SHA-256)
+argon2 = "0.5"
+rand = "0.8"
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+# Native I/O modules (owned by core-io)
+calamine = "0.26"
+rust_xlsxwriter = "0.79"
+csv = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+zip = { version = "=2.2.3", default-features = false, features = ["deflate"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,366 @@
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { RefreshCw, WifiOff } from 'lucide-react';
+import { api, useRealtimeEvents } from './lib/api';
+import { useAppStore } from './lib/store';
+import { AppShell } from './components/layout/AppShell';
+import { BrandLogo, Button, Card, ErrorBoundary, Spinner, ToastViewport } from './components/ui';
+import { OnboardingPage } from './pages/OnboardingPage';
+import { LoginPage } from './pages/LoginPage';
+import { DashboardPage } from './pages/DashboardPage';
+import type { NavRoute, RealtimeEvent } from './types';
+
+const PosPage = React.lazy(() => import('./pages/PosPage'));
+const ProductsPage = React.lazy(() => import('./pages/ProductsPage'));
+const CategoriesSuppliersPage = React.lazy(() => import('./pages/CategoriesSuppliersPage'));
+const InventoryPage = React.lazy(() => import('./pages/InventoryPage'));
+const ExcelPage = React.lazy(() => import('./pages/ExcelPage'));
+const ReportsPage = React.lazy(() => import('./pages/ReportsPage'));
+const WifiMobilePage = React.lazy(() => import('./pages/WifiMobilePage'));
+const SettingsPage = React.lazy(() => import('./pages/SettingsPage'));
+const MobileCompanionPage = React.lazy(() => import('./pages/MobileCompanionPage'));
+
+const VALID_ROUTES: NavRoute[] = [
+  'dashboard',
+  'pos',
+  'products',
+  'categories',
+  'inventory',
+  'excel',
+  'reports',
+  'wifi',
+  'settings',
+];
+
+function detectMobileMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname;
+  const hash = window.location.hash;
+  const params = new URLSearchParams(window.location.search);
+  if (path.startsWith('/pair') || path.startsWith('/mobile')) return true;
+  if (hash.startsWith('#/pair') || hash.startsWith('#/mobile')) return true;
+  if (params.has('code') || params.get('mode') === 'mobile') return true;
+  const state = useAppStore.getState();
+  if (state.deviceToken && !state.token) return true;
+  return false;
+}
+
+function readHashRoute(): NavRoute {
+  if (typeof window === 'undefined') return 'dashboard';
+  const raw = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+  return VALID_ROUTES.includes(raw as NavRoute) ? (raw as NavRoute) : 'dashboard';
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+
+  const token = useAppStore((s) => s.token);
+  const user = useAppStore((s) => s.user);
+  const store = useAppStore((s) => s.store);
+  const toasts = useAppStore((s) => s.toasts);
+  const dismissToast = useAppStore((s) => s.dismissToast);
+  const setStore = useAppStore((s) => s.setStore);
+  const setActiveShift = useAppStore((s) => s.setActiveShift);
+  const clearSession = useAppStore((s) => s.clearSession);
+  const setTheme = useAppStore((s) => s.setTheme);
+  const syncSystemTheme = useAppStore((s) => s.syncSystemTheme);
+  const addToast = useAppStore((s) => s.addToast);
+
+  const [mobileMode] = useState<boolean>(() => detectMobileMode());
+  const [route, setRoute] = useState<NavRoute>(() => readHashRoute());
+
+  const navigate = useCallback((next: NavRoute) => {
+    setRoute(next);
+    if (typeof window !== 'undefined') {
+      const targetHash = `#/${next}`;
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash;
+      }
+    }
+  }, []);
+
+  // Hash router sync
+  useEffect(() => {
+    const onHash = () => setRoute(readHashRoute());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  // System dark-mode media query + cross-tab storage sync
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const onMedia = () => syncSystemTheme();
+    mq?.addEventListener?.('change', onMedia);
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'tokoloka-theme') {
+        const val = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'system';
+        setTheme(val);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      mq?.removeEventListener?.('change', onMedia);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [setTheme, syncSystemTheme]);
+
+  // Onboarding status (skip on mobile companion mode)
+  const onboardingQuery = useQuery({
+    queryKey: ['onboarding-status'],
+    queryFn: () => api.onboarding.status(),
+    enabled: !mobileMode,
+    retry: 1,
+  });
+
+  const isAuthenticated = Boolean(token && user);
+  const isOwnerOrManager = user?.role === 'OWNER' || user?.role === 'MANAGER';
+
+  // Verify existing session on startup
+  useEffect(() => {
+    if (mobileMode || !token) return;
+    let active = true;
+    api.auth
+      .me()
+      .then((freshUser) => {
+        if (active) useAppStore.getState().setSession(token, freshUser, true);
+      })
+      .catch((err) => {
+        if (active && err?.status === 401) {
+          clearSession();
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [mobileMode, token, clearSession]);
+
+  // Load store profile & active shift once logged in
+  const storeQuery = useQuery({
+    queryKey: ['store-profile'],
+    queryFn: () => api.store.get(),
+    enabled: !mobileMode && isAuthenticated,
+  });
+
+  const shiftQuery = useQuery({
+    queryKey: ['active-shift'],
+    queryFn: () => api.shifts.active(),
+    enabled: !mobileMode && isAuthenticated,
+    refetchInterval: 45_000,
+  });
+
+  const wifiQuery = useQuery({
+    queryKey: ['wifi-status'],
+    queryFn: () => api.wifi.status(),
+    enabled: !mobileMode && isAuthenticated && isOwnerOrManager,
+    refetchInterval: 15_000,
+  });
+
+  useEffect(() => {
+    if (storeQuery.data) setStore(storeQuery.data);
+  }, [storeQuery.data, setStore]);
+
+  useEffect(() => {
+    if (shiftQuery.data !== undefined) setActiveShift(shiftQuery.data ?? null);
+  }, [shiftQuery.data, setActiveShift]);
+
+  // Role guard for restricted routes
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    if (
+      !isOwnerOrManager &&
+      (route === 'excel' || route === 'reports' || route === 'wifi' || route === 'settings')
+    ) {
+      navigate('pos');
+    }
+  }, [isAuthenticated, isOwnerOrManager, route, navigate]);
+
+  // Global realtime cache invalidation
+  const handleRealtimeEvent = useCallback(
+    (ev: RealtimeEvent) => {
+      switch (ev.event) {
+        case 'sale_created':
+          queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+          queryClient.invalidateQueries({ queryKey: ['sales'] });
+          queryClient.invalidateQueries({ queryKey: ['products'] });
+          queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+          break;
+        case 'stock_updated':
+          queryClient.invalidateQueries({ queryKey: ['products'] });
+          queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+          queryClient.invalidateQueries({ queryKey: ['stock-movements'] });
+          break;
+        case 'opname_submitted':
+          queryClient.invalidateQueries({ queryKey: ['opnames'] });
+          queryClient.invalidateQueries({ queryKey: ['opname'] });
+          break;
+        case 'device_paired':
+          queryClient.invalidateQueries({ queryKey: ['wifi-devices'] });
+          queryClient.invalidateQueries({ queryKey: ['wifi-status'] });
+          addToast({
+            title: 'HP pendamping terhubung',
+            description: ev.device_name ? `Perangkat "${ev.device_name}" siap digunakan.` : undefined,
+            tone: 'success',
+          });
+          break;
+        case 'device_revoked':
+          queryClient.invalidateQueries({ queryKey: ['wifi-devices'] });
+          queryClient.invalidateQueries({ queryKey: ['wifi-status'] });
+          break;
+        default:
+          break;
+      }
+    },
+    [queryClient, addToast],
+  );
+
+  useRealtimeEvents(handleRealtimeEvent, {
+    enabled: !mobileMode && isAuthenticated,
+  });
+
+  const handleLockOrLogout = async () => {
+    try {
+      await api.auth.logout();
+    } catch {
+      // Clear local session even if server unreachable
+    }
+    clearSession();
+    queryClient.clear();
+  };
+
+  // Dedicated mobile companion PWA mode
+  if (mobileMode) {
+    return (
+      <>
+        <ErrorBoundary>
+          <Suspense
+            fallback={
+              <div className="min-h-dvh flex items-center justify-center bg-[var(--bg)]">
+                <Spinner size="lg" label="Membuka TokoLoka Mobile..." />
+              </div>
+            }
+          >
+            <MobileCompanionPage />
+          </Suspense>
+        </ErrorBoundary>
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (onboardingQuery.isLoading) {
+    return (
+      <div className="min-h-dvh flex flex-col items-center justify-center gap-4 bg-[var(--bg)] p-6">
+        <BrandLogo size={52} />
+        <Spinner size="md" label="Menyiapkan TokoLoka..." />
+      </div>
+    );
+  }
+
+  if (onboardingQuery.isError) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-[var(--bg)] p-4">
+        <Card padding="lg" className="max-w-md w-full text-center space-y-4">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--warning-soft)] text-[var(--warning)]">
+            <WifiOff className="h-7 w-7" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="text-lg font-extrabold text-[var(--ink)]">
+              Tidak dapat terhubung ke TokoLoka
+            </h1>
+            <p className="mt-1 text-sm text-[var(--ink-muted)]">
+              Pastikan aplikasi desktop atau server lokal <code className="font-mono">tokoloka-server</code> sedang aktif.
+            </p>
+          </div>
+          <Button
+            onClick={() => onboardingQuery.refetch()}
+            leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+          >
+            Coba Sambungkan Lagi
+          </Button>
+        </Card>
+      </div>
+    );
+  }
+
+  const onboarding = onboardingQuery.data;
+  if (onboarding && (!onboarding.initialized || !onboarding.has_users || !onboarding.onboarding_completed)) {
+    return (
+      <>
+        <OnboardingPage
+          portableMode={onboarding.portable_mode}
+          dataDir={onboarding.data_dir}
+          onComplete={(nextRoute) => {
+            onboardingQuery.refetch();
+            navigate(nextRoute);
+          }}
+        />
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <>
+        <LoginPage
+          storeName={store?.name || onboarding?.store_name}
+          onSuccess={() => {
+            queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+            queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+          }}
+        />
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  const renderPage = () => {
+    switch (route) {
+      case 'dashboard':
+        return <DashboardPage onNavigate={navigate} />;
+      case 'pos':
+        return <PosPage onNavigate={navigate} />;
+      case 'products':
+        return <ProductsPage onNavigate={navigate} />;
+      case 'categories':
+        return <CategoriesSuppliersPage onNavigate={navigate} />;
+      case 'inventory':
+        return <InventoryPage onNavigate={navigate} />;
+      case 'excel':
+        return <ExcelPage onNavigate={navigate} />;
+      case 'reports':
+        return <ReportsPage onNavigate={navigate} />;
+      case 'wifi':
+        return <WifiMobilePage onNavigate={navigate} />;
+      case 'settings':
+        return <SettingsPage onNavigate={navigate} />;
+      default:
+        return <DashboardPage onNavigate={navigate} />;
+    }
+  };
+
+  return (
+    <>
+      <AppShell
+        route={route}
+        onNavigate={navigate}
+        onLockOrLogout={handleLockOrLogout}
+        wifiStatus={wifiQuery.data ?? null}
+      >
+        <ErrorBoundary>
+          <Suspense
+            fallback={
+              <div className="flex min-h-[45vh] items-center justify-center">
+                <Spinner size="lg" label="Memuat halaman..." />
+              </div>
+            }
+          >
+            {renderPage()}
+          </Suspense>
+        </ErrorBoundary>
+      </AppShell>
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+    </>
+  );
+}

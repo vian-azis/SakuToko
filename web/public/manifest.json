@@ -1,0 +1,27 @@
+{
+  "name": "TokoLoka — Kasir & Scanner WiFi",
+  "short_name": "TokoLoka",
+  "description": "Aplikasi kasir POS, stok, laporan, dan scanner barcode HP lewat WiFi lokal tanpa internet.",
+  "lang": "id-ID",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f6f7f5",
+  "theme_color": "#0f766e",
+  "categories": ["business", "finance", "productivity"],
+  "icons": [
+    {
+      "src": "./icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

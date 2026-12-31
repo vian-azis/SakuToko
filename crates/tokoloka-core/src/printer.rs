@@ -1,0 +1,1510 @@
+use std::fmt::Write as _;
+
+use crate::models::{
+    BarcodeLabelConfig, BarcodeLabelItem, ReceiptConfig, Sale, SaleItem, SalePayment, StoreProfile,
+};
+
+// ---------------------------------------------------------------------------
+// Rupiah, Quantity & Terbilang helpers
+// ---------------------------------------------------------------------------
+
+pub fn format_rupiah(amount: i64) -> String {
+    let neg = amount < 0;
+    let abs = amount.unsigned_abs().to_string();
+    let mut grouped = String::with_capacity(abs.len() + abs.len() / 3);
+    for (i, ch) in abs.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push('.');
+        }
+        grouped.push(ch);
+    }
+    let formatted: String = grouped.chars().rev().collect();
+    if neg {
+        format!("-Rp {formatted}")
+    } else {
+        format!("Rp {formatted}")
+    }
+}
+
+fn format_qty_id(qty: f64) -> String {
+    let rounded = (qty * 10_000.0).round() / 10_000.0;
+    if rounded.fract().abs() < 1e-6 {
+        format!("{:.0}", rounded)
+    } else {
+        let s = format!("{rounded:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        trimmed.replace('.', ",")
+    }
+}
+
+fn terbilang_u64(n: u64) -> String {
+    const SATUAN: [&str; 12] = [
+        "", "Satu", "Dua", "Tiga", "Empat", "Lima", "Enam", "Tujuh", "Delapan", "Sembilan",
+        "Sepuluh", "Sebelas",
+    ];
+    match n {
+        0 => String::new(),
+        1..=11 => SATUAN[n as usize].to_string(),
+        12..=19 => format!("{} Belas", terbilang_u64(n - 10)),
+        20..=99 => {
+            let tens = format!("{} Puluh", terbilang_u64(n / 10));
+            let rem = n % 10;
+            if rem == 0 {
+                tens
+            } else {
+                format!("{tens} {}", terbilang_u64(rem))
+            }
+        }
+        100..=199 => {
+            let rem = n - 100;
+            if rem == 0 {
+                "Seratus".to_string()
+            } else {
+                format!("Seratus {}", terbilang_u64(rem))
+            }
+        }
+        200..=999 => {
+            let h = format!("{} Ratus", terbilang_u64(n / 100));
+            let rem = n % 100;
+            if rem == 0 {
+                h
+            } else {
+                format!("{h} {}", terbilang_u64(rem))
+            }
+        }
+        1_000..=1_999 => {
+            let rem = n - 1_000;
+            if rem == 0 {
+                "Seribu".to_string()
+            } else {
+                format!("Seribu {}", terbilang_u64(rem))
+            }
+        }
+        2_000..=999_999 => {
+            let th = format!("{} Ribu", terbilang_u64(n / 1_000));
+            let rem = n % 1_000;
+            if rem == 0 {
+                th
+            } else {
+                format!("{th} {}", terbilang_u64(rem))
+            }
+        }
+        1_000_000..=999_999_999 => {
+            let m = format!("{} Juta", terbilang_u64(n / 1_000_000));
+            let rem = n % 1_000_000;
+            if rem == 0 {
+                m
+            } else {
+                format!("{m} {}", terbilang_u64(rem))
+            }
+        }
+        1_000_000_000..=999_999_999_999 => {
+            let b = format!("{} Miliar", terbilang_u64(n / 1_000_000_000));
+            let rem = n % 1_000_000_000;
+            if rem == 0 {
+                b
+            } else {
+                format!("{b} {}", terbilang_u64(rem))
+            }
+        }
+        _ => {
+            let t = format!("{} Triliun", terbilang_u64(n / 1_000_000_000_000));
+            let rem = n % 1_000_000_000_000;
+            if rem == 0 {
+                t
+            } else {
+                format!("{t} {}", terbilang_u64(rem))
+            }
+        }
+    }
+}
+
+/// Mengubah nominal Rupiah menjadi kalimat Bahasa Indonesia (mis. "Lima Belas Ribu Rupiah").
+pub fn terbilang_rupiah(amount: i64) -> String {
+    if amount == 0 {
+        return "Nol Rupiah".to_string();
+    }
+    let words = terbilang_u64(amount.unsigned_abs());
+    if amount < 0 {
+        format!("Minus {words} Rupiah")
+    } else {
+        format!("{words} Rupiah")
+    }
+}
+
+fn payment_method_label(method: &str) -> &'static str {
+    match method.to_ascii_uppercase().as_str() {
+        "CASH" => "Tunai",
+        "TRANSFER" => "Transfer",
+        "QRIS" => "QRIS",
+        "DEBT" => "Kasbon",
+        _ => "Lainnya",
+    }
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn to_printer_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' | ' '..='~' => out.push(ch),
+            '–' | '—' => out.push('-'),
+            '‘' | '’' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '×' => out.push('x'),
+            '•' => out.push('*'),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let safe_w = width.max(8);
+    let clean = to_printer_ascii(text);
+    let mut lines = Vec::new();
+    for raw_line in clean.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in trimmed.split_whitespace() {
+            if current.is_empty() {
+                if word.len() > safe_w {
+                    let mut start = 0;
+                    while start < word.len() {
+                        let end = (start + safe_w).min(word.len());
+                        lines.push(word[start..end].to_string());
+                        start = end;
+                    }
+                } else {
+                    current.push_str(word);
+                }
+            } else if current.len() + 1 + word.len() <= safe_w {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                if word.len() > safe_w {
+                    let mut start = 0;
+                    while start < word.len() {
+                        let end = (start + safe_w).min(word.len());
+                        lines.push(word[start..end].to_string());
+                        start = end;
+                    }
+                } else {
+                    current.push_str(word);
+                }
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn format_lr(left: &str, right: &str, width: usize) -> String {
+    let l = to_printer_ascii(left);
+    let r = to_printer_ascii(right);
+    if l.len() + r.len() < width {
+        let gap = width - l.len() - r.len();
+        format!("{l}{}{r}", " ".repeat(gap))
+    } else if r.len() >= width {
+        format!("{l}\n{r}")
+    } else {
+        let max_l = width.saturating_sub(r.len() + 1);
+        let trunc_l = if l.len() > max_l { &l[..max_l] } else { &l };
+        let gap = width.saturating_sub(trunc_l.len() + r.len());
+        format!("{trunc_l}{}{r}", " ".repeat(gap))
+    }
+}
+
+fn format_display_date(iso: &str) -> String {
+    if iso.len() >= 16 {
+        let date = &iso[..10];
+        let time = &iso[11..16];
+        format!("{date} {time}")
+    } else {
+        iso.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Raw ESC/POS Thermal Receipt Generator (58mm = 32 chars, 80mm = 48 chars)
+// ---------------------------------------------------------------------------
+
+pub fn build_escpos_receipt(
+    store: &StoreProfile,
+    sale: &Sale,
+    items: &[SaleItem],
+    payments: &[SalePayment],
+    config: &ReceiptConfig,
+) -> Vec<u8> {
+    let width: usize = if config.paper_width == "80mm" { 48 } else { 32 };
+    let divider = "-".repeat(width);
+    let eq_divider = "=".repeat(width);
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+
+    let push_line = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(to_printer_ascii(s).as_bytes());
+        b.push(b'\n');
+    };
+
+    // Init printer: ESC @
+    buf.extend_from_slice(&[0x1B, 0x40]);
+
+    // Center align: ESC a 1
+    buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
+    // Bold on + double height (GS ! 0x01 for 58mm, double width+height 0x11 for 80mm)
+    buf.extend_from_slice(&[0x1B, 0x45, 0x01]);
+    let name_size = if width >= 48 { 0x11 } else { 0x01 };
+    buf.extend_from_slice(&[0x1D, 0x21, name_size]);
+    for line in wrap_text(
+        &store.name,
+        if name_size == 0x11 { width / 2 } else { width },
+    ) {
+        push_line(&mut buf, &line);
+    }
+    // Reset size & bold
+    buf.extend_from_slice(&[0x1D, 0x21, 0x00]);
+    buf.extend_from_slice(&[0x1B, 0x45, 0x00]);
+
+    if !store.tagline.trim().is_empty() {
+        for line in wrap_text(&store.tagline, width) {
+            push_line(&mut buf, &line);
+        }
+    }
+    if !store.address.trim().is_empty() {
+        for line in wrap_text(&store.address, width) {
+            push_line(&mut buf, &line);
+        }
+    }
+    if !store.phone.trim().is_empty() {
+        push_line(&mut buf, &format!("Telp: {}", store.phone.trim()));
+    }
+    if !store.receipt_header.trim().is_empty() {
+        for line in wrap_text(&store.receipt_header, width) {
+            push_line(&mut buf, &line);
+        }
+    }
+
+    push_line(&mut buf, &eq_divider);
+
+    // Left align: ESC a 0
+    buf.extend_from_slice(&[0x1B, 0x61, 0x00]);
+    push_line(&mut buf, &format_lr("No.", &sale.invoice_no, width));
+    push_line(
+        &mut buf,
+        &format_lr("Tgl", &format_display_date(&sale.created_at), width),
+    );
+    if config.show_cashier {
+        push_line(&mut buf, &format_lr("Kasir", &sale.user_name, width));
+    }
+    if !sale.customer_name.trim().is_empty() && sale.customer_name != "Pelanggan Umum" {
+        push_line(&mut buf, &format_lr("Plg", &sale.customer_name, width));
+    }
+    if sale.status == "VOID" {
+        buf.extend_from_slice(&[0x1B, 0x45, 0x01]);
+        push_line(&mut buf, "*** TRANSAKSI DIBATALKAN ***");
+        buf.extend_from_slice(&[0x1B, 0x45, 0x00]);
+    }
+
+    push_line(&mut buf, &divider);
+
+    for item in items {
+        for line in wrap_text(&item.product_name, width) {
+            push_line(&mut buf, &line);
+        }
+        let qty_price = format!(
+            "{} {} x {}",
+            format_qty_id(item.qty),
+            item.unit_name,
+            format_rupiah(item.unit_price)
+        );
+        push_line(
+            &mut buf,
+            &format_lr(&qty_price, &format_rupiah(item.line_total), width),
+        );
+        if item.discount_amount > 0 {
+            push_line(
+                &mut buf,
+                &format_lr(
+                    "  Diskon item",
+                    &format!("-{}", format_rupiah(item.discount_amount)),
+                    width,
+                ),
+            );
+        }
+    }
+
+    push_line(&mut buf, &divider);
+
+    push_line(
+        &mut buf,
+        &format_lr("Subtotal", &format_rupiah(sale.subtotal), width),
+    );
+    let total_disc = sale.item_discount_total + sale.cart_discount_amount;
+    if total_disc > 0 {
+        push_line(
+            &mut buf,
+            &format_lr(
+                "Total Diskon",
+                &format!("-{}", format_rupiah(total_disc)),
+                width,
+            ),
+        );
+    }
+    if sale.tax_amount > 0 {
+        push_line(
+            &mut buf,
+            &format_lr(
+                &format!("PPN ({:.1}%)", sale.tax_percent),
+                &format_rupiah(sale.tax_amount),
+                width,
+            ),
+        );
+    }
+
+    // Bold + double-height TOTAL
+    buf.extend_from_slice(&[0x1B, 0x45, 0x01]);
+    buf.extend_from_slice(&[0x1D, 0x21, 0x01]);
+    push_line(
+        &mut buf,
+        &format_lr("TOTAL", &format_rupiah(sale.grand_total), width),
+    );
+    buf.extend_from_slice(&[0x1D, 0x21, 0x00]);
+    buf.extend_from_slice(&[0x1B, 0x45, 0x00]);
+
+    push_line(&mut buf, &divider);
+
+    for pay in payments {
+        push_line(
+            &mut buf,
+            &format_lr(
+                payment_method_label(&pay.method),
+                &format_rupiah(pay.amount),
+                width,
+            ),
+        );
+    }
+    if sale.change_amount > 0 {
+        push_line(
+            &mut buf,
+            &format_lr("Kembalian", &format_rupiah(sale.change_amount), width),
+        );
+    }
+    if sale.debt_amount > 0 {
+        push_line(
+            &mut buf,
+            &format_lr("Sisa Kasbon", &format_rupiah(sale.debt_amount), width),
+        );
+        if let Some(ref due) = sale.due_date {
+            if !due.trim().is_empty() {
+                push_line(&mut buf, &format_lr("Jatuh Tempo", due, width));
+            }
+        }
+    }
+
+    push_line(&mut buf, &divider);
+
+    // Center align footer + optional barcode + QR
+    buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
+
+    if config.show_barcode && !sale.invoice_no.is_empty() {
+        let code_data = to_printer_ascii(&sale.invoice_no);
+        // Set barcode height GS h 50, width GS w 2, HRI below GS H 2
+        buf.extend_from_slice(&[0x1D, 0x68, 50]);
+        buf.extend_from_slice(&[0x1D, 0x77, 2]);
+        buf.extend_from_slice(&[0x1D, 0x48, 2]);
+        // Code128B prefix "{B"
+        let payload_len = code_data.len() + 2;
+        if payload_len <= 255 {
+            buf.extend_from_slice(&[0x1D, 0x6B, 73, payload_len as u8, b'{', b'B']);
+            buf.extend_from_slice(code_data.as_bytes());
+            buf.push(b'\n');
+        }
+    }
+
+    if config.show_qr {
+        let qr_content = if !config.qr_text.trim().is_empty() {
+            config.qr_text.trim().to_string()
+        } else {
+            format!("{}|{}|{}", store.name, sale.invoice_no, sale.grand_total)
+        };
+        append_escpos_qr(&mut buf, &to_printer_ascii(&qr_content));
+        buf.push(b'\n');
+    }
+
+    if !store.receipt_footer.trim().is_empty() {
+        for line in wrap_text(&store.receipt_footer, width) {
+            push_line(&mut buf, &line);
+        }
+    }
+    push_line(&mut buf, "Didukung oleh TokoLoka POS");
+
+    // Feed 4 lines: ESC d 4
+    buf.extend_from_slice(&[0x1B, 0x64, 0x04]);
+
+    // Partial cut: GS V 66 0
+    buf.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]);
+
+    // Optional cash drawer kick pulse: ESC p 0 25 250
+    if config.open_cash_drawer {
+        buf.extend_from_slice(&[0x1B, 0x70, 0x00, 0x19, 0xFA]);
+    }
+
+    buf
+}
+
+fn append_escpos_qr(buf: &mut Vec<u8>, data: &str) {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || bytes.len() > 700 {
+        return;
+    }
+    // Model 2
+    buf.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00]);
+    // Module size 5
+    buf.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x43, 0x05]);
+    // Error correction level M (49)
+    buf.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x45, 0x31]);
+    // Store data
+    let store_len = bytes.len() + 3;
+    let p_l = (store_len & 0xFF) as u8;
+    let p_h = ((store_len >> 8) & 0xFF) as u8;
+    buf.extend_from_slice(&[0x1D, 0x28, 0x6B, p_l, p_h, 0x31, 0x50, 0x30]);
+    buf.extend_from_slice(bytes);
+    // Print QR
+    buf.extend_from_slice(&[0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x51, 0x30]);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Thermal Receipt HTML Preview (58mm / 80mm)
+// ---------------------------------------------------------------------------
+
+pub fn render_receipt_html(
+    store: &StoreProfile,
+    sale: &Sale,
+    items: &[SaleItem],
+    payments: &[SalePayment],
+    config: &ReceiptConfig,
+) -> String {
+    let is_80 = config.paper_width == "80mm";
+    let mm = if is_80 { "80mm" } else { "58mm" };
+    let font_px = if is_80 { "12px" } else { "11px" };
+
+    let mut rows = String::new();
+    for item in items {
+        let _ = write!(
+            rows,
+            r#"<div class="item"><div class="item-name">{}</div><div class="row"><span>{} {} × {}</span><span>{}</span></div>"#,
+            escape_html(&item.product_name),
+            format_qty_id(item.qty),
+            escape_html(&item.unit_name),
+            format_rupiah(item.unit_price),
+            format_rupiah(item.line_total),
+        );
+        if item.discount_amount > 0 {
+            let _ = write!(
+                rows,
+                r#"<div class="row muted"><span>Diskon item</span><span>-{}</span></div>"#,
+                format_rupiah(item.discount_amount)
+            );
+        }
+        rows.push_str("</div>");
+    }
+
+    let mut pay_rows = String::new();
+    for p in payments {
+        let _ = write!(
+            pay_rows,
+            r#"<div class="row"><span>{}</span><span>{}</span></div>"#,
+            payment_method_label(&p.method),
+            format_rupiah(p.amount)
+        );
+    }
+
+    let total_disc = sale.item_discount_total + sale.cart_discount_amount;
+    let disc_html = if total_disc > 0 {
+        format!(
+            r#"<div class="row"><span>Total Diskon</span><span>-{}</span></div>"#,
+            format_rupiah(total_disc)
+        )
+    } else {
+        String::new()
+    };
+    let tax_html = if sale.tax_amount > 0 {
+        format!(
+            r#"<div class="row"><span>PPN ({:.1}%)</span><span>{}</span></div>"#,
+            sale.tax_percent,
+            format_rupiah(sale.tax_amount)
+        )
+    } else {
+        String::new()
+    };
+    let change_html = if sale.change_amount > 0 {
+        format!(
+            r#"<div class="row"><span>Kembalian</span><span>{}</span></div>"#,
+            format_rupiah(sale.change_amount)
+        )
+    } else {
+        String::new()
+    };
+    let debt_html = if sale.debt_amount > 0 {
+        let due_str = sale
+            .due_date
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|d| {
+                format!(
+                    r#"<div class="row muted"><span>Jatuh Tempo</span><span>{}</span></div>"#,
+                    escape_html(d)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            r#"<div class="row bold"><span>Sisa Kasbon</span><span>{}</span></div>{due_str}"#,
+            format_rupiah(sale.debt_amount)
+        )
+    } else {
+        String::new()
+    };
+    let cashier_html = if config.show_cashier {
+        format!(
+            r#"<div class="row"><span>Kasir</span><span>{}</span></div>"#,
+            escape_html(&sale.user_name)
+        )
+    } else {
+        String::new()
+    };
+    let customer_html =
+        if !sale.customer_name.trim().is_empty() && sale.customer_name != "Pelanggan Umum" {
+            format!(
+                r#"<div class="row"><span>Pelanggan</span><span>{}</span></div>"#,
+                escape_html(&sale.customer_name)
+            )
+        } else {
+            String::new()
+        };
+    let void_banner = if sale.status == "VOID" {
+        r#"<div class="void">*** TRANSAKSI DIBATALKAN ***</div>"#
+    } else {
+        ""
+    };
+    let barcode_html = if config.show_barcode {
+        format!(
+            r#"<div class="barcode-wrap">{}</div>"#,
+            render_barcode_svg(&sale.invoice_no)
+        )
+    } else {
+        String::new()
+    };
+    let qr_html = if config.show_qr {
+        let txt = if !config.qr_text.trim().is_empty() {
+            config.qr_text.trim()
+        } else {
+            &sale.invoice_no
+        };
+        format!(r#"<div class="qr-note">QR: {}</div>"#, escape_html(txt))
+    } else {
+        String::new()
+    };
+    let logo_html = if config.show_logo {
+        if let Some(ref lp) = store.logo_path {
+            format!(
+                r#"<img class="logo" src="/api/media/{}" alt="Logo" />"#,
+                escape_html(lp)
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<title>Struk {inv}</title>
+<style>
+  @page {{ size: {mm} auto; margin: 0; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 8px; background: #f1f5f9; font-family: 'Courier New', Consolas, monospace; color: #111827; font-size: {font_px}; line-height: 1.35; }}
+  .receipt {{ width: {mm}; max-width: 100%; margin: 0 auto; background: #fff; padding: 10px 8px; border: 1px dashed #cbd5e1; }}
+  .center {{ text-align: center; }}
+  .logo {{ max-height: 44px; max-width: 120px; object-fit: contain; margin: 0 auto 4px; display: block; }}
+  .store-name {{ font-size: 1.25em; font-weight: 700; margin: 0; }}
+  .muted {{ color: #475569; font-size: 0.92em; }}
+  .hr {{ border-top: 1px dashed #64748b; margin: 6px 0; }}
+  .hr-eq {{ border-top: 2px solid #111827; margin: 6px 0; }}
+  .row {{ display: flex; justify-content: space-between; gap: 8px; }}
+  .row span:last-child {{ text-align: right; white-space: nowrap; }}
+  .item {{ margin-bottom: 4px; }}
+  .item-name {{ font-weight: 600; word-break: break-word; }}
+  .bold {{ font-weight: 700; }}
+  .grand {{ font-size: 1.2em; font-weight: 700; padding: 2px 0; }}
+  .void {{ text-align: center; font-weight: 700; border: 1px solid #b91c1c; color: #b91c1c; padding: 2px; margin: 4px 0; }}
+  .barcode-wrap {{ margin: 6px auto 2px; text-align: center; }}
+  .barcode-wrap svg {{ max-width: 100%; height: 42px; }}
+  .qr-note {{ text-align: center; font-size: 0.85em; color: #334155; word-break: break-all; margin: 4px 0; }}
+  @media print {{
+    body {{ background: #fff; padding: 0; }}
+    .receipt {{ border: none; width: {mm}; margin: 0; padding: 2mm 3mm; }}
+  }}
+</style>
+</head>
+<body>
+  <div class="receipt">
+    <div class="center">
+      {logo_html}
+      <p class="store-name">{store_name}</p>
+      {tagline}
+      {address}
+      {phone}
+      {header}
+    </div>
+    <div class="hr-eq"></div>
+    <div class="row"><span>No. Faktur</span><span>{inv}</span></div>
+    <div class="row"><span>Tanggal</span><span>{date}</span></div>
+    {cashier_html}
+    {customer_html}
+    {void_banner}
+    <div class="hr"></div>
+    {rows}
+    <div class="hr"></div>
+    <div class="row"><span>Subtotal</span><span>{subtotal}</span></div>
+    {disc_html}
+    {tax_html}
+    <div class="row grand"><span>TOTAL</span><span>{grand_total}</span></div>
+    <div class="hr"></div>
+    {pay_rows}
+    {change_html}
+    {debt_html}
+    <div class="hr"></div>
+    {barcode_html}
+    {qr_html}
+    <div class="center" style="margin-top:6px;">{footer}</div>
+    <div class="center muted" style="margin-top:4px;">Didukung oleh TokoLoka POS</div>
+  </div>
+</body>
+</html>"#,
+        mm = mm,
+        font_px = font_px,
+        inv = escape_html(&sale.invoice_no),
+        logo_html = logo_html,
+        store_name = escape_html(&store.name),
+        tagline = if store.tagline.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="muted">{}</div>"#,
+                escape_html(&store.tagline)
+            )
+        },
+        address = if store.address.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="muted">{}</div>"#,
+                escape_html(&store.address)
+            )
+        },
+        phone = if store.phone.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="muted">Telp: {}</div>"#,
+                escape_html(&store.phone)
+            )
+        },
+        header = if store.receipt_header.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div style="margin-top:2px;">{}</div>"#,
+                escape_html(&store.receipt_header)
+            )
+        },
+        date = escape_html(&format_display_date(&sale.created_at)),
+        cashier_html = cashier_html,
+        customer_html = customer_html,
+        void_banner = void_banner,
+        rows = rows,
+        subtotal = format_rupiah(sale.subtotal),
+        disc_html = disc_html,
+        tax_html = tax_html,
+        grand_total = format_rupiah(sale.grand_total),
+        pay_rows = pay_rows,
+        change_html = change_html,
+        debt_html = debt_html,
+        barcode_html = barcode_html,
+        qr_html = qr_html,
+        footer = escape_html(&store.receipt_footer),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. Wholesale A4 Invoice HTML (with Terbilang Rupiah & Signature Boxes)
+// ---------------------------------------------------------------------------
+
+pub fn render_invoice_a4_html(
+    store: &StoreProfile,
+    sale: &Sale,
+    items: &[SaleItem],
+    payments: &[SalePayment],
+) -> String {
+    let mut item_rows = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        let _ = write!(
+            item_rows,
+            r#"<tr>
+              <td class="c">{}</td>
+              <td>{}</td>
+              <td><strong>{}</strong></td>
+              <td class="r">{}</td>
+              <td class="c">{}</td>
+              <td class="r">{}</td>
+              <td class="r">{}</td>
+              <td class="r"><strong>{}</strong></td>
+            </tr>"#,
+            idx + 1,
+            escape_html(&item.product_sku),
+            escape_html(&item.product_name),
+            format_qty_id(item.qty),
+            escape_html(&item.unit_name),
+            format_rupiah(item.unit_price),
+            if item.discount_amount > 0 {
+                format_rupiah(item.discount_amount)
+            } else {
+                "-".to_string()
+            },
+            format_rupiah(item.line_total),
+        );
+    }
+
+    let mut pay_rows = String::new();
+    for p in payments {
+        let _ = write!(
+            pay_rows,
+            r#"<tr><td>{}</td><td class="r">{}</td></tr>"#,
+            payment_method_label(&p.method),
+            format_rupiah(p.amount)
+        );
+    }
+
+    let terbilang = terbilang_rupiah(sale.grand_total);
+    let total_disc = sale.item_discount_total + sale.cart_discount_amount;
+    let status_label = match sale.status.as_str() {
+        "COMPLETED" => {
+            if sale.debt_amount > 0 {
+                "BELUM LUNAS"
+            } else {
+                "LUNAS"
+            }
+        }
+        "VOID" => "DIBATALKAN",
+        "PARTIAL_RETURN" => "RETUR SEBAGIAN",
+        "RETURNED" => "RETUR PENUH",
+        other => other,
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<title>Faktur {inv}</title>
+<style>
+  @page {{ size: A4; margin: 14mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; color: #0f172a; margin: 0; padding: 18px; background: #f8fafc; font-size: 13px; }}
+  .sheet {{ max-width: 210mm; min-height: 270mm; margin: 0 auto; background: #fff; padding: 24px 28px; box-shadow: 0 2px 12px rgba(15,23,42,.08); display: flex; flex-direction: column; }}
+  .top {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 3px solid #0f766e; padding-bottom: 14px; margin-bottom: 18px; }}
+  .brand h1 {{ margin: 0; font-size: 22px; color: #0f766e; }}
+  .brand p {{ margin: 2px 0; color: #475569; font-size: 12px; }}
+  .doc-meta {{ text-align: right; }}
+  .doc-meta h2 {{ margin: 0 0 6px; font-size: 18px; letter-spacing: 0.08em; color: #0f172a; }}
+  .badge {{ display: inline-block; padding: 3px 10px; border-radius: 4px; font-size: 11px; font-weight: 700; background: #ccfbf1; color: #115e59; }}
+  .info-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }}
+  .box {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px 12px; }}
+  .box-title {{ font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #64748b; margin-bottom: 4px; font-weight: 700; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 14px; }}
+  th {{ background: #0f766e; color: #fff; padding: 8px 6px; font-size: 12px; text-align: left; border: 1px solid #0f766e; }}
+  td {{ padding: 7px 6px; border: 1px solid #cbd5e1; font-size: 12px; }}
+  tbody tr:nth-child(even) {{ background: #f8fafc; }}
+  .c {{ text-align: center; }}
+  .r {{ text-align: right; white-space: nowrap; }}
+  .bottom-grid {{ display: grid; grid-template-columns: 1.3fr 1fr; gap: 18px; margin-top: 8px; }}
+  .terbilang {{ background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 6px; padding: 10px 12px; font-style: italic; color: #134e4a; margin-bottom: 10px; }}
+  .totals td {{ border: none; border-bottom: 1px solid #e2e8f0; padding: 5px 4px; }}
+  .totals .grand td {{ font-size: 15px; font-weight: 700; color: #0f766e; border-top: 2px solid #0f766e; border-bottom: 2px solid #0f766e; padding: 8px 4px; }}
+  .sigs {{ display: grid; grid-template-columns: 1fr 1fr; gap: 40px; margin-top: auto; padding-top: 38px; text-align: center; }}
+  .sig-line {{ border-top: 1px solid #334155; margin-top: 64px; padding-top: 6px; font-weight: 600; }}
+  .note {{ font-size: 11px; color: #64748b; margin-top: 14px; border-top: 1px dashed #cbd5e1; padding-top: 8px; }}
+  @media print {{
+    body {{ background: #fff; padding: 0; }}
+    .sheet {{ box-shadow: none; padding: 0; min-height: auto; }}
+  }}
+</style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="top">
+      <div class="brand">
+        <h1>{store_name}</h1>
+        {tagline}
+        <p>{address}</p>
+        <p>{phone}{npwp}</p>
+      </div>
+      <div class="doc-meta">
+        <h2>FAKTUR PENJUALAN</h2>
+        <div class="badge">{status_label}</div>
+        <p style="margin:6px 0 0;font-size:12px;">No: <strong>{inv}</strong></p>
+        <p style="margin:2px 0 0;font-size:12px;">Tanggal: {date}</p>
+      </div>
+    </div>
+
+    <div class="info-grid">
+      <div class="box">
+        <div class="box-title">Kepada Yth.</div>
+        <div style="font-size:14px;font-weight:700;">{customer}</div>
+        {due_line}
+      </div>
+      <div class="box">
+        <div class="box-title">Informasi Kasir &amp; Catatan</div>
+        <div>Kasir: <strong>{cashier}</strong></div>
+        <div style="color:#475569;margin-top:2px;">{notes}</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th class="c" style="width:36px;">No</th>
+          <th style="width:92px;">SKU</th>
+          <th>Nama Barang</th>
+          <th class="r" style="width:60px;">Qty</th>
+          <th class="c" style="width:64px;">Satuan</th>
+          <th class="r" style="width:105px;">Harga Satuan</th>
+          <th class="r" style="width:88px;">Diskon</th>
+          <th class="r" style="width:112px;">Subtotal</th>
+        </tr>
+      </thead>
+      <tbody>{item_rows}</tbody>
+    </table>
+
+    <div class="bottom-grid">
+      <div>
+        <div class="terbilang">
+          <div style="font-style:normal;font-size:10px;font-weight:700;text-transform:uppercase;color:#0f766e;margin-bottom:2px;">Terbilang:</div>
+          # {terbilang} #
+        </div>
+        <div class="box">
+          <div class="box-title">Rincian Pembayaran</div>
+          <table class="totals" style="margin:0;">{pay_rows}</table>
+        </div>
+      </div>
+      <div>
+        <table class="totals">
+          <tr><td>Subtotal</td><td class="r">{subtotal}</td></tr>
+          <tr><td>Total Diskon</td><td class="r">-{total_disc}</td></tr>
+          {tax_row}
+          <tr class="grand"><td>TOTAL</td><td class="r">{grand_total}</td></tr>
+          <tr><td>Dibayar</td><td class="r">{paid}</td></tr>
+          <tr><td>Kembalian</td><td class="r">{change}</td></tr>
+          {debt_row}
+        </table>
+      </div>
+    </div>
+
+    <div class="sigs">
+      <div>
+        <div>Penerima / Pembeli,</div>
+        <div class="sig-line">{customer}</div>
+      </div>
+      <div>
+        <div>Hormat Kami / Penjual,</div>
+        <div class="sig-line">{store_name}</div>
+      </div>
+    </div>
+
+    <div class="note">
+      {footer} — Faktur ini dicetak secara otomatis oleh TokoLoka POS.
+    </div>
+  </div>
+</body>
+</html>"#,
+        inv = escape_html(&sale.invoice_no),
+        store_name = escape_html(&store.name),
+        tagline = if store.tagline.trim().is_empty() {
+            String::new()
+        } else {
+            format!("<p>{}</p>", escape_html(&store.tagline))
+        },
+        address = escape_html(&store.address),
+        phone = if store.phone.trim().is_empty() {
+            String::new()
+        } else {
+            format!("Telp: {}", escape_html(&store.phone))
+        },
+        npwp = if store.npwp.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" • NPWP: {}", escape_html(&store.npwp))
+        },
+        status_label = status_label,
+        date = escape_html(&format_display_date(&sale.created_at)),
+        customer = escape_html(&sale.customer_name),
+        due_line = sale
+            .due_date
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|d| format!(r#"<div style="margin-top:4px;color:#b45309;font-weight:600;">Jatuh Tempo: {}</div>"#, escape_html(d)))
+            .unwrap_or_default(),
+        cashier = escape_html(&sale.user_name),
+        notes = if sale.notes.trim().is_empty() {
+            "-".to_string()
+        } else {
+            escape_html(&sale.notes)
+        },
+        item_rows = item_rows,
+        terbilang = escape_html(&terbilang),
+        pay_rows = pay_rows,
+        subtotal = format_rupiah(sale.subtotal),
+        total_disc = format_rupiah(total_disc),
+        tax_row = if sale.tax_amount > 0 {
+            format!(
+                r#"<tr><td>PPN ({:.1}%)</td><td class="r">{}</td></tr>"#,
+                sale.tax_percent,
+                format_rupiah(sale.tax_amount)
+            )
+        } else {
+            String::new()
+        },
+        grand_total = format_rupiah(sale.grand_total),
+        paid = format_rupiah(sale.paid_total),
+        change = format_rupiah(sale.change_amount),
+        debt_row = if sale.debt_amount > 0 {
+            format!(
+                r#"<tr><td><strong>Sisa Kasbon</strong></td><td class="r"><strong>{}</strong></td></tr>"#,
+                format_rupiah(sale.debt_amount)
+            )
+        } else {
+            String::new()
+        },
+        footer = escape_html(&store.receipt_footer),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. Inline SVG Barcode Generator (EAN-13 & Code128B)
+// ---------------------------------------------------------------------------
+
+const EAN_L: [&str; 10] = [
+    "0001101", "0011001", "0010011", "0111101", "0100011", "0110001", "0101111", "0111011",
+    "0110111", "0001011",
+];
+const EAN_G: [&str; 10] = [
+    "0100111", "0110011", "0011011", "0100001", "0011101", "0111001", "0000101", "0010001",
+    "0001001", "0010111",
+];
+const EAN_R: [&str; 10] = [
+    "1110010", "1100110", "1101100", "1000010", "1011100", "1001110", "1010000", "1000100",
+    "1001000", "1110100",
+];
+const EAN_PARITY: [&str; 10] = [
+    "LLLLLL", "LLGLGG", "LLGGLG", "LLGGGL", "LGLLGG", "LGGLLG", "LGGGLL", "LGLGLG", "LGLGGL",
+    "LGGLGL",
+];
+
+fn ean13_check_digit(d12: &str) -> u8 {
+    let sum: u32 = d12
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| {
+            let v = (b - b'0') as u32;
+            if i % 2 == 0 {
+                v
+            } else {
+                v * 3
+            }
+        })
+        .sum();
+    ((10 - (sum % 10)) % 10) as u8
+}
+
+fn try_render_ean13_svg(raw: &str) -> Option<String> {
+    let digits = raw.trim();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let full = if digits.len() == 12 {
+        format!("{digits}{}", ean13_check_digit(digits))
+    } else if digits.len() == 13
+        && ean13_check_digit(&digits[..12]) == (digits.as_bytes()[12] - b'0')
+    {
+        digits.to_string()
+    } else {
+        return None;
+    };
+
+    let bytes = full.as_bytes();
+    let first = (bytes[0] - b'0') as usize;
+    let parity = EAN_PARITY[first].as_bytes();
+
+    // 95 modules + 11 left quiet zone + 7 right quiet zone = 113 modules
+    let mut bars = String::new();
+    let mut x = 11u32;
+
+    let append_bits = |out: &mut String, x_pos: &mut u32, bits: &str, h: u32| {
+        let mut run_start: Option<u32> = None;
+        let mut run_len = 0u32;
+        for ch in bits.bytes() {
+            if ch == b'1' {
+                if run_start.is_none() {
+                    run_start = Some(*x_pos);
+                }
+                run_len += 1;
+            } else if let Some(s) = run_start.take() {
+                let _ = write!(
+                    out,
+                    r##"<rect x="{s}" y="4" width="{run_len}" height="{h}" fill="#000"/>"##
+                );
+                run_len = 0;
+            }
+            *x_pos += 1;
+        }
+        if let Some(s) = run_start.take() {
+            let _ = write!(
+                out,
+                r##"<rect x="{s}" y="4" width="{run_len}" height="{h}" fill="#000"/>"##
+            );
+        }
+    };
+
+    append_bits(&mut bars, &mut x, "101", 50);
+    for i in 0..6 {
+        let d = (bytes[i + 1] - b'0') as usize;
+        let bits = if parity[i] == b'L' {
+            EAN_L[d]
+        } else {
+            EAN_G[d]
+        };
+        append_bits(&mut bars, &mut x, bits, 44);
+    }
+    append_bits(&mut bars, &mut x, "01010", 50);
+    for i in 0..6 {
+        let d = (bytes[i + 7] - b'0') as usize;
+        append_bits(&mut bars, &mut x, EAN_R[d], 44);
+    }
+    append_bits(&mut bars, &mut x, "101", 50);
+
+    Some(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 113 66" width="170" height="66" role="img" aria-label="EAN-13 {full}"><rect width="113" height="66" fill="#fff"/>{bars}<text x="5" y="61" font-family="monospace" font-size="9" fill="#000">{d0}</text><text x="35" y="61" font-family="monospace" font-size="9" text-anchor="middle" fill="#000">{left}</text><text x="82" y="61" font-family="monospace" font-size="9" text-anchor="middle" fill="#000">{right}</text></svg>"##,
+        full = full,
+        bars = bars,
+        d0 = &full[0..1],
+        left = &full[1..7],
+        right = &full[7..13],
+    ))
+}
+
+// Code128 patterns (bar/space alternating widths for values 0..=106)
+const CODE128_PATTERNS: [&str; 107] = [
+    "212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212",
+    "221213", "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221",
+    "223211", "221132", "221231", "213212", "223112", "312131", "311222", "321122", "321221",
+    "312212", "322112", "322211", "212123", "212321", "232121", "111323", "131123", "131321",
+    "112313", "132113", "132311", "211313", "231113", "231311", "112133", "112331", "132131",
+    "113123", "113321", "133121", "313121", "211331", "231131", "213113", "213311", "213131",
+    "311123", "311321", "331121", "312113", "312311", "332111", "314111", "221411", "431111",
+    "111224", "111422", "121124", "121421", "141122", "141221", "112214", "112412", "122114",
+    "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111", "111242",
+    "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141",
+    "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311",
+    "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112",
+];
+
+fn render_code128b_svg(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '-' })
+        .collect();
+    let payload = if clean.is_empty() {
+        "0000"
+    } else {
+        clean.as_str()
+    };
+
+    let mut symbols: Vec<usize> = Vec::with_capacity(payload.len() + 3);
+    symbols.push(104); // Start B
+    let mut checksum: u32 = 104;
+    for (idx, b) in payload.bytes().enumerate() {
+        let val = (b - 32) as usize;
+        symbols.push(val);
+        checksum += (val as u32) * ((idx + 1) as u32);
+    }
+    symbols.push((checksum % 103) as usize);
+    symbols.push(106); // Stop
+
+    let quiet = 10u32;
+    let mut x = quiet;
+    let mut bars = String::new();
+    for sym in symbols {
+        let pat = CODE128_PATTERNS[sym];
+        for (i, ch) in pat.bytes().enumerate() {
+            let w = (ch - b'0') as u32;
+            if i % 2 == 0 {
+                let _ = write!(
+                    bars,
+                    r##"<rect x="{x}" y="4" width="{w}" height="42" fill="#000"/>"##
+                );
+            }
+            x += w;
+        }
+    }
+    let total_w = x + quiet;
+
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w} 62" width="180" height="58" role="img" aria-label="Barcode {esc}"><rect width="{total_w}" height="62" fill="#fff"/>{bars}<text x="{mid}" y="58" font-family="monospace" font-size="9" text-anchor="middle" fill="#000">{esc}</text></svg>"##,
+        total_w = total_w,
+        bars = bars,
+        mid = total_w / 2,
+        esc = escape_html(payload),
+    )
+}
+
+/// Menghasilkan SVG barcode tajam & siap pindai (EAN-13 untuk 12/13 digit valid, Code128B selainnya).
+pub fn render_barcode_svg(code: &str) -> String {
+    if let Some(svg) = try_render_ean13_svg(code) {
+        svg
+    } else {
+        render_code128b_svg(code)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Printable Barcode Sticker Labels HTML
+// ---------------------------------------------------------------------------
+
+pub fn render_barcode_labels_html(
+    items: &[BarcodeLabelItem],
+    config: &BarcodeLabelConfig,
+) -> String {
+    let cols = config.columns.clamp(1, 5);
+    let mut cards = String::new();
+
+    for item in items {
+        let qty = item.quantity.clamp(1, 500);
+        let code = if !item.barcode.trim().is_empty() {
+            item.barcode.trim()
+        } else {
+            item.sku.trim()
+        };
+        let svg = render_barcode_svg(code);
+        let store_html = if config.show_store_name && !config.store_name.trim().is_empty() {
+            format!(
+                r#"<div class="store">{}</div>"#,
+                escape_html(&config.store_name)
+            )
+        } else {
+            String::new()
+        };
+        let price_html = if config.show_price {
+            format!(
+                r#"<div class="price">{} <span class="unit">/ {}</span></div>"#,
+                format_rupiah(item.sell_price),
+                escape_html(&item.base_unit)
+            )
+        } else {
+            String::new()
+        };
+        let rack_html = if config.show_rack && !item.rack_location.trim().is_empty() {
+            format!(
+                r#"<div class="rack">Rak: {}</div>"#,
+                escape_html(&item.rack_location)
+            )
+        } else {
+            String::new()
+        };
+
+        for _ in 0..qty {
+            let _ = write!(
+                cards,
+                r#"<div class="label">{store_html}<div class="name">{name}</div><div class="bc">{svg}</div>{price_html}{rack_html}</div>"#,
+                store_html = store_html,
+                name = escape_html(&item.name),
+                svg = svg,
+                price_html = price_html,
+                rack_html = rack_html,
+            );
+        }
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<title>Cetak Label Barcode — TokoLoka</title>
+<style>
+  @page {{ size: A4; margin: 8mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: 'Segoe UI', system-ui, sans-serif; margin: 0; padding: 12px; background: #f1f5f9; color: #0f172a; }}
+  .grid {{ display: grid; grid-template-columns: repeat({cols}, 1fr); gap: 8px; max-width: 210mm; margin: 0 auto; }}
+  .label {{ background: #fff; border: 1px dashed #94a3b8; border-radius: 4px; padding: 8px 6px; text-align: center; page-break-inside: avoid; break-inside: avoid; }}
+  .store {{ font-size: 9px; text-transform: uppercase; letter-spacing: .06em; color: #0f766e; font-weight: 700; margin-bottom: 2px; }}
+  .name {{ font-size: 11px; font-weight: 700; line-height: 1.25; max-height: 2.5em; overflow: hidden; margin-bottom: 4px; }}
+  .bc svg {{ width: 100%; height: auto; max-height: 52px; display: block; margin: 0 auto; }}
+  .price {{ font-size: 13px; font-weight: 800; margin-top: 3px; color: #0f172a; }}
+  .unit {{ font-size: 10px; font-weight: 500; color: #475569; }}
+  .rack {{ font-size: 9px; color: #64748b; margin-top: 1px; }}
+  @media print {{
+    body {{ background: #fff; padding: 0; }}
+    .label {{ border-color: #cbd5e1; }}
+  }}
+</style>
+</head>
+<body>
+  <div class="grid">{cards}</div>
+</body>
+</html>"#,
+        cols = cols,
+        cards = cards,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::HppMethod;
+
+    fn sample_store() -> StoreProfile {
+        StoreProfile {
+            id: 1,
+            name: "Toko Sembako Makmur".to_string(),
+            tagline: "Lengkap & Murah".to_string(),
+            address: "Jl. Merdeka No. 10, Bandung".to_string(),
+            phone: "08123456789".to_string(),
+            npwp: "01.234.567.8-901.000".to_string(),
+            logo_path: None,
+            currency: "IDR".to_string(),
+            tax_enabled: false,
+            tax_percent: 0.0,
+            receipt_header: "Selamat Datang".to_string(),
+            receipt_footer: "Terima kasih atas kunjungan Anda!".to_string(),
+            receipt_paper_width: "58mm".to_string(),
+            receipt_show_logo: true,
+            receipt_show_cashier: true,
+            receipt_show_barcode: true,
+            receipt_show_qr: true,
+            receipt_qr_text: "https://tokoloka.id".to_string(),
+            printer_mode: "escpos".to_string(),
+            printer_name: "".to_string(),
+            open_cash_drawer: true,
+            auto_backup_enabled: true,
+            auto_backup_keep: 14,
+            last_auto_backup_at: None,
+            hpp_method: HppMethod::Average,
+            onboarding_completed: true,
+            invoice_prefix: "INV".to_string(),
+            purchase_prefix: "PO".to_string(),
+            return_prefix: "RET".to_string(),
+            opname_prefix: "OPN".to_string(),
+            updated_at: "2026-12-31T10:00:00Z".to_string(),
+        }
+    }
+
+    fn sample_sale() -> (Sale, Vec<SaleItem>, Vec<SalePayment>) {
+        let sale = Sale {
+            id: "s1".to_string(),
+            invoice_no: "INV-20261231-0001".to_string(),
+            shift_id: None,
+            user_id: "u1".to_string(),
+            user_name: "Siti".to_string(),
+            customer_id: Some("c1".to_string()),
+            customer_name: "Warung Barokah".to_string(),
+            status: "COMPLETED".to_string(),
+            subtotal: 165000,
+            item_discount_total: 5000,
+            cart_discount_type: "AMOUNT".to_string(),
+            cart_discount_value: 0.0,
+            cart_discount_amount: 0,
+            tax_percent: 0.0,
+            tax_amount: 0,
+            grand_total: 160000,
+            hpp_total: 135000,
+            paid_total: 200000,
+            debt_amount: 0,
+            change_amount: 40000,
+            returned_amount: 0,
+            due_date: None,
+            hold_label: None,
+            notes: "Antar sore".to_string(),
+            void_reason: None,
+            voided_by: None,
+            voided_at: None,
+            created_at: "2026-12-31T10:15:00Z".to_string(),
+            updated_at: "2026-12-31T10:15:00Z".to_string(),
+        };
+        let items = vec![
+            SaleItem {
+                id: "i1".to_string(),
+                sale_id: "s1".to_string(),
+                product_id: "p1".to_string(),
+                product_sku: "SMB-001".to_string(),
+                product_name: "Beras Ramos Setra 5 Kg".to_string(),
+                unit_name: "Zak".to_string(),
+                conversion_factor: 1.0,
+                qty: 2.0,
+                base_qty: 2.0,
+                unit_price: 75000,
+                unit_cost_snapshot: 65000,
+                tier_applied: None,
+                discount_amount: 5000,
+                line_total: 145000,
+                returned_qty: 0.0,
+                notes: String::new(),
+            },
+            SaleItem {
+                id: "i2".to_string(),
+                sale_id: "s1".to_string(),
+                product_id: "p2".to_string(),
+                product_sku: "SMB-002".to_string(),
+                product_name: "Gula Pasir".to_string(),
+                unit_name: "Kg".to_string(),
+                conversion_factor: 1.0,
+                qty: 1.25,
+                base_qty: 1.25,
+                unit_price: 16000,
+                unit_cost_snapshot: 14000,
+                tier_applied: None,
+                discount_amount: 0,
+                line_total: 20000,
+                returned_qty: 0.0,
+                notes: String::new(),
+            },
+        ];
+        let payments = vec![SalePayment {
+            id: "pay1".to_string(),
+            sale_id: "s1".to_string(),
+            method: "CASH".to_string(),
+            amount: 200000,
+            reference: String::new(),
+            created_at: "2026-12-31T10:15:00Z".to_string(),
+        }];
+        (sale, items, payments)
+    }
+
+    #[test]
+    fn terbilang_rupiah_accuracy() {
+        assert_eq!(terbilang_rupiah(0), "Nol Rupiah");
+        assert_eq!(terbilang_rupiah(11), "Sebelas Rupiah");
+        assert_eq!(terbilang_rupiah(100), "Seratus Rupiah");
+        assert_eq!(terbilang_rupiah(1000), "Seribu Rupiah");
+        assert_eq!(terbilang_rupiah(1500), "Seribu Lima Ratus Rupiah");
+        assert_eq!(terbilang_rupiah(15000), "Lima Belas Ribu Rupiah");
+        assert_eq!(
+            terbilang_rupiah(1_250_000),
+            "Satu Juta Dua Ratus Lima Puluh Ribu Rupiah"
+        );
+        assert_eq!(terbilang_rupiah(-5000), "Minus Lima Ribu Rupiah");
+        assert_eq!(terbilang_rupiah(2_000_000_000), "Dua Miliar Rupiah");
+    }
+
+    #[test]
+    fn escpos_contains_init_cut_drawer_and_qr_commands() {
+        let store = sample_store();
+        let (sale, items, payments) = sample_sale();
+        let cfg = ReceiptConfig::from(&store);
+        let bytes = build_escpos_receipt(&store, &sale, &items, &payments, &cfg);
+
+        // Starts with ESC @
+        assert_eq!(&bytes[..2], &[0x1B, 0x40]);
+        // Contains partial cut GS V 66 0
+        assert!(bytes.windows(4).any(|w| w == [0x1D, 0x56, 0x42, 0x00]));
+        // Contains cash drawer kick ESC p 0 25 250
+        assert!(bytes.ends_with(&[0x1B, 0x70, 0x00, 0x19, 0xFA]));
+        // Contains QR Model 2 command
+        assert!(bytes
+            .windows(5)
+            .any(|w| w == [0x1D, 0x28, 0x6B, 0x04, 0x00]));
+
+        // 80mm mode works cleanly too
+        let mut cfg80 = cfg;
+        cfg80.paper_width = "80mm".to_string();
+        cfg80.open_cash_drawer = false;
+        let bytes80 = build_escpos_receipt(&store, &sale, &items, &payments, &cfg80);
+        assert!(bytes80.ends_with(&[0x1D, 0x56, 0x42, 0x00]));
+    }
+
+    #[test]
+    fn html_receipt_invoice_and_barcode_labels_render() {
+        let store = sample_store();
+        let (sale, items, payments) = sample_sale();
+        let cfg = ReceiptConfig::from(&store);
+
+        let r_html = render_receipt_html(&store, &sale, &items, &payments, &cfg);
+        assert!(r_html.contains("58mm"));
+        assert!(r_html.contains("INV-20261231-0001"));
+        assert!(r_html.contains("Rp 160.000"));
+        assert!(r_html.contains("<svg"));
+
+        let inv_html = render_invoice_a4_html(&store, &sale, &items, &payments);
+        assert!(inv_html.contains("Seratus Enam Puluh Ribu Rupiah"));
+        assert!(inv_html.contains("Penerima / Pembeli"));
+        assert!(inv_html.contains("Hormat Kami / Penjual"));
+
+        let labels = render_barcode_labels_html(
+            &[BarcodeLabelItem {
+                product_id: "p1".to_string(),
+                name: "Beras 5kg".to_string(),
+                sku: "SMB-001".to_string(),
+                barcode: "8992761001014".to_string(), // valid EAN-13? check digit auto fallback ok
+                sell_price: 75000,
+                base_unit: "Zak".to_string(),
+                rack_location: "A-01".to_string(),
+                quantity: 3,
+            }],
+            &BarcodeLabelConfig {
+                store_name: store.name.clone(),
+                show_store_name: true,
+                show_price: true,
+                show_rack: true,
+                columns: 3,
+            },
+        );
+        assert_eq!(labels.matches(r#"class="label""#).count(), 3);
+        assert!(labels.contains("Rp 75.000"));
+
+        let ean_svg = render_barcode_svg("8992761134013"); // 13 digits valid/checked
+        assert!(ean_svg.contains("<svg"));
+        let c128_svg = render_barcode_svg("SMB-001");
+        assert!(c128_svg.contains("Barcode SMB-001"));
+    }
+}

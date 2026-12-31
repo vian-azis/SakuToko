@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy on core & server
+        run: cargo clippy -p tokoloka-core -p tokoloka-server --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test -p tokoloka-core -p tokoloka-server --all-targets
+
+  web:
+    name: Web Frontend (tsc, build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        run: |
+          if [ -f web/pnpm-lock.yaml ]; then
+            pnpm --dir web install --frozen-lockfile
+          else
+            pnpm --dir web install
+          fi
+
+      - name: Type-check TypeScript
+        run: pnpm --dir web exec tsc --noEmit
+
+      - name: Build production bundle
+        run: pnpm --dir web build
+
+      - name: Verify build output exists
+        run: |
+          test -f web/dist/index.html
+          du -sh web/dist
+
+  scripts:
+    name: Python Scripts Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Python syntax
+        run: python3 -m py_compile scripts/legacy_jayamakmur_to_excel.py
+
+      - name: Run legacy SQL-to-Excel smoke test
+        run: |
+          python3 - <<'PY'
+          import subprocess, tempfile, zipfile, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          sample_sql = """
+          INSERT INTO `tb_kategori_produk` (`product_type_id`, `product_type_name`, `product_type_description`, `product_type_image`, `is_deleted`) VALUES
+          (46, 'Benih', 'Benih tanaman unggul', 'a.png', '0'),
+          (47, 'Deleted Cat', 'Should skip', '', '1');
+
+          INSERT INTO `tb_distributor` (`dist_id`, `dist_name`, `dist_desc`, `is_deleted`) VALUES
+          (1, 'Makmur Jaya', 'Suplier Surabaya', '0'),
+          (2, 'Deleted Dist', 'Skip', '1');
+
+          INSERT INTO `tb_customer` (`customer_id`, `login_id`, `login_password`, `customer_name`, `email`, `gender`, `address`, `phone_number`, `customer_image`, `province_id`, `city_id`, `subdistrict_id`, `is_active`, `is_deleted`) VALUES
+          (1, 'budi@example.com', 'hash', 'Budi Santoso', 'budi@example.com', 'Laki-Laki', 'Jl. Merdeka 1', '081234567890', '', 11, 160, 2219, 1, '0'),
+          (2, 'del@example.com', 'hash', 'Deleted User', 'del@example.com', 'Laki-Laki', '', '', '', NULL, NULL, NULL, 1, '1');
+
+          INSERT INTO `tb_produk` (`product_id`, `product_type_id`, `product_name`, `product_stock`, `product_min_stock`, `product_buy_price`, `product_price`, `product_discount`, `product_weight`, `product_short_description`, `product_long_description`, `product_image`, `is_deleted`) VALUES
+          (101, 46, 'Benih Jagung Bisi 18 1kg', 25, 5, 85000, 95000, 100000, 1000, 'Benih unggul', '', '', '0'),
+          (102, 46, 'Produk Dihapus', 0, 5, 1000, 2000, 0, 100, '', '', '', '1');
+          """
+
+          with tempfile.TemporaryDirectory() as tmp:
+              sql_path = Path(tmp) / "sample.sql"
+              out_path = Path(tmp) / "migrasi_smoke.xlsx"
+              sql_path.write_text(sample_sql, encoding="utf-8")
+              subprocess.run(
+                  ["python3", "scripts/legacy_jayamakmur_to_excel.py", "--sql", str(sql_path), "--out", str(out_path)],
+                  check=True,
+              )
+              assert out_path.exists() and out_path.stat().st_size > 1000
+              with zipfile.ZipFile(out_path, "r") as zf:
+                  names = set(zf.namelist())
+                  for required in ("[Content_Types].xml", "xl/workbook.xml", "xl/styles.xml", "xl/worksheets/sheet1.xml"):
+                      assert required in names, f"Missing {required} in generated xlsx"
+                  for name in names:
+                      if name.endswith(".xml") or name.endswith(".rels"):
+                          ET.fromstring(zf.read(name))
+                  sheet1 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                  assert "Benih Jagung Bisi 18 1kg" in sheet1
+                  assert "Produk Dihapus" not in sheet1
+          print("Legacy converter smoke test passed!")
+          PY

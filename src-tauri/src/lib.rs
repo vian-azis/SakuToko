@@ -1,0 +1,1096 @@
+pub mod printer_win;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+use serde::Deserialize;
+use tauri::State;
+use tokoloka_core::db::Database;
+use tokoloka_core::error::AppError;
+use tokoloka_core::models::*;
+use tokoloka_core::{auth, backup, excel, inventory, printer, products, reports, sales, store};
+use tokoloka_server::{PairingCodeResponse, WifiServerManager, WifiServerStatus};
+use tracing_subscriber::EnvFilter;
+
+pub struct DesktopState {
+    pub db: Database,
+    pub wifi: WifiServerManager,
+    pub current_actor: Arc<RwLock<Option<AuthContext>>>,
+}
+
+impl DesktopState {
+    fn require_actor(&self) -> Result<AuthContext, String> {
+        self.current_actor
+            .read()
+            .clone()
+            .ok_or_else(|| "Sesi belum masuk. Silakan login terlebih dahulu.".to_string())
+    }
+
+    fn require_role(&self, allowed: &[UserRole]) -> Result<AuthContext, String> {
+        let actor = self.require_actor()?;
+        if allowed.contains(&actor.role) {
+            Ok(actor)
+        } else {
+            Err("Peran akun Anda tidak memiliki izin untuk tindakan ini.".to_string())
+        }
+    }
+}
+
+fn err_str(e: AppError) -> String {
+    e.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Health, Onboarding & Auth (shared session token with embedded HTTP/WS server)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn health_check(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let ob = auth::onboarding_status(&state.db).map_err(err_str)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "store_name": ob.store_name,
+        "initialized": ob.onboarding_completed,
+        "portable_mode": ob.portable_mode,
+        "data_dir": ob.data_dir,
+    }))
+}
+
+#[tauri::command]
+fn onboarding_status(state: State<'_, DesktopState>) -> Result<OnboardingStatus, String> {
+    auth::onboarding_status(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn complete_onboarding(
+    state: State<'_, DesktopState>,
+    req: OnboardingRequest,
+) -> Result<LoginResponse, String> {
+    let mut resp = auth::complete_onboarding(&state.db, &req).map_err(err_str)?;
+    let token = state.wifi.state().create_session(resp.context.clone());
+    *state.current_actor.write() = Some(resp.context.clone());
+    resp.token = Some(token);
+    Ok(resp)
+}
+
+#[tauri::command]
+fn login_password(
+    state: State<'_, DesktopState>,
+    req: LoginPasswordRequest,
+) -> Result<LoginResponse, String> {
+    let mut resp = auth::login_password(&state.db, &req).map_err(err_str)?;
+    let token = state.wifi.state().create_session(resp.context.clone());
+    *state.current_actor.write() = Some(resp.context.clone());
+    resp.token = Some(token);
+    Ok(resp)
+}
+
+#[tauri::command]
+fn login_pin(
+    state: State<'_, DesktopState>,
+    req: LoginPinRequest,
+) -> Result<LoginResponse, String> {
+    let mut resp = auth::login_pin(&state.db, &req).map_err(err_str)?;
+    let token = state.wifi.state().create_session(resp.context.clone());
+    *state.current_actor.write() = Some(resp.context.clone());
+    resp.token = Some(token);
+    Ok(resp)
+}
+
+#[tauri::command]
+fn logout(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    *state.current_actor.write() = None;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn get_current_user(state: State<'_, DesktopState>) -> Result<User, String> {
+    let actor = state.require_actor()?;
+    auth::get_user(&state.db, &actor.user_id).map_err(err_str)
+}
+
+#[tauri::command]
+fn verify_supervisor_pin(
+    state: State<'_, DesktopState>,
+    pin: String,
+) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    match auth::verify_supervisor_pin(&state.db, &pin) {
+        Ok(user) => Ok(serde_json::json!({ "valid": true, "user": user })),
+        Err(AppError::Unauthorized(_))
+        | Err(AppError::Forbidden(_))
+        | Err(AppError::Validation(_)) => {
+            Ok(serde_json::json!({ "valid": false, "user": serde_json::Value::Null }))
+        }
+        Err(e) => Err(err_str(e)),
+    }
+}
+
+#[tauri::command]
+fn seed_demo_data(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let actor = state.require_role(&[UserRole::Owner])?;
+    let count = auth::seed_demo_data(&state.db, &actor).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "seed_demo" }),
+    );
+    Ok(serde_json::json!({ "ok": true, "seeded_products": count }))
+}
+
+// ---------------------------------------------------------------------------
+// Store, Users, Audit
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_store_profile(state: State<'_, DesktopState>) -> Result<StoreProfile, String> {
+    let _ = state.require_actor()?;
+    store::get_store_profile(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_store_profile(
+    state: State<'_, DesktopState>,
+    req: UpdateStoreProfileRequest,
+) -> Result<StoreProfile, String> {
+    let actor = state.require_role(&[UserRole::Owner])?;
+    store::update_store_profile(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_users(state: State<'_, DesktopState>) -> Result<Vec<User>, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    auth::list_users(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn get_user(state: State<'_, DesktopState>, id: String) -> Result<User, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    auth::get_user(&state.db, &id).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_user(state: State<'_, DesktopState>, req: CreateUserRequest) -> Result<User, String> {
+    let actor = state.require_role(&[UserRole::Owner])?;
+    auth::create_user(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_user(
+    state: State<'_, DesktopState>,
+    id: String,
+    req: UpdateUserRequest,
+) -> Result<User, String> {
+    let actor = state.require_role(&[UserRole::Owner])?;
+    auth::update_user(&state.db, &actor, &id, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_audit_logs(
+    state: State<'_, DesktopState>,
+    filter: Option<AuditFilter>,
+) -> Result<PagedResult<AuditLog>, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    auth::list_audit_logs(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// Categories, Suppliers, Customers
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn list_categories(
+    state: State<'_, DesktopState>,
+    include_inactive: Option<bool>,
+) -> Result<Vec<Category>, String> {
+    let _ = state.require_actor()?;
+    store::list_categories(&state.db, include_inactive.unwrap_or(false)).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_category(
+    state: State<'_, DesktopState>,
+    req: UpsertCategoryRequest,
+) -> Result<Category, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::create_category(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_category(
+    state: State<'_, DesktopState>,
+    id: String,
+    req: UpsertCategoryRequest,
+) -> Result<Category, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::update_category(&state.db, &actor, &id, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn delete_category(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::delete_category(&state.db, &actor, &id).map_err(err_str)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn list_suppliers(
+    state: State<'_, DesktopState>,
+    search: Option<String>,
+    include_inactive: Option<bool>,
+) -> Result<Vec<Supplier>, String> {
+    let _ = state.require_actor()?;
+    store::list_suppliers(
+        &state.db,
+        search.as_deref(),
+        include_inactive.unwrap_or(false),
+    )
+    .map_err(err_str)
+}
+
+#[tauri::command]
+fn get_supplier(state: State<'_, DesktopState>, id: String) -> Result<Supplier, String> {
+    let _ = state.require_actor()?;
+    store::get_supplier(&state.db, &id).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_supplier(
+    state: State<'_, DesktopState>,
+    req: UpsertSupplierRequest,
+) -> Result<Supplier, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::create_supplier(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_supplier(
+    state: State<'_, DesktopState>,
+    id: String,
+    req: UpsertSupplierRequest,
+) -> Result<Supplier, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::update_supplier(&state.db, &actor, &id, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_customers(
+    state: State<'_, DesktopState>,
+    search: Option<String>,
+    include_inactive: Option<bool>,
+) -> Result<Vec<Customer>, String> {
+    let _ = state.require_actor()?;
+    store::list_customers(
+        &state.db,
+        search.as_deref(),
+        include_inactive.unwrap_or(false),
+    )
+    .map_err(err_str)
+}
+
+#[tauri::command]
+fn get_customer(state: State<'_, DesktopState>, id: String) -> Result<Customer, String> {
+    let _ = state.require_actor()?;
+    store::get_customer(&state.db, &id).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_customer(
+    state: State<'_, DesktopState>,
+    req: UpsertCustomerRequest,
+) -> Result<Customer, String> {
+    let actor = state.require_actor()?;
+    store::create_customer(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_customer(
+    state: State<'_, DesktopState>,
+    id: String,
+    req: UpsertCustomerRequest,
+) -> Result<Customer, String> {
+    let actor = state.require_actor()?;
+    store::update_customer(&state.db, &actor, &id, &req).map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// Products
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn list_products(
+    state: State<'_, DesktopState>,
+    filter: Option<ProductFilter>,
+) -> Result<PagedResult<ProductDetail>, String> {
+    let actor = state.require_actor()?;
+    let mut res =
+        products::list_products(&state.db, &filter.unwrap_or_default()).map_err(err_str)?;
+    if !actor.role.can_view_cost() {
+        for p in &mut res.items {
+            p.product.buy_price_avg = 0;
+            p.product.buy_price_last = 0;
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_product_detail(state: State<'_, DesktopState>, id: String) -> Result<ProductDetail, String> {
+    let actor = state.require_actor()?;
+    let mut detail = products::get_product_detail(&state.db, &id).map_err(err_str)?;
+    if !actor.role.can_view_cost() {
+        detail.product.buy_price_avg = 0;
+        detail.product.buy_price_last = 0;
+    }
+    Ok(detail)
+}
+
+#[tauri::command]
+fn lookup_by_barcode(
+    state: State<'_, DesktopState>,
+    code: String,
+) -> Result<BarcodeLookupResult, String> {
+    let actor = state.require_actor()?;
+    let mut found = products::lookup_by_barcode(&state.db, &code).map_err(err_str)?;
+    if !actor.role.can_view_cost() {
+        found.product.product.buy_price_avg = 0;
+        found.product.product.buy_price_last = 0;
+    }
+    Ok(found)
+}
+
+#[tauri::command]
+fn create_product(
+    state: State<'_, DesktopState>,
+    req: UpsertProductRequest,
+) -> Result<ProductDetail, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let detail = products::create_product(&state.db, &actor, &req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "product_created", "product_ids": [detail.product.id] }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn update_product(
+    state: State<'_, DesktopState>,
+    id: String,
+    req: UpsertProductRequest,
+) -> Result<ProductDetail, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let detail = products::update_product(&state.db, &actor, &id, &req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "product_updated", "product_ids": [detail.product.id] }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn delete_product(state: State<'_, DesktopState>, id: String) -> Result<serde_json::Value, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    products::delete_product(&state.db, &actor, &id).map_err(err_str)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn generate_sku(
+    state: State<'_, DesktopState>,
+    prefix: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let sku = products::generate_sku(&state.db, prefix.as_deref()).map_err(err_str)?;
+    Ok(serde_json::json!({ "sku": sku }))
+}
+
+#[tauri::command]
+fn generate_ean13(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let barcode = products::generate_ean13(&state.db).map_err(err_str)?;
+    Ok(serde_json::json!({ "barcode": barcode }))
+}
+
+// ---------------------------------------------------------------------------
+// Shifts & Sales
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_active_shift(state: State<'_, DesktopState>) -> Result<Option<CashierShift>, String> {
+    let actor = state.require_actor()?;
+    sales::get_active_shift(&state.db, &actor.user_id).map_err(err_str)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShiftFilterInput {
+    date_from: Option<String>,
+    date_to: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+#[tauri::command]
+fn list_shifts(
+    state: State<'_, DesktopState>,
+    filter: Option<ShiftFilterInput>,
+) -> Result<PagedResult<CashierShift>, String> {
+    let _ = state.require_actor()?;
+    let f = filter.unwrap_or_default();
+    let all = sales::list_shifts(&state.db, f.date_from.as_deref(), f.date_to.as_deref(), 500)
+        .map_err(err_str)?;
+    let page = f.page.unwrap_or(1).max(1);
+    let page_size = f.page_size.unwrap_or(25).clamp(1, 200);
+    let total = all.len() as i64;
+    let start = ((page - 1) * page_size) as usize;
+    let items: Vec<CashierShift> = all
+        .into_iter()
+        .skip(start)
+        .take(page_size as usize)
+        .collect();
+    Ok(PagedResult::new(items, total, page, page_size))
+}
+
+#[tauri::command]
+fn open_shift(
+    state: State<'_, DesktopState>,
+    req: OpenShiftRequest,
+) -> Result<CashierShift, String> {
+    let actor = state.require_actor()?;
+    sales::open_shift(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn close_shift(
+    state: State<'_, DesktopState>,
+    shift_id: String,
+    req: CloseShiftRequest,
+) -> Result<CashierShift, String> {
+    let actor = state.require_actor()?;
+    sales::close_shift(&state.db, &actor, &shift_id, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_sales(
+    state: State<'_, DesktopState>,
+    filter: Option<SaleFilter>,
+) -> Result<PagedResult<Sale>, String> {
+    let _ = state.require_actor()?;
+    sales::list_sales(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+}
+
+#[tauri::command]
+fn get_sale_detail(state: State<'_, DesktopState>, id: String) -> Result<SaleDetail, String> {
+    let _ = state.require_actor()?;
+    sales::get_sale_detail(&state.db, &id).map_err(err_str)
+}
+
+#[tauri::command]
+fn checkout(state: State<'_, DesktopState>, req: CheckoutRequest) -> Result<SaleDetail, String> {
+    let actor = state.require_actor()?;
+    let detail = sales::checkout(&state.db, &actor, &req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "sale_created",
+        serde_json::json!({
+            "sale_id": detail.sale.id,
+            "invoice_no": detail.sale.invoice_no,
+            "grand_total": detail.sale.grand_total,
+            "user_name": actor.full_name,
+        }),
+    );
+    Ok(detail)
+}
+
+#[tauri::command]
+fn hold_sale(state: State<'_, DesktopState>, req: HoldSaleRequest) -> Result<SaleDetail, String> {
+    let actor = state.require_actor()?;
+    sales::hold_sale(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_held_sales(state: State<'_, DesktopState>) -> Result<Vec<Sale>, String> {
+    let _ = state.require_actor()?;
+    let list = sales::list_held_sales(&state.db).map_err(err_str)?;
+    Ok(list.into_iter().map(|d| d.sale).collect())
+}
+
+#[tauri::command]
+fn delete_held_sale(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let actor = state.require_actor()?;
+    sales::delete_held_sale(&state.db, &actor, &id).map_err(err_str)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
+fn void_sale(
+    state: State<'_, DesktopState>,
+    sale_id: String,
+    req: VoidSaleRequest,
+) -> Result<SaleDetail, String> {
+    let actor = state.require_actor()?;
+    sales::void_sale(&state.db, &actor, &sale_id, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_sale_return(
+    state: State<'_, DesktopState>,
+    req: CreateSaleReturnRequest,
+) -> Result<SaleReturnDetail, String> {
+    let actor = state.require_actor()?;
+    sales::create_sale_return(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_sale_returns(
+    state: State<'_, DesktopState>,
+    sale_id: String,
+) -> Result<Vec<SaleReturn>, String> {
+    let _ = state.require_actor()?;
+    let details = sales::list_sale_returns(&state.db, Some(&sale_id)).map_err(err_str)?;
+    Ok(details.into_iter().map(|d| d.sale_return).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Purchases, Inventory, Opname, Debts, Cash Entries
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn list_purchases(
+    state: State<'_, DesktopState>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    supplier_id: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+) -> Result<PagedResult<Purchase>, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    inventory::list_purchases(
+        &state.db,
+        date_from.as_deref(),
+        date_to.as_deref(),
+        supplier_id.as_deref(),
+        page.unwrap_or(1),
+        page_size.unwrap_or(25),
+    )
+    .map_err(err_str)
+}
+
+#[tauri::command]
+fn get_purchase_detail(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<PurchaseDetail, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    inventory::get_purchase_detail(&state.db, &id).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_purchase(
+    state: State<'_, DesktopState>,
+    req: CreatePurchaseRequest,
+) -> Result<PurchaseDetail, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    inventory::create_purchase(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_stock_movements(
+    state: State<'_, DesktopState>,
+    filter: Option<StockMovementFilter>,
+) -> Result<PagedResult<StockMovement>, String> {
+    let _ = state.require_actor()?;
+    inventory::list_stock_movements(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+}
+
+#[tauri::command]
+fn adjust_stock(
+    state: State<'_, DesktopState>,
+    req: ManualStockAdjustRequest,
+) -> Result<Product, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let _ = inventory::adjust_stock(&state.db, &actor, &req).map_err(err_str)?;
+    let detail = products::get_product_detail(&state.db, &req.product_id).map_err(err_str)?;
+    Ok(detail.product)
+}
+
+#[tauri::command]
+fn list_opnames(
+    state: State<'_, DesktopState>,
+    status: Option<String>,
+) -> Result<Vec<StockOpname>, String> {
+    let _ = state.require_actor()?;
+    inventory::list_opnames(&state.db, status.as_deref()).map_err(err_str)
+}
+
+#[tauri::command]
+fn get_opname_detail(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<StockOpnameDetail, String> {
+    let _ = state.require_actor()?;
+    inventory::get_opname_detail(&state.db, &id).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_opname(
+    state: State<'_, DesktopState>,
+    req: CreateOpnameRequest,
+) -> Result<StockOpnameDetail, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    inventory::create_opname(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn upsert_opname_count(
+    state: State<'_, DesktopState>,
+    opname_id: String,
+    req: UpsertOpnameCountRequest,
+) -> Result<StockOpnameDetail, String> {
+    let actor = state.require_actor()?;
+    inventory::upsert_opname_count(&state.db, &actor, &opname_id, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn finalize_opname(
+    state: State<'_, DesktopState>,
+    opname_id: String,
+) -> Result<StockOpnameDetail, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    inventory::finalize_opname(&state.db, &actor, &opname_id).map_err(err_str)
+}
+
+#[tauri::command]
+fn cancel_opname(
+    state: State<'_, DesktopState>,
+    opname_id: String,
+) -> Result<StockOpnameDetail, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let _ = inventory::cancel_opname(&state.db, &actor, &opname_id).map_err(err_str)?;
+    inventory::get_opname_detail(&state.db, &opname_id).map_err(err_str)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_debt_payments(
+    state: State<'_, DesktopState>,
+    party_type: Option<String>,
+    party_id: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+) -> Result<PagedResult<DebtPayment>, String> {
+    let _ = state.require_actor()?;
+    inventory::list_debt_payments(
+        &state.db,
+        party_type.as_deref(),
+        party_id.as_deref(),
+        page.unwrap_or(1),
+        page_size.unwrap_or(25),
+    )
+    .map_err(err_str)
+}
+
+#[tauri::command]
+fn create_debt_payment(
+    state: State<'_, DesktopState>,
+    req: CreateDebtPaymentRequest,
+) -> Result<DebtPayment, String> {
+    let actor = state.require_actor()?;
+    inventory::create_debt_payment(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_cash_entries(
+    state: State<'_, DesktopState>,
+    filter: Option<CashEntryFilter>,
+) -> Result<PagedResult<CashEntry>, String> {
+    let _ = state.require_actor()?;
+    inventory::list_cash_entries(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_cash_entry(
+    state: State<'_, DesktopState>,
+    req: CreateCashEntryRequest,
+) -> Result<CashEntry, String> {
+    let actor = state.require_actor()?;
+    inventory::create_cash_entry(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn delete_cash_entry(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    inventory::delete_cash_entry(&state.db, &actor, &id).map_err(err_str)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+// ---------------------------------------------------------------------------
+// Reports, Excel Commit, Native Raw ESC/POS Printer, Backups
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn dashboard_summary(
+    state: State<'_, DesktopState>,
+    filter: Option<ReportFilter>,
+) -> Result<DashboardSummary, String> {
+    let _ = state.require_actor()?;
+    reports::dashboard_summary(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+}
+
+#[tauri::command]
+fn profit_loss_report(
+    state: State<'_, DesktopState>,
+    filter: Option<ReportFilter>,
+) -> Result<ProfitLossReport, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    reports::profit_loss_report(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+}
+
+#[tauri::command]
+fn sales_summary_report(
+    state: State<'_, DesktopState>,
+    filter: Option<ReportFilter>,
+) -> Result<SalesSummaryReport, String> {
+    let _ = state.require_actor()?;
+    reports::sales_summary_report(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+}
+
+#[tauri::command]
+fn inventory_valuation_report(
+    state: State<'_, DesktopState>,
+) -> Result<InventoryValuationReport, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    reports::inventory_valuation_report(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn debt_summary_report(state: State<'_, DesktopState>) -> Result<DebtSummaryReport, String> {
+    let _ = state.require_actor()?;
+    reports::debt_summary_report(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn commit_import(
+    state: State<'_, DesktopState>,
+    req: ImportCommitRequest,
+) -> Result<ImportCommitResult, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    excel::commit_import(&state.db, &actor, req).map_err(err_str)
+}
+
+#[tauri::command]
+fn print_sale_escpos(
+    state: State<'_, DesktopState>,
+    sale_id: String,
+    open_drawer: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    let store_profile = store::get_store_profile(&state.db).map_err(err_str)?;
+    let detail = sales::get_sale_detail(&state.db, &sale_id).map_err(err_str)?;
+    let mut cfg = ReceiptConfig::from(&store_profile);
+    if let Some(open) = open_drawer {
+        cfg.open_cash_drawer = open;
+    }
+    let bytes = printer::build_escpos_receipt(
+        &store_profile,
+        &detail.sale,
+        &detail.items,
+        &detail.payments,
+        &cfg,
+    );
+    let result = printer_win::send_raw_escpos(
+        &store_profile.printer_name,
+        &format!("Struk {}", detail.sale.invoice_no),
+        &bytes,
+    )?;
+    Ok(serde_json::json!({
+        "ok": result.sent,
+        "bytes_len": bytes.len(),
+        "printer_name": result.printer_name,
+        "message": result.message,
+    }))
+}
+
+#[tauri::command]
+fn get_storage_stats(state: State<'_, DesktopState>) -> Result<StorageStats, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    state.db.storage_stats().map_err(err_str)
+}
+
+#[tauri::command]
+fn list_backups(state: State<'_, DesktopState>) -> Result<Vec<BackupInfo>, String> {
+    let _ = state.require_role(&[UserRole::Owner])?;
+    backup::list_backups(state.db.data_dir()).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_backup(
+    state: State<'_, DesktopState>,
+    note: Option<String>,
+) -> Result<BackupInfo, String> {
+    let _ = state.require_role(&[UserRole::Owner])?;
+    backup::create_backup(
+        &state.db,
+        None,
+        note.as_deref().unwrap_or("Backup manual"),
+        false,
+    )
+    .map_err(err_str)
+}
+
+#[tauri::command]
+fn verify_backup(
+    state: State<'_, DesktopState>,
+    file_name: String,
+) -> Result<BackupManifest, String> {
+    let _ = state.require_role(&[UserRole::Owner])?;
+    if !tokoloka_server::state::is_valid_safe_filename(&file_name) {
+        return Err("Nama berkas backup tidak valid.".to_string());
+    }
+    let path = state.db.backups_dir().join(file_name);
+    backup::verify_backup(&path).map_err(err_str)
+}
+
+#[tauri::command]
+fn restore_backup(
+    state: State<'_, DesktopState>,
+    file_name: String,
+) -> Result<BackupManifest, String> {
+    let _ = state.require_role(&[UserRole::Owner])?;
+    if !tokoloka_server::state::is_valid_safe_filename(&file_name) {
+        return Err("Nama berkas backup tidak valid.".to_string());
+    }
+    let path = state.db.backups_dir().join(file_name);
+    backup::restore_backup(&state.db, &path).map_err(err_str)
+}
+
+// ---------------------------------------------------------------------------
+// Local WiFi Companion Manager commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn wifi_status(state: State<'_, DesktopState>) -> Result<WifiServerStatus, String> {
+    let _ = state.require_actor()?;
+    state.wifi.status().map_err(err_str)
+}
+
+#[tauri::command]
+async fn wifi_start(
+    state: State<'_, DesktopState>,
+    port: Option<u16>,
+) -> Result<WifiServerStatus, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let target_port = port.unwrap_or_else(|| state.wifi.state().runtime_info().port);
+    state.wifi.start(target_port).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn wifi_stop(state: State<'_, DesktopState>) -> Result<WifiServerStatus, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    state.wifi.stop().await.map_err(err_str)
+}
+
+#[derive(Debug, Deserialize)]
+struct WifiPairingReq {
+    #[serde(default = "default_cashier")]
+    role: UserRole,
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+    #[serde(default)]
+    selected_ip: Option<String>,
+}
+
+fn default_cashier() -> UserRole {
+    UserRole::Cashier
+}
+
+#[tauri::command]
+fn wifi_create_pairing(
+    state: State<'_, DesktopState>,
+    req: WifiPairingReq,
+) -> Result<PairingCodeResponse, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    state
+        .wifi
+        .create_pairing_code(
+            &actor,
+            req.role,
+            req.permissions,
+            req.ttl_secs,
+            req.selected_ip.as_deref(),
+        )
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn wifi_list_devices(state: State<'_, DesktopState>) -> Result<Vec<PairedDevice>, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    state.wifi.list_devices().map_err(err_str)
+}
+
+#[tauri::command]
+fn wifi_revoke_device(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    state.wifi.revoke_device(&actor, &id).map_err(err_str)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+fn resolve_bundled_web_dist() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("web-dist"));
+            candidates.push(exe_dir.join("resources").join("web-dist"));
+            candidates.push(exe_dir.join("web").join("dist"));
+        }
+    }
+    candidates.push(PathBuf::from("web-dist"));
+    candidates.push(PathBuf::from("web/dist"));
+    candidates.push(PathBuf::from("../web/dist"));
+    candidates
+        .into_iter()
+        .find(|p| p.join("index.html").exists())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("tokoloka=info,tokoloka_server=info")),
+        )
+        .try_init();
+
+    // Database::open_default() otomatis mendeteksi `portable.flag` di samping `.exe` (Mode Portable ./data/)
+    // atau menggunakan %APPDATA%\TokoLoka\ pada instalasi standar Windows!
+    let db = Database::open_default().expect("Gagal membuka database TokoLoka");
+
+    // Rotasi backup otomatis harian jika diaktifkan.
+    if let Ok(profile) = store::get_store_profile(&db) {
+        if profile.auto_backup_enabled {
+            let keep = profile.auto_backup_keep.clamp(3, 90) as usize;
+            let _ = backup::auto_backup_rotate(&db, keep);
+        }
+    }
+
+    let wifi = WifiServerManager::new(db.clone(), resolve_bundled_web_dist(), "0.0.0.0", 8787)
+        .expect("Gagal menyiapkan server WiFi lokal TokoLoka");
+
+    // Jalankan server HTTP/WS lokal di port 8787 secara otomatis agar upload media,
+    // Excel import/export, pratinjau cetak, dan scanner HP WiFi siap langsung di dalam `.exe`.
+    let wifi_boot = wifi.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = wifi_boot.start(8787).await {
+            tracing::warn!("Server WiFi lokal tidak bisa langsung dibuka di port 8787: {err}");
+        }
+    });
+
+    let app_state = DesktopState {
+        db,
+        wifi,
+        current_actor: Arc::new(RwLock::new(None)),
+    };
+
+    tauri::Builder::default()
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            health_check,
+            onboarding_status,
+            complete_onboarding,
+            login_password,
+            login_pin,
+            logout,
+            get_current_user,
+            verify_supervisor_pin,
+            seed_demo_data,
+            get_store_profile,
+            update_store_profile,
+            list_users,
+            get_user,
+            create_user,
+            update_user,
+            list_audit_logs,
+            list_categories,
+            create_category,
+            update_category,
+            delete_category,
+            list_suppliers,
+            get_supplier,
+            create_supplier,
+            update_supplier,
+            list_customers,
+            get_customer,
+            create_customer,
+            update_customer,
+            list_products,
+            get_product_detail,
+            lookup_by_barcode,
+            create_product,
+            update_product,
+            delete_product,
+            generate_sku,
+            generate_ean13,
+            get_active_shift,
+            list_shifts,
+            open_shift,
+            close_shift,
+            list_sales,
+            get_sale_detail,
+            checkout,
+            hold_sale,
+            list_held_sales,
+            delete_held_sale,
+            void_sale,
+            create_sale_return,
+            list_sale_returns,
+            list_purchases,
+            get_purchase_detail,
+            create_purchase,
+            list_stock_movements,
+            adjust_stock,
+            list_opnames,
+            get_opname_detail,
+            create_opname,
+            upsert_opname_count,
+            finalize_opname,
+            cancel_opname,
+            list_debt_payments,
+            create_debt_payment,
+            list_cash_entries,
+            create_cash_entry,
+            delete_cash_entry,
+            dashboard_summary,
+            profit_loss_report,
+            sales_summary_report,
+            inventory_valuation_report,
+            debt_summary_report,
+            commit_import,
+            print_sale_escpos,
+            get_storage_stats,
+            list_backups,
+            create_backup,
+            verify_backup,
+            restore_backup,
+            wifi_status,
+            wifi_start,
+            wifi_stop,
+            wifi_create_pairing,
+            wifi_list_devices,
+            wifi_revoke_device,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Gagal menjalankan aplikasi desktop TokoLoka");
+}
