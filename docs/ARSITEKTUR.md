@@ -13,7 +13,7 @@ TokoLoka/
 ├── Cargo.toml                     # Workspace Rust (default-members: core & server)
 ├── crates/
 │   ├── tokoloka-core/             # Engine bisnis murni (bebas GUI / bebas WebKitGTK)
-│   │   ├── migrations/            # 001_init.sql, 002_fts_and_indexes.sql, 003_wifi_and_extensions.sql
+│   │   ├── migrations/            # 001_init.sql .. 004_rnd_phase2.sql (skema v4)
 │   │   └── src/                   # db, auth, store, products, sales, inventory, reports,
 │   │                              # excel, media, printer, backup, models, error
 │   └── tokoloka-server/           # Server LAN Axum (REST /api/* + WebSocket /ws + static SPA)
@@ -153,5 +153,17 @@ sequenceDiagram
 
 - **`excel.rs`** — `rust_xlsxwriter` untuk template & export bergaya (frozen pane, format `#,##0`, rumus `SUM`) + `calamine` untuk preview/import `.xlsx/.xls/.ods` serta fallback `.csv`.
 - **`media.rs`** — Validasi *magic bytes* (JPEG/PNG/WebP/GIF/BMP, batas 10 MB), resize 600×600 & 240×240, encode WebP, penyimpanan *content-addressed* berbasis SHA-256.
-- **`printer.rs`** — Generator byte mentah ESC/POS (58mm 32 kolom / 80mm 48 kolom, potong parsial, tendang laci kasir), HTML cetak thermal/A4 (*terbilang* Rupiah), dan grid label barcode SVG (EAN-13 / Code128).
-- **`backup.rs`** — Live snapshot `VACUUM INTO` tanpa memblokir transaksi aktif, rotasi harian 14 arsip, verifikasi SHA-256 & `integrity_check`.
+- **`printer.rs`** — Generator byte mentah ESC/POS (58mm 32 kolom / 80mm 48 kolom, potong parsial, tendang laci kasir, halaman tes thermal), HTML cetak thermal/A4 (*terbilang* Rupiah), format teks WhatsApp (`format_whatsapp_receipt`, `format_whatsapp_debt_reminder`), payload QR `TOKO|INV|TGL|TOT`, dan grid label barcode SVG (EAN-13 / Code128).
+- **`backup.rs`** — Live snapshot `VACUUM INTO` tanpa memblokir transaksi aktif, indikator `backup_health` (peringatan jika > 24 jam), rotasi harian 14 arsip, verifikasi SHA-256 & `integrity_check`.
+
+---
+
+## 7. Fitur Lanjutan Fase 2 (`004_rnd_phase2.sql`, Skema v4)
+
+- **Layar Pembeli (*Customer Display*) Terisolasi:**
+  - Same-PC: `BroadcastChannel('tokoloka-display')` + `localStorage` snapshot (nol login, nol latency jaringan).
+  - Tablet/HP WiFi: endpoint `GET /api/wifi/display-info` menerbitkan `display_token` tersimpan di `app_kv` (`wifi_display_token`, diverifikasi SHA-256 konstan-waktu). Koneksi `/ws?token=<display_token>` berstatus `client_type: "display"` (*read-only* — **hanya** menerima event `display_cart_updated` dan mendapat `401` di semua endpoint `/api/*`).
+- **Produk Paket / Bundle (BOM Sederhana):** `product_bundles` memetakan komponen non-bundle; melarang *self-reference* & *nested bundle*. Saat checkout, HPP paket di-snapshot dari jumlah `buy_price_avg * qty` komponen dan stok komponen dipotong atomik (`SALE_BUNDLE`), lalu dikembalikan saat `void_sale` / retur (`restock=true`). `bundle_items[*].component_buy_price_avg` ikut disaring menjadi `0` untuk peran `CASHIER` & HP pairing.
+- **Poin Member (Loyalty):** `customers.points` + buku besar `point_transactions` + pengaturan `loyalty_enabled`, `loyalty_earn_per_rp`, `loyalty_point_value_rp`. Penukaran poin mengurangi dasar pajak sebelum checkout dan dibalik tepat saat `void_sale`.
+- **Pencarian Tahan Salah Ketik (*Fuzzy Fallback*):** Bila FTS5 mengembalikan `0` baris untuk kueri ≥ 3 karakter, `products::list_products` menjalankan scoring Damerau-Levenshtein (OSA) + subsequence terbatas (`LIMIT 5000`) dan menandai `PagedResult.fuzzy_matched = true`.
+- **Saran Restock PO & Optimizer Database:** `reports::reorder_suggestions` memakai `INDEXED BY idx_products_low_stock` untuk mengelompokkan barang menipis per suplier terakhir (termasuk ekspor `draft_po_tokoloka.xlsx`); `db::optimize_database` menjalankan `PRAGMA optimize`, `ANALYZE`, `wal_checkpoint(TRUNCATE)`, `VACUUM`, dan `integrity_check`.

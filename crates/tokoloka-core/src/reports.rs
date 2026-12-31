@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
+
 use chrono::{Duration, Local, NaiveDate};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::db::{today_ymd, Database};
 use crate::error::AppResult;
 use crate::models::{
     CategoryAmountRow, DailyRevenuePoint, DashboardSummary, DebtSummaryReport, DueDebtRow,
-    ExpiryAlertRow, InventoryValuationReport, LowStockAlertRow, ProfitLossReport, ReportFilter,
-    Sale, SalesSummaryReport, SlowMovingRow, TopProductRow,
+    ExpiryAlertRow, InventoryValuationReport, LowStockAlertRow, ProfitLossReport,
+    ReorderSuggestionItem, ReportFilter, Sale, SalesSummaryReport, SlowMovingRow,
+    SupplierReorderGroup, TopProductRow,
 };
 
 fn resolve_date_range(filter: &ReportFilter) -> (String, String) {
@@ -100,7 +103,7 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             |r| r.get(0),
         )?;
         let low_stock_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM products INDEXED BY idx_products_low_stock WHERE is_active = 1 AND stock_qty <= min_stock",
+            "SELECT COUNT(*) FROM products INDEXED BY idx_products_low_stock WHERE is_active = 1 AND stock_qty <= min_stock AND is_bundle = 0",
             [],
             |r| r.get(0),
         )?;
@@ -214,7 +217,7 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
         let mut ls_stmt = conn.prepare(
             "SELECT id, sku, name, base_unit, stock_qty, min_stock, rack_location
              FROM products INDEXED BY idx_products_low_stock
-             WHERE is_active = 1 AND stock_qty <= min_stock
+             WHERE is_active = 1 AND stock_qty <= min_stock AND is_bundle = 0
              ORDER BY (stock_qty - min_stock) ASC
              LIMIT 12",
         )?;
@@ -349,7 +352,7 @@ pub fn profit_loss_report(db: &Database, filter: &ReportFilter) -> AppResult<Pro
             "SELECT
                 COALESCE(SUM(subtotal), 0),
                 COALESCE(SUM(item_discount_total), 0),
-                COALESCE(SUM(cart_discount_amount), 0),
+                COALESCE(SUM(cart_discount_amount + points_discount_amount), 0),
                 COALESCE(SUM(returned_amount), 0),
                 COALESCE(SUM(tax_amount), 0),
                 COALESCE(SUM(hpp_total), 0),
@@ -504,6 +507,9 @@ pub fn sales_summary_report(db: &Database, filter: &ReportFilter) -> AppResult<S
                     debt_amount: row.get("debt_amount")?,
                     change_amount: row.get("change_amount")?,
                     returned_amount: row.get("returned_amount")?,
+                    points_earned: row.get("points_earned").unwrap_or(0),
+                    points_redeemed: row.get("points_redeemed").unwrap_or(0),
+                    points_discount_amount: row.get("points_discount_amount").unwrap_or(0),
                     due_date: row.get("due_date")?,
                     hold_label: row.get("hold_label")?,
                     notes: row.get("notes")?,
@@ -709,5 +715,114 @@ pub fn debt_summary_report(db: &Database) -> AppResult<DebtSummaryReport> {
             customer_rows,
             supplier_rows,
         })
+    })
+}
+
+/// Menghasilkan rekomendasi restock / draft PO cerdas dari produk stok menipis (non-bundle),
+/// dikelompokkan berdasarkan suplier pembelian terakhir.
+pub fn reorder_suggestions(db: &Database) -> AppResult<Vec<SupplierReorderGroup>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, sku, name, base_unit, stock_qty, min_stock, buy_price_last, buy_price_avg
+             FROM products INDEXED BY idx_products_low_stock
+             WHERE is_active = 1 AND stock_qty <= min_stock AND is_bundle = 0
+             ORDER BY (stock_qty - min_stock) ASC, name ASC",
+        )?;
+
+        struct LowProd {
+            id: String,
+            sku: String,
+            name: String,
+            base_unit: String,
+            stock_qty: f64,
+            min_stock: f64,
+            buy_last: i64,
+            buy_avg: i64,
+        }
+
+        let low_items = stmt
+            .query_map([], |r| {
+                Ok(LowProd {
+                    id: r.get(0)?,
+                    sku: r.get(1)?,
+                    name: r.get(2)?,
+                    base_unit: r.get(3)?,
+                    stock_qty: r.get(4)?,
+                    min_stock: r.get(5)?,
+                    buy_last: r.get(6)?,
+                    buy_avg: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut groups_map: BTreeMap<Option<String>, SupplierReorderGroup> = BTreeMap::new();
+        let mut last_sup_stmt = conn.prepare(
+            "SELECT pu.supplier_id, COALESCE(s.name, pu.supplier_name), COALESCE(s.phone, '')
+             FROM purchase_items pi
+             JOIN purchases pu ON pu.id = pi.purchase_id
+             LEFT JOIN suppliers s ON s.id = pu.supplier_id
+             WHERE pi.product_id = ?1
+               AND pu.status = 'RECEIVED'
+               AND pu.supplier_id IS NOT NULL
+             ORDER BY pu.created_at DESC
+             LIMIT 1",
+        )?;
+
+        for p in low_items {
+            let sup_match: Option<(String, String, String)> = last_sup_stmt
+                .query_row(params![p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+
+            let (sup_id, sup_name, sup_phone) = match sup_match {
+                Some((sid, sname, sphone)) => (Some(sid), sname, sphone),
+                None => (
+                    None,
+                    "Tanpa Suplier / Belum Ada Riwayat PO".to_string(),
+                    String::new(),
+                ),
+            };
+
+            let suggested_qty = ((p.min_stock * 2.0) - p.stock_qty).ceil().max(1.0);
+            let last_buy_price = if p.buy_last > 0 {
+                p.buy_last
+            } else {
+                p.buy_avg
+            };
+            let estimated_cost = (suggested_qty * last_buy_price as f64).round() as i64;
+
+            let entry = groups_map
+                .entry(sup_id.clone())
+                .or_insert_with(|| SupplierReorderGroup {
+                    supplier_id: sup_id,
+                    supplier_name: sup_name,
+                    supplier_phone: sup_phone,
+                    items: Vec::new(),
+                    total_items: 0,
+                    total_estimated_cost: 0,
+                });
+            entry.items.push(ReorderSuggestionItem {
+                product_id: p.id,
+                sku: p.sku,
+                name: p.name,
+                base_unit: p.base_unit,
+                stock_qty: p.stock_qty,
+                min_stock: p.min_stock,
+                suggested_qty,
+                last_buy_price,
+                estimated_cost,
+            });
+            entry.total_items += 1;
+            entry.total_estimated_cost += estimated_cost;
+        }
+
+        let mut groups: Vec<SupplierReorderGroup> = groups_map.into_values().collect();
+        groups.sort_by(|a, b| {
+            a.supplier_id
+                .is_none()
+                .cmp(&b.supplier_id.is_none())
+                .then_with(|| b.total_estimated_cost.cmp(&a.total_estimated_cost))
+        });
+
+        Ok(groups)
     })
 }

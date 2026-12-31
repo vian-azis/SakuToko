@@ -6,18 +6,24 @@ import {
   Banknote,
   Boxes,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCheck,
+  Download,
   Eye,
+  MessageCircle,
   Plus,
   ScanLine,
   ScrollText,
   Smartphone,
+  Sparkles,
   Trash2,
   Truck,
   XCircle,
 } from 'lucide-react';
-import { ApiError, api, useRealtimeEvents } from '../lib/api';
+import { ApiError, api, downloadBlob, useRealtimeEvents } from '../lib/api';
 import {
+  buildWaShareUrl,
   formatDateIndo,
   formatDateTimeIndo,
   formatNumber,
@@ -52,6 +58,7 @@ import type {
   PurchaseItemInput,
   RealtimeEvent,
   StockOpname,
+  SupplierReorderGroup,
 } from '../types';
 
 type InvTab = 'purchases' | 'ledger' | 'opname' | 'cash';
@@ -81,6 +88,8 @@ function movementBadge(type: string): { label: string; tone: 'success' | 'danger
       return { label: 'Stok Awal', tone: 'info' };
     case 'SALE':
       return { label: 'Penjualan', tone: 'danger' };
+    case 'SALE_BUNDLE':
+      return { label: 'Paket Terjual', tone: 'danger' };
     case 'SALE_VOID':
       return { label: 'Batal Jual (Void)', tone: 'success' };
     case 'SALE_RETURN':
@@ -148,6 +157,8 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
   const [purRows, setPurRows] = useState<PurchaseDraftRow[]>([]);
   const [purPickProductId, setPurPickProductId] = useState('');
   const [purSaving, setPurSaving] = useState(false);
+  const [reorderOpen, setReorderOpen] = useState(true);
+  const [poExporting, setPoExporting] = useState(false);
 
   // ===== LEDGER STATE =====
   const [ledProductId, setLedProductId] = useState('');
@@ -221,6 +232,71 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       }),
     enabled: tab === 'purchases' && canManage,
   });
+
+  const reorderQuery = useQuery({
+    queryKey: ['reorder-suggestions'],
+    queryFn: () => api.reports.reorderSuggestions(),
+    enabled: tab === 'purchases' && canManage,
+  });
+
+  const handleExportReorderPo = async () => {
+    setPoExporting(true);
+    try {
+      const blob = await api.excel.exportReorderPo();
+      downloadBlob(blob, `draft_po_tokoloka_${toIsoDateInput()}.xlsx`);
+      addToast({ title: 'Draft PO Excel diunduh!', description: 'Siap dikirim ke suplier.', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal export Draft PO',
+        description: err instanceof ApiError ? err.message : undefined,
+        tone: 'error',
+      });
+    } finally {
+      setPoExporting(false);
+    }
+  };
+
+  const handleLoadSuggestionToPurchase = (group: SupplierReorderGroup) => {
+    setPurFormSupId(group.supplier_id ?? '');
+    setPurHppMethod(store?.hpp_method ?? 'AVERAGE');
+    setPurRows(
+      group.items.map((it, idx) => ({
+        rowId: `po-${it.product_id}-${idx}-${Date.now()}`,
+        product_id: it.product_id,
+        product_name: it.name,
+        base_unit: it.base_unit,
+        unit_name: it.base_unit,
+        conversion_factor: 1,
+        unit_options: [{ unit_name: it.base_unit, factor: 1 }],
+        qty: it.suggested_qty,
+        unit_cost: it.last_buy_price,
+        expired_date: '',
+      })),
+    );
+    setPurNotes(`Draft PO otomatis (${group.items.length} item menipis)`);
+    setCreatePurOpen(true);
+    addToast({
+      title: `Dimuat dari saran restock`,
+      description: `${group.items.length} barang untuk ${group.supplier_name}.`,
+      tone: 'info',
+    });
+  };
+
+  const buildSupplierPoWaText = (group: SupplierReorderGroup): string => {
+    const lines = [
+      `Halo ${group.supplier_name},`,
+      `Kami dari *${store?.name || 'TokoLoka'}* ingin memesan barang berikut:`,
+      '',
+      ...group.items.map(
+        (it, i) =>
+          `${i + 1}. ${it.name} (${it.sku}) — *${formatNumber(it.suggested_qty)} ${it.base_unit}*`,
+      ),
+      '',
+      `Estimasi total: ${formatRupiah(group.total_estimated_cost)}`,
+      'Mohon konfirmasi ketersediaan & jadwal pengiriman. Terima kasih!',
+    ];
+    return lines.join('\n');
+  };
 
   const purchaseDetailQuery = useQuery({
     queryKey: ['purchase-detail', purDetailId],
@@ -414,6 +490,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         tone: 'success',
       });
       void queryClient.invalidateQueries({ queryKey: ['purchases'] });
+      void queryClient.invalidateQueries({ queryKey: ['reorder-suggestions'] });
       void queryClient.invalidateQueries({ queryKey: ['stock-movements'] });
       void queryClient.invalidateQueries({ queryKey: ['products'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
@@ -697,6 +774,122 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       {/* ===== TAB 1: PEMBELIAN / RESTOCK ===== */}
       {tab === 'purchases' && canManage && (
         <div className="space-y-3">
+          {/* Smart Reorder PO Suggestions Card */}
+          <Card padding="sm" className="border-[var(--brand)]/30 bg-[var(--brand-soft)]/25 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setReorderOpen((v) => !v)}
+                className="flex items-center gap-2 text-left cursor-pointer"
+              >
+                <Sparkles className="h-4.5 w-4.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                <div>
+                  <span className="text-sm font-extrabold text-[var(--ink)]">
+                    Saran Restock Otomatis (Draft PO)
+                  </span>
+                  <span className="ml-2 inline-flex items-center rounded-full bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--brand)] tabular-nums">
+                    {(reorderQuery.data ?? []).reduce((s, g) => s + g.total_items, 0)} item menipis
+                  </span>
+                </div>
+                {reorderOpen ? (
+                  <ChevronUp className="h-4 w-4 text-[var(--ink-muted)]" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-[var(--ink-muted)]" aria-hidden="true" />
+                )}
+              </button>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={poExporting}
+                  disabled={(reorderQuery.data ?? []).length === 0}
+                  leftIcon={<Download className="h-3.5 w-3.5" />}
+                  onClick={() => void handleExportReorderPo()}
+                >
+                  Export Draft PO (.xlsx)
+                </Button>
+              </div>
+            </div>
+
+            {reorderOpen && (
+              reorderQuery.isLoading ? (
+                <div className="py-4 flex justify-center">
+                  <Spinner size="sm" label="Menganalisis stok menipis..." />
+                </div>
+              ) : (reorderQuery.data ?? []).length === 0 ? (
+                <p className="text-xs text-[var(--ink-muted)] pb-1">
+                  Semua stok produk aman di atas batas minimum! Tidak ada saran restock saat ini.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                  {(reorderQuery.data ?? []).map((group) => (
+                    <div
+                      key={group.supplier_id ?? group.supplier_name}
+                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-extrabold text-[var(--ink)] truncate">
+                            {group.supplier_name}
+                          </p>
+                          <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                            {group.total_items} item · Est.{' '}
+                            <strong className="text-[var(--brand)]">
+                              {formatRupiah(group.total_estimated_cost)}
+                            </strong>
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
+                            onClick={() => {
+                              const url = buildWaShareUrl(
+                                group.supplier_phone,
+                                buildSupplierPoWaText(group),
+                              );
+                              window.open(url, '_blank', 'noopener,noreferrer');
+                            }}
+                          >
+                            Pesan WA
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={() => handleLoadSuggestionToPurchase(group)}
+                          >
+                            Muat ke Form Pembelian
+                          </Button>
+                        </div>
+                      </div>
+                      <div className="max-h-72 overflow-y-auto divide-y divide-[var(--border)] text-xs border-t border-[var(--border)] pt-1">
+                        {group.items.map((it) => (
+                          <div key={it.product_id} className="py-1 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="font-semibold text-[var(--ink)] truncate block">{it.name}</span>
+                              <span className="text-[10px] text-[var(--ink-subtle)] tabular-nums">
+                                Sisa {formatNumber(it.stock_qty)} / Min {formatNumber(it.min_stock)} {it.base_unit}
+                              </span>
+                            </div>
+                            <div className="text-right shrink-0 tabular-nums">
+                              <span className="font-bold text-[var(--brand)]">
+                                +{formatNumber(it.suggested_qty)} {it.base_unit}
+                              </span>
+                              <span className="block text-[10px] text-[var(--ink-muted)]">
+                                {formatRupiah(it.estimated_cost)}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+          </Card>
+
           <Card padding="sm" className="flex flex-wrap items-end justify-between gap-3">
             <div className="flex flex-wrap items-end gap-2.5">
               <Select
@@ -879,6 +1072,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                 <option value="">Semua Jenis</option>
                 <option value="OPENING">Stok Awal</option>
                 <option value="SALE">Penjualan</option>
+                <option value="SALE_BUNDLE">Paket Terjual</option>
                 <option value="SALE_VOID">Void Penjualan</option>
                 <option value="SALE_RETURN">Retur Penjualan</option>
                 <option value="PURCHASE">Pembelian / Restock</option>

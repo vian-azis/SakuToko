@@ -12,7 +12,7 @@ use tokoloka_core::db::now_iso;
 use tokoloka_core::models::AuthContext;
 use tokoloka_core::products;
 
-use crate::auth_mw::{resolve_auth_context, scrub_product_cost_if_needed};
+use crate::auth_mw::{resolve_auth_context, scrub_product_detail_cost_if_needed};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -31,6 +31,8 @@ struct WsIncoming {
     barcode: String,
     #[serde(default = "default_mode")]
     mode: String,
+    #[serde(default)]
+    snapshot: Option<serde_json::Value>,
 }
 
 fn default_mode() -> String {
@@ -43,15 +45,114 @@ pub async fn ws_handler(
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
     let token = q.token.unwrap_or_default();
-    if token.trim().is_empty() {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
         return Err(ApiError::unauthorized(
             "Token WebSocket wajib dikirim melalui parameter ?token=...",
         ));
     }
-    let caller = resolve_auth_context(&state, token.trim())?;
+
+    if state.is_valid_display_token(trimmed) {
+        return Ok(ws
+            .on_upgrade(move |socket| handle_display_socket(socket, state))
+            .into_response());
+    }
+
+    let caller = resolve_auth_context(&state, trimmed)?;
+    let display_only =
+        caller.device_id.is_some() && caller.permissions.iter().all(|p| p == "customer_display");
+    if display_only {
+        return Ok(ws
+            .on_upgrade(move |socket| handle_display_device_socket(socket, state, caller.device_id))
+            .into_response());
+    }
+
     Ok(ws
         .on_upgrade(move |socket| handle_socket(socket, state, caller))
         .into_response())
+}
+
+async fn handle_display_socket(socket: WebSocket, state: AppState) {
+    handle_display_device_socket(socket, state, None).await;
+}
+
+async fn handle_display_device_socket(
+    socket: WebSocket,
+    state: AppState,
+    device_id: Option<String>,
+) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut events_rx = state.events_tx.subscribe();
+    let mut revoked_rx = state.revoked_tx.subscribe();
+
+    state.connected_ws.fetch_add(1, Ordering::Relaxed);
+
+    let welcome = json!({
+        "event": "connected",
+        "client_type": "display",
+        "device_id": device_id,
+        "ts": now_iso(),
+    });
+    if let Ok(text) = serde_json::to_string(&welcome) {
+        let _ = sender.send(Message::Text(text.into())).await;
+    }
+
+    loop {
+        tokio::select! {
+            ev = events_rx.recv() => {
+                match ev {
+                    Ok(text) => {
+                        // Hanya kirim event display_cart_updated ke layar pembeli (bukan event internal/penjualan/perangkat).
+                        let is_display = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|s| s == "display_cart_updated"))
+                            .unwrap_or(false);
+                        if is_display && sender.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            rev = revoked_rx.recv() => {
+                if let (Ok(revoked_id), Some(ref my_id)) = (rev, &device_id) {
+                    if *my_id == revoked_id {
+                        let _ = sender.send(Message::Close(Some(CloseFrame {
+                            code: 4001,
+                            reason: "Akses perangkat telah dicabut".into(),
+                        }))).await;
+                        break;
+                    }
+                }
+            }
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(cmd) = serde_json::from_str::<WsIncoming>(&text) {
+                            let kind = if !cmd.action.is_empty() { cmd.action.as_str() } else { cmd.event.as_str() };
+                            if kind == "ping" {
+                                let pong = json!({ "event": "pong", "ts": now_iso() });
+                                if let Ok(s) = serde_json::to_string(&pong) {
+                                    let _ = sender.send(Message::Text(s.into())).await;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sender.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    state.connected_ws.fetch_sub(1, Ordering::Relaxed);
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) {
@@ -129,7 +230,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
                                     }
                                     let mut product_opt = products::lookup_by_barcode(&state.db, code).ok();
                                     if let Some(ref mut found) = product_opt {
-                                        scrub_product_cost_if_needed(&caller, &mut found.product.product);
+                                        scrub_product_detail_cost_if_needed(&caller, &mut found.product);
                                     }
                                     state.broadcast_event(
                                         "barcode_scanned",
@@ -141,6 +242,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
                                             "product": product_opt.as_ref().map(|f| &f.product),
                                             "matched_unit": product_opt.as_ref().and_then(|f| f.matched_unit.as_ref()),
                                         }),
+                                    );
+                                }
+                            } else if kind == "display_cart_updated" && caller.device_id.is_none() {
+                                if let Some(snapshot) = cmd.snapshot {
+                                    state.broadcast_event(
+                                        "display_cart_updated",
+                                        json!({ "snapshot": snapshot }),
                                     );
                                 }
                             } else if kind == "ping" {

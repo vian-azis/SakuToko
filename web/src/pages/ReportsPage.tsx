@@ -459,32 +459,32 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           />
         ) : profitLoss && (
           <div className="space-y-5">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
               <StatCard
                 label="Penjualan Bersih"
                 value={formatRupiah(profitLoss.net_sales)}
-                sublabel={`${formatNumber(profitLoss.transactions_count)} transaksi`}
+                sublabel={`${formatNumber(profitLoss.transactions_count)} nota`}
                 tone="info"
                 icon={<Receipt className="h-5 w-5" />}
               />
               <StatCard
                 label="Laba Kotor"
                 value={formatRupiah(profitLoss.gross_profit)}
-                sublabel={`Margin kotor ${profitLoss.gross_margin_percent.toFixed(1)}%`}
+                sublabel={`Margin ${profitLoss.gross_margin_percent.toFixed(1)}%`}
                 tone="brand"
                 icon={<TrendingUp className="h-5 w-5" />}
               />
               <StatCard
                 label="Biaya Operasional"
                 value={formatRupiah(profitLoss.operating_expenses)}
-                sublabel={`Pendapatan lain: ${formatRupiah(profitLoss.other_income)}`}
+                sublabel={`Lain-lain: ${formatRupiah(profitLoss.other_income)}`}
                 tone="warning"
                 icon={<FileText className="h-5 w-5" />}
               />
               <StatCard
                 label="Laba Bersih"
                 value={formatRupiah(profitLoss.net_profit)}
-                sublabel={`Margin bersih ${profitLoss.net_margin_percent.toFixed(1)}%`}
+                sublabel={`Margin ${profitLoss.net_margin_percent.toFixed(1)}%`}
                 tone={profitLoss.net_profit >= 0 ? 'success' : 'danger'}
                 icon={<TrendingUp className="h-5 w-5" />}
               />
@@ -662,7 +662,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
       {/* TAB 2: PENJUALAN */}
       {!loading && tab === 'sales' && salesSummary && (
         <div className="space-y-5">
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
             <StatCard
               label="Total Transaksi"
               value={formatNumber(salesSummary.transactions_count)}
@@ -1013,7 +1013,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
       {/* TAB 6: HUTANG & PIUTANG */}
       {!loading && tab === 'debts' && debts && (
         <div className="space-y-5">
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
             <StatCard label="Total Piutang Pelanggan" value={formatRupiah(debts.customer_debt_total)} tone="info" />
             <StatCard
               label="Piutang Jatuh Tempo"

@@ -9,6 +9,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  Monitor,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
@@ -367,6 +368,21 @@ export function AppShell({
               />
               {wsConnected ? 'Live' : 'Offline Siap'}
             </span>
+
+            {/* Customer Display button */}
+            <button
+              type="button"
+              onClick={() => {
+                const url = `${window.location.origin}${window.location.pathname}#/display`;
+                window.open(url, 'tokoloka-display', 'noopener,width=1024,height=720');
+              }}
+              aria-label="Buka Layar Pembeli"
+              title="Buka Layar Pembeli (monitor kedua / tab baru)"
+              className="hidden sm:inline-flex items-center gap-1.5 min-h-10 rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs font-semibold text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--brand)] hover:border-[var(--brand)]/40 transition-colors cursor-pointer"
+            >
+              <Monitor className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span className="hidden 2xl:inline">Layar Pembeli</span>
+            </button>
 
             {/* Keyboard shortcut button */}
             <button

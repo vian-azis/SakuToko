@@ -23,12 +23,18 @@ use tokoloka_core::models::{AuthContext, UserRole};
 type HmacSha256 = Hmac<Sha256>;
 
 const KV_HMAC_SECRET: &str = "wifi_hmac_secret";
+const KV_DISPLAY_TOKEN: &str = "wifi_display_token";
 const SESSION_TTL_SECS: i64 = 60 * 60 * 24; // 24 jam
 const PAIR_MAX_ATTEMPTS: usize = 10;
 const PAIR_WINDOW: Duration = Duration::from_secs(300);
 
-pub const ALLOWED_PERMISSIONS: &[&str] =
-    &["scanner_only", "stock_view", "stock_opname", "mobile_pos"];
+pub const ALLOWED_PERMISSIONS: &[&str] = &[
+    "scanner_only",
+    "stock_view",
+    "stock_opname",
+    "mobile_pos",
+    "customer_display",
+];
 
 #[derive(Debug, Clone)]
 pub struct SessionEntry {
@@ -212,6 +218,35 @@ impl AppState {
 
     pub fn connected_ws_count(&self) -> usize {
         self.connected_ws.load(Ordering::Relaxed)
+    }
+
+    pub fn get_or_create_display_token(&self) -> AppResult<String> {
+        if let Some(existing) = self.db.get_kv(KV_DISPLAY_TOKEN)? {
+            let trimmed = existing.trim();
+            if trimmed.len() >= 32 {
+                return Ok(trimmed.to_string());
+            }
+        }
+        let token = generate_bearer_token("dsp");
+        self.db.set_kv(KV_DISPLAY_TOKEN, &token)?;
+        Ok(token)
+    }
+
+    pub fn is_valid_display_token(&self, candidate: &str) -> bool {
+        let Ok(Some(stored)) = self.db.get_kv(KV_DISPLAY_TOKEN) else {
+            return false;
+        };
+        if stored.is_empty() || candidate.is_empty() {
+            return false;
+        }
+        // Bandingkan SHA-256 hash agar waktu perbandingan konstan pada panjang tetap.
+        let a = sha256_hex(stored.trim());
+        let b = sha256_hex(candidate.trim());
+        a.as_bytes()
+            .iter()
+            .zip(b.as_bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
     }
 }
 

@@ -14,7 +14,8 @@ use crate::db::{
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AuthContext, DuplicateStrategy, ExportKind, ImportCommitRequest, ImportCommitResult,
-    ImportKind, ImportPreview, ImportPreviewRow, ImportRowError, ReportFilter, TemplateKind,
+    ImportKind, ImportPreview, ImportPreviewRow, ImportRowError, ReportFilter, StoreProfile,
+    SupplierReorderGroup, TemplateKind,
 };
 
 const MAX_IMPORT_BYTES: usize = 25 * 1024 * 1024;
@@ -3432,6 +3433,297 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
 }
 
 // ---------------------------------------------------------------------------
+// 6. Smart Reorder Draft PO Export (supplier-grouped)
+// ---------------------------------------------------------------------------
+
+fn sanitize_sheet_name(raw: &str, used: &mut HashSet<String>) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | '?' | '*' | '[' | ']' | ':' => ' ',
+            c if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let base = if cleaned.is_empty() {
+        "Suplier".to_string()
+    } else {
+        cleaned
+    };
+
+    let trunc = |s: &str, max_chars: usize| -> String { s.chars().take(max_chars).collect() };
+    let mut candidate = trunc(&base, 31);
+    let mut n = 2usize;
+    while !used.insert(candidate.to_lowercase()) {
+        let suffix = format!(" ({n})");
+        let keep = 31usize.saturating_sub(suffix.chars().count());
+        candidate = format!("{}{suffix}", trunc(&base, keep));
+        n += 1;
+    }
+    candidate
+}
+
+/// Menghasilkan berkas `.xlsx` Draft Purchase Order per suplier untuk langsung dikirim lewat WhatsApp/email.
+pub fn export_reorder_po_excel(
+    store: &StoreProfile,
+    groups: &[SupplierReorderGroup],
+) -> AppResult<Vec<u8>> {
+    let mut wb = Workbook::new();
+    let styles = ExcelStyles::new();
+    let today = today_ymd();
+    let mut used_names = HashSet::new();
+    used_names.insert("ringkasan po".to_string());
+
+    // Sheet 1: Ringkasan PO
+    {
+        let ws = wb.add_worksheet();
+        ws.set_name("Ringkasan PO").map_err(map_xlsx_err)?;
+        ws.write_string_with_format(
+            0,
+            0,
+            format!(
+                "Draft Purchase Order (Saran Restock) — {}",
+                store.name.trim()
+            ),
+            &styles.title,
+        )
+        .map_err(map_xlsx_err)?;
+        ws.write_string_with_format(
+            1,
+            0,
+            format!("Tanggal Dibuat: {today} • Total Suplier: {}", groups.len()),
+            &styles.subtitle,
+        )
+        .map_err(map_xlsx_err)?;
+
+        let headers = [
+            ("No", 6.0),
+            ("Suplier", 30.0),
+            ("Telepon / WA", 18.0),
+            ("Jumlah SKU", 14.0),
+            ("Estimasi Total (Rp)", 20.0),
+            ("Sheet Detail", 24.0),
+        ];
+        ws.set_row_height(3, 26).map_err(map_xlsx_err)?;
+        for (idx, (label, width)) in headers.iter().enumerate() {
+            ws.write_string_with_format(3, idx as u16, *label, &styles.header)
+                .map_err(map_xlsx_err)?;
+            ws.set_column_width(idx as u16, *width)
+                .map_err(map_xlsx_err)?;
+        }
+        ws.set_freeze_panes(4, 0).map_err(map_xlsx_err)?;
+
+        if groups.is_empty() {
+            ws.write_string_with_format(
+                4,
+                0,
+                "Tidak ada barang di bawah stok minimum saat ini.",
+                &styles.subtitle,
+            )
+            .map_err(map_xlsx_err)?;
+            ws.merge_range(
+                4,
+                0,
+                4,
+                5,
+                "Tidak ada barang di bawah stok minimum saat ini.",
+                &styles.subtitle,
+            )
+            .map_err(map_xlsx_err)?;
+        } else {
+            let mut sheet_names = Vec::with_capacity(groups.len());
+            for g in groups {
+                sheet_names.push(sanitize_sheet_name(&g.supplier_name, &mut used_names));
+            }
+            for (i, (g, sname)) in groups.iter().zip(sheet_names.iter()).enumerate() {
+                let r = (4 + i) as u32;
+                let alt = i % 2 == 1;
+                let tf = if alt { &styles.text_alt } else { &styles.text };
+                let mf = if alt {
+                    &styles.money_alt
+                } else {
+                    &styles.money
+                };
+                let qf = if alt { &styles.qty_alt } else { &styles.qty };
+                ws.write_number_with_format(r, 0, (i + 1) as f64, &styles.text_center)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 1, &g.supplier_name, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 2, &g.supplier_phone, tf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 3, g.total_items as f64, qf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_number_with_format(r, 4, g.total_estimated_cost as f64, mf)
+                    .map_err(map_xlsx_err)?;
+                ws.write_string_with_format(r, 5, sname, tf)
+                    .map_err(map_xlsx_err)?;
+            }
+            let total_row = (4 + groups.len()) as u32;
+            ws.set_row_height(total_row, 24).map_err(map_xlsx_err)?;
+            ws.write_string_with_format(total_row, 0, "", &styles.total_label)
+                .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(total_row, 1, "GRAND TOTAL", &styles.total_label)
+                .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(total_row, 2, "", &styles.total_label)
+                .map_err(map_xlsx_err)?;
+            ws.write_formula_with_format(
+                total_row,
+                3,
+                Formula::new(format!("=SUM(D5:D{total_row})")),
+                &styles.total_qty,
+            )
+            .map_err(map_xlsx_err)?;
+            ws.write_formula_with_format(
+                total_row,
+                4,
+                Formula::new(format!("=SUM(E5:E{total_row})")),
+                &styles.total_money,
+            )
+            .map_err(map_xlsx_err)?;
+            ws.write_string_with_format(total_row, 5, "", &styles.total_label)
+                .map_err(map_xlsx_err)?;
+
+            // Buat 1 sheet Draft PO per suplier
+            for (g, sname) in groups.iter().zip(sheet_names.iter()) {
+                let sws = wb.add_worksheet();
+                sws.set_name(sname).map_err(map_xlsx_err)?;
+                sws.write_string_with_format(
+                    0,
+                    0,
+                    format!("DRAFT PURCHASE ORDER — {}", g.supplier_name),
+                    &styles.title,
+                )
+                .map_err(map_xlsx_err)?;
+                sws.write_string_with_format(
+                    1,
+                    0,
+                    format!(
+                        "Dari: {} • Telp: {} • Kepada: {} ({}) • Tanggal: {today}",
+                        store.name.trim(),
+                        if store.phone.trim().is_empty() {
+                            "-"
+                        } else {
+                            store.phone.trim()
+                        },
+                        g.supplier_name,
+                        if g.supplier_phone.trim().is_empty() {
+                            "-"
+                        } else {
+                            g.supplier_phone.trim()
+                        }
+                    ),
+                    &styles.subtitle,
+                )
+                .map_err(map_xlsx_err)?;
+
+                let cols = [
+                    ("No", 6.0),
+                    ("SKU", 16.0),
+                    ("Nama Barang", 32.0),
+                    ("Satuan", 10.0),
+                    ("Stok Saat Ini", 13.0),
+                    ("Stok Min", 11.0),
+                    ("Qty Order", 12.0),
+                    ("Est. Harga Beli", 16.0),
+                    ("Est. Subtotal", 18.0),
+                    ("Catatan", 22.0),
+                ];
+                sws.set_row_height(3, 26).map_err(map_xlsx_err)?;
+                for (idx, (label, width)) in cols.iter().enumerate() {
+                    sws.write_string_with_format(3, idx as u16, *label, &styles.header)
+                        .map_err(map_xlsx_err)?;
+                    sws.set_column_width(idx as u16, *width)
+                        .map_err(map_xlsx_err)?;
+                }
+                sws.set_freeze_panes(4, 0).map_err(map_xlsx_err)?;
+
+                for (idx, item) in g.items.iter().enumerate() {
+                    let r = (4 + idx) as u32;
+                    let excel_r = r + 1;
+                    let alt = idx % 2 == 1;
+                    let tf = if alt { &styles.text_alt } else { &styles.text };
+                    let mf = if alt {
+                        &styles.money_alt
+                    } else {
+                        &styles.money
+                    };
+                    let qf = if alt { &styles.qty_alt } else { &styles.qty };
+                    sws.write_number_with_format(r, 0, (idx + 1) as f64, &styles.text_center)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_string_with_format(r, 1, &item.sku, tf)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_string_with_format(r, 2, &item.name, tf)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_string_with_format(r, 3, &item.base_unit, tf)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_number_with_format(r, 4, item.stock_qty, qf)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_number_with_format(r, 5, item.min_stock, qf)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_number_with_format(r, 6, item.suggested_qty, qf)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_number_with_format(r, 7, item.last_buy_price as f64, mf)
+                        .map_err(map_xlsx_err)?;
+                    sws.write_formula_with_format(
+                        r,
+                        8,
+                        Formula::new(format!("=G{excel_r}*H{excel_r}")),
+                        mf,
+                    )
+                    .map_err(map_xlsx_err)?;
+                    sws.write_string_with_format(r, 9, "", tf)
+                        .map_err(map_xlsx_err)?;
+                }
+
+                let trow = (4 + g.items.len()) as u32;
+                sws.set_row_height(trow, 24).map_err(map_xlsx_err)?;
+                for c in 0..10u16 {
+                    if c == 5 {
+                        sws.write_string_with_format(trow, c, "TOTAL", &styles.total_label)
+                            .map_err(map_xlsx_err)?;
+                    } else if c == 6 && !g.items.is_empty() {
+                        sws.write_formula_with_format(
+                            trow,
+                            c,
+                            Formula::new(format!("=SUM(G5:G{trow})")),
+                            &styles.total_qty,
+                        )
+                        .map_err(map_xlsx_err)?;
+                    } else if c == 8 && !g.items.is_empty() {
+                        sws.write_formula_with_format(
+                            trow,
+                            c,
+                            Formula::new(format!("=SUM(I5:I{trow})")),
+                            &styles.total_money,
+                        )
+                        .map_err(map_xlsx_err)?;
+                    } else {
+                        sws.write_string_with_format(trow, c, "", &styles.total_label)
+                            .map_err(map_xlsx_err)?;
+                    }
+                }
+
+                sws.write_string_with_format(
+                    trow + 2,
+                    0,
+                    format!(
+                        "Mohon konfirmasi ketersediaan stok & harga terbaru. Hormat kami, {}.",
+                        store.name.trim()
+                    ),
+                    &styles.subtitle,
+                )
+                .map_err(map_xlsx_err)?;
+            }
+        }
+    }
+
+    wb.save_to_buffer().map_err(map_xlsx_err)
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -3697,5 +3989,89 @@ BRS-1;;Duplikat Dalam File;Sembako;Zak;60000;70000;2;1;;;;\n";
         )
         .expect_err("cashier should be forbidden");
         assert_eq!(err.status_code(), 403);
+    }
+
+    #[test]
+    fn reorder_po_excel_groups_and_sanitizes_sheet_names() {
+        use crate::models::{HppMethod, ReorderSuggestionItem};
+
+        let store = StoreProfile {
+            id: 1,
+            name: "Toko Tani Makmur".to_string(),
+            tagline: String::new(),
+            address: "Jl. Raya Desa No. 5".to_string(),
+            phone: "081234567890".to_string(),
+            npwp: String::new(),
+            logo_path: None,
+            currency: "IDR".to_string(),
+            tax_enabled: false,
+            tax_percent: 0.0,
+            receipt_header: String::new(),
+            receipt_footer: String::new(),
+            receipt_paper_width: "58mm".to_string(),
+            receipt_show_logo: false,
+            receipt_show_cashier: true,
+            receipt_show_barcode: false,
+            receipt_show_qr: true,
+            receipt_qr_text: String::new(),
+            printer_mode: "browser".to_string(),
+            printer_name: String::new(),
+            open_cash_drawer: false,
+            auto_backup_enabled: true,
+            auto_backup_keep: 14,
+            last_auto_backup_at: None,
+            hpp_method: HppMethod::Average,
+            onboarding_completed: true,
+            invoice_prefix: "INV".to_string(),
+            purchase_prefix: "PO".to_string(),
+            return_prefix: "RET".to_string(),
+            opname_prefix: "OPN".to_string(),
+            updated_at: "2026-12-31T10:00:00Z".to_string(),
+        };
+
+        // Empty list produces valid workbook with Ringkasan PO sheet
+        let empty_bytes = export_reorder_po_excel(&store, &[]).expect("empty reorder po");
+        let empty_wb = open_workbook_auto_from_rs(Cursor::new(&empty_bytes)).expect("open empty");
+        assert_eq!(empty_wb.sheet_names(), vec!["Ringkasan PO"]);
+
+        let long_name = "CV Sumber Pangan Nusantara/Barat: Cabang Utama Sekali";
+        let groups = vec![
+            SupplierReorderGroup {
+                supplier_id: Some("sup-1".to_string()),
+                supplier_name: long_name.to_string(),
+                supplier_phone: "081111222333".to_string(),
+                items: vec![ReorderSuggestionItem {
+                    product_id: "p1".to_string(),
+                    sku: "PPK-001".to_string(),
+                    name: "Pupuk Urea 50kg".to_string(),
+                    base_unit: "Zak".to_string(),
+                    stock_qty: 2.0,
+                    min_stock: 5.0,
+                    suggested_qty: 8.0,
+                    last_buy_price: 120_000,
+                    estimated_cost: 960_000,
+                }],
+                total_items: 1,
+                total_estimated_cost: 960_000,
+            },
+            SupplierReorderGroup {
+                supplier_id: Some("sup-2".to_string()),
+                supplier_name: long_name.to_string(),
+                supplier_phone: "085555666777".to_string(),
+                items: vec![],
+                total_items: 0,
+                total_estimated_cost: 0,
+            },
+        ];
+
+        let bytes = export_reorder_po_excel(&store, &groups).expect("reorder po xlsx");
+        let wb = open_workbook_auto_from_rs(Cursor::new(&bytes)).expect("open reorder po");
+        let names = wb.sheet_names();
+        assert_eq!(names.len(), 3);
+        assert_eq!(names[0], "Ringkasan PO");
+        assert!(names[1].chars().count() <= 31);
+        assert!(names[2].chars().count() <= 31);
+        assert_ne!(names[1], names[2]);
+        assert!(names[2].ends_with("(2)"));
     }
 }

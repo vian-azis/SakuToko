@@ -32,11 +32,13 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom'],
-          charts: ['recharts'],
-          query: ['@tanstack/react-query', 'zustand'],
-          scanner: ['html5-qrcode', 'qrcode'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('/recharts/') || id.includes('/d3-')) return 'charts';
+          if (id.includes('/html5-qrcode/') || id.includes('/qrcode/')) return 'scanner';
+          if (id.includes('/@tanstack/') || id.includes('/zustand/')) return 'state';
+          if (id.includes('/lucide-react/')) return 'icons';
+          return undefined;
         },
       },
     },

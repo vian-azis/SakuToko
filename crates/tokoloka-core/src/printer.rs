@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
 
 use crate::models::{
-    BarcodeLabelConfig, BarcodeLabelItem, ReceiptConfig, Sale, SaleItem, SalePayment, StoreProfile,
+    BarcodeLabelConfig, BarcodeLabelItem, Customer, ReceiptConfig, Sale, SaleItem, SalePayment,
+    StoreProfile,
 };
 
 // ---------------------------------------------------------------------------
@@ -446,11 +447,7 @@ pub fn build_escpos_receipt(
     }
 
     if config.show_qr {
-        let qr_content = if !config.qr_text.trim().is_empty() {
-            config.qr_text.trim().to_string()
-        } else {
-            format!("{}|{}|{}", store.name, sale.invoice_no, sale.grand_total)
-        };
+        let qr_content = receipt_qr_payload(store, sale, config);
         append_escpos_qr(&mut buf, &to_printer_ascii(&qr_content));
         buf.push(b'\n');
     }
@@ -473,6 +470,104 @@ pub fn build_escpos_receipt(
         buf.extend_from_slice(&[0x1B, 0x70, 0x00, 0x19, 0xFA]);
     }
 
+    buf
+}
+
+/// Menghasilkan payload QR struk terstruktur (`TOKO:<nama>|INV:<no>|TGL:<tgl>|TOT:<total>`),
+/// atau memakai teks QR kustom dari pengaturan toko bila diisi.
+pub fn receipt_qr_payload(store: &StoreProfile, sale: &Sale, config: &ReceiptConfig) -> String {
+    if !config.qr_text.trim().is_empty() {
+        return config.qr_text.trim().to_string();
+    }
+    let date_part = if sale.created_at.len() >= 10 {
+        &sale.created_at[..10]
+    } else {
+        sale.created_at.as_str()
+    };
+    format!(
+        "TOKO:{}|INV:{}|TGL:{}|TOT:{}",
+        store.name.trim(),
+        sale.invoice_no.trim(),
+        date_part,
+        sale.grand_total
+    )
+}
+
+/// Perintah ESC/POS mentah untuk membuka laci kasir (pulse pin 2: `ESC p 0 25 250`).
+pub fn build_escpos_drawer_kick() -> Vec<u8> {
+    vec![0x1B, 0x40, 0x1B, 0x70, 0x00, 0x19, 0xFA]
+}
+
+/// Menghasilkan halaman uji diagnostik ESC/POS (alignment, bold, Code128, QR, dan partial cut).
+pub fn build_escpos_test_page(store: &StoreProfile, paper_width_mm: u32) -> Vec<u8> {
+    let is_80 = paper_width_mm >= 80;
+    let width: usize = if is_80 { 48 } else { 32 };
+    let paper_label = if is_80 { "80mm" } else { "58mm" };
+    let divider = "-".repeat(width);
+    let eq_divider = "=".repeat(width);
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+
+    let push_line = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(to_printer_ascii(s).as_bytes());
+        b.push(b'\n');
+    };
+
+    // Init printer
+    buf.extend_from_slice(&[0x1B, 0x40]);
+
+    // Header center + bold + double height
+    buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
+    buf.extend_from_slice(&[0x1B, 0x45, 0x01]);
+    buf.extend_from_slice(&[0x1D, 0x21, 0x01]);
+    push_line(&mut buf, "UJI PRINTER TOKOLOKA");
+    buf.extend_from_slice(&[0x1D, 0x21, 0x00]);
+    buf.extend_from_slice(&[0x1B, 0x45, 0x00]);
+    for line in wrap_text(&store.name, width) {
+        push_line(&mut buf, &line);
+    }
+    push_line(&mut buf, &eq_divider);
+
+    // Alignment test
+    buf.extend_from_slice(&[0x1B, 0x61, 0x00]);
+    push_line(&mut buf, "Rata Kiri  : OK");
+    buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
+    push_line(&mut buf, "Rata Tengah: OK");
+    buf.extend_from_slice(&[0x1B, 0x61, 0x02]);
+    push_line(&mut buf, "Rata Kanan : OK");
+    buf.extend_from_slice(&[0x1B, 0x61, 0x00]);
+    push_line(&mut buf, &divider);
+
+    // Style & column width test
+    buf.extend_from_slice(&[0x1B, 0x45, 0x01]);
+    push_line(
+        &mut buf,
+        &format_lr("Teks Tebal", &format!("{paper_label} ({width} kol)"), width),
+    );
+    buf.extend_from_slice(&[0x1B, 0x45, 0x00]);
+    push_line(
+        &mut buf,
+        &format_lr("Format Rupiah", &format_rupiah(125_000), width),
+    );
+    push_line(&mut buf, &format_lr("Status Koneksi", "TERHUBUNG", width));
+    push_line(&mut buf, &divider);
+
+    // Sample Code128B barcode + QR test
+    buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
+    let test_code = "TOKOLOKA-TEST";
+    buf.extend_from_slice(&[0x1D, 0x68, 45]);
+    buf.extend_from_slice(&[0x1D, 0x77, 2]);
+    buf.extend_from_slice(&[0x1D, 0x48, 2]);
+    buf.extend_from_slice(&[0x1D, 0x6B, 73, (test_code.len() + 2) as u8, b'{', b'B']);
+    buf.extend_from_slice(test_code.as_bytes());
+    buf.push(b'\n');
+
+    let qr = format!("TOKO:{}|TEST:OK|W:{}", store.name.trim(), paper_label);
+    append_escpos_qr(&mut buf, &to_printer_ascii(&qr));
+    buf.push(b'\n');
+
+    push_line(&mut buf, "Printer siap digunakan!");
+    buf.extend_from_slice(&[0x1B, 0x64, 0x04]);
+    buf.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]);
     buf
 }
 
@@ -501,6 +596,11 @@ fn append_escpos_qr(buf: &mut Vec<u8>, data: &str) {
 // 2. Thermal Receipt HTML Preview (58mm / 80mm)
 // ---------------------------------------------------------------------------
 
+fn format_rupiah_html(amount: i64) -> String {
+    let raw = format_rupiah(amount).replace("Rp ", "Rp&nbsp;");
+    format!(r#"<span class="money">{raw}</span>"#)
+}
+
 pub fn render_receipt_html(
     store: &StoreProfile,
     sale: &Sale,
@@ -520,14 +620,14 @@ pub fn render_receipt_html(
             escape_html(&item.product_name),
             format_qty_id(item.qty),
             escape_html(&item.unit_name),
-            format_rupiah(item.unit_price),
-            format_rupiah(item.line_total),
+            format_rupiah_html(item.unit_price),
+            format_rupiah_html(item.line_total),
         );
         if item.discount_amount > 0 {
             let _ = write!(
                 rows,
                 r#"<div class="row muted"><span>Diskon item</span><span>-{}</span></div>"#,
-                format_rupiah(item.discount_amount)
+                format_rupiah_html(item.discount_amount)
             );
         }
         rows.push_str("</div>");
@@ -539,7 +639,7 @@ pub fn render_receipt_html(
             pay_rows,
             r#"<div class="row"><span>{}</span><span>{}</span></div>"#,
             payment_method_label(&p.method),
-            format_rupiah(p.amount)
+            format_rupiah_html(p.amount)
         );
     }
 
@@ -547,7 +647,7 @@ pub fn render_receipt_html(
     let disc_html = if total_disc > 0 {
         format!(
             r#"<div class="row"><span>Total Diskon</span><span>-{}</span></div>"#,
-            format_rupiah(total_disc)
+            format_rupiah_html(total_disc)
         )
     } else {
         String::new()
@@ -556,7 +656,7 @@ pub fn render_receipt_html(
         format!(
             r#"<div class="row"><span>PPN ({:.1}%)</span><span>{}</span></div>"#,
             sale.tax_percent,
-            format_rupiah(sale.tax_amount)
+            format_rupiah_html(sale.tax_amount)
         )
     } else {
         String::new()
@@ -564,7 +664,7 @@ pub fn render_receipt_html(
     let change_html = if sale.change_amount > 0 {
         format!(
             r#"<div class="row"><span>Kembalian</span><span>{}</span></div>"#,
-            format_rupiah(sale.change_amount)
+            format_rupiah_html(sale.change_amount)
         )
     } else {
         String::new()
@@ -583,7 +683,7 @@ pub fn render_receipt_html(
             .unwrap_or_default();
         format!(
             r#"<div class="row bold"><span>Sisa Kasbon</span><span>{}</span></div>{due_str}"#,
-            format_rupiah(sale.debt_amount)
+            format_rupiah_html(sale.debt_amount)
         )
     } else {
         String::new()
@@ -619,12 +719,22 @@ pub fn render_receipt_html(
         String::new()
     };
     let qr_html = if config.show_qr {
-        let txt = if !config.qr_text.trim().is_empty() {
-            config.qr_text.trim()
+        let txt = receipt_qr_payload(store, sale, config);
+        let raw_esc = escape_html(&txt);
+        if txt.contains('|') {
+            let tokens: Vec<String> = txt
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(r#"<span class="qr-tok">{}</span>"#, escape_html(s)))
+                .collect();
+            format!(
+                r#"<div class="qr-note qr-tokens" data-qr="{raw_esc}"><span class="qr-tok">QR:</span>{}</div>"#,
+                tokens.join("")
+            )
         } else {
-            &sale.invoice_no
-        };
-        format!(r#"<div class="qr-note">QR: {}</div>"#, escape_html(txt))
+            format!(r#"<div class="qr-note" data-qr="{raw_esc}">QR: {raw_esc}</div>"#)
+        }
     } else {
         String::new()
     };
@@ -660,6 +770,7 @@ pub fn render_receipt_html(
   .hr-eq {{ border-top: 2px solid #111827; margin: 6px 0; }}
   .row {{ display: flex; justify-content: space-between; gap: 8px; }}
   .row span:last-child {{ text-align: right; white-space: nowrap; }}
+  .money {{ white-space: nowrap; }}
   .item {{ margin-bottom: 4px; }}
   .item-name {{ font-weight: 600; word-break: break-word; }}
   .bold {{ font-weight: 700; }}
@@ -667,7 +778,9 @@ pub fn render_receipt_html(
   .void {{ text-align: center; font-weight: 700; border: 1px solid #b91c1c; color: #b91c1c; padding: 2px; margin: 4px 0; }}
   .barcode-wrap {{ margin: 6px auto 2px; text-align: center; }}
   .barcode-wrap svg {{ max-width: 100%; height: 42px; }}
-  .qr-note {{ text-align: center; font-size: 0.85em; color: #334155; word-break: break-all; margin: 4px 0; }}
+  .qr-note {{ text-align: center; font-size: 0.82em; color: #334155; word-break: normal; overflow-wrap: break-word; margin: 4px 0; line-height: 1.35; }}
+  .qr-tokens {{ display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 8px; }}
+  .qr-tok {{ white-space: nowrap; }}
   @media print {{
     body {{ background: #fff; padding: 0; }}
     .receipt {{ border: none; width: {mm}; margin: 0; padding: 2mm 3mm; }}
@@ -751,10 +864,10 @@ pub fn render_receipt_html(
         customer_html = customer_html,
         void_banner = void_banner,
         rows = rows,
-        subtotal = format_rupiah(sale.subtotal),
+        subtotal = format_rupiah_html(sale.subtotal),
         disc_html = disc_html,
         tax_html = tax_html,
-        grand_total = format_rupiah(sale.grand_total),
+        grand_total = format_rupiah_html(sale.grand_total),
         pay_rows = pay_rows,
         change_html = change_html,
         debt_html = debt_html,
@@ -1296,6 +1409,179 @@ pub fn render_barcode_labels_html(
 }
 
 // ---------------------------------------------------------------------------
+// 6. WhatsApp Plain-Text Formatters (Struk & Pengingat Kasbon)
+// ---------------------------------------------------------------------------
+
+/// Memformat struk belanja ringkas & sopan dalam Bahasa Indonesia untuk dikirim via WhatsApp.
+pub fn format_whatsapp_receipt(
+    store: &StoreProfile,
+    sale: &Sale,
+    items: &[SaleItem],
+    payments: &[SalePayment],
+) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "*{}*", store.name.trim());
+    if !store.address.trim().is_empty() {
+        let _ = writeln!(out, "{}", store.address.trim());
+    }
+    if !store.phone.trim().is_empty() {
+        let _ = writeln!(out, "Telp/WA: {}", store.phone.trim());
+    }
+    let _ = writeln!(out, "------------------------");
+    let _ = writeln!(out, "No. Faktur : {}", sale.invoice_no);
+    let _ = writeln!(
+        out,
+        "Tanggal    : {}",
+        format_display_date(&sale.created_at)
+    );
+    let _ = writeln!(out, "Kasir      : {}", sale.user_name);
+    if !sale.customer_name.trim().is_empty() && sale.customer_name != "Pelanggan Umum" {
+        let _ = writeln!(out, "Pelanggan  : {}", sale.customer_name);
+    }
+    if sale.status == "VOID" {
+        let _ = writeln!(out, "*STATUS: TRANSAKSI DIBATALKAN*");
+    }
+    let _ = writeln!(out, "------------------------");
+    for item in items {
+        let _ = writeln!(out, "• {}", item.product_name);
+        let _ = writeln!(
+            out,
+            "  {} {} x {} = {}",
+            format_qty_id(item.qty),
+            item.unit_name,
+            format_rupiah(item.unit_price),
+            format_rupiah(item.line_total)
+        );
+        if item.discount_amount > 0 {
+            let _ = writeln!(out, "  (Diskon: -{})", format_rupiah(item.discount_amount));
+        }
+    }
+    let _ = writeln!(out, "------------------------");
+    let _ = writeln!(out, "Subtotal   : {}", format_rupiah(sale.subtotal));
+    let total_disc = sale.item_discount_total + sale.cart_discount_amount;
+    if total_disc > 0 {
+        let _ = writeln!(out, "Diskon     : -{}", format_rupiah(total_disc));
+    }
+    if sale.tax_amount > 0 {
+        let _ = writeln!(
+            out,
+            "PPN ({:.1}%): {}",
+            sale.tax_percent,
+            format_rupiah(sale.tax_amount)
+        );
+    }
+    let _ = writeln!(out, "*TOTAL      : {}*", format_rupiah(sale.grand_total));
+    if !payments.is_empty() {
+        let _ = writeln!(out, "------------------------");
+        for p in payments {
+            let _ = writeln!(
+                out,
+                "{:<11}: {}",
+                payment_method_label(&p.method),
+                format_rupiah(p.amount)
+            );
+        }
+    }
+    if sale.change_amount > 0 {
+        let _ = writeln!(out, "Kembalian  : {}", format_rupiah(sale.change_amount));
+    }
+    if sale.debt_amount > 0 {
+        let _ = writeln!(out, "*Sisa Kasbon: {}*", format_rupiah(sale.debt_amount));
+        if let Some(ref due) = sale.due_date {
+            if !due.trim().is_empty() {
+                let _ = writeln!(out, "Jatuh Tempo: {due}");
+            }
+        }
+    }
+    let _ = writeln!(out, "------------------------");
+    if !store.receipt_footer.trim().is_empty() {
+        let _ = writeln!(out, "{}", store.receipt_footer.trim());
+    }
+    let _ = write!(
+        out,
+        "Terima kasih telah berbelanja di *{}*!",
+        store.name.trim()
+    );
+    out
+}
+
+/// Memformat pengingat kasbon yang sopan dalam Bahasa Indonesia untuk dikirim via WhatsApp.
+pub fn format_whatsapp_debt_reminder(
+    store: &StoreProfile,
+    customer: &Customer,
+    unpaid_sales: &[Sale],
+) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Assalamu'alaikum / Halo *{}*,", customer.name.trim());
+    let _ = writeln!(
+        out,
+        "Dengan hormat, kami dari *{}* bermaksud mengingatkan rincian tagihan kasbon Anda yang belum lunas:",
+        store.name.trim()
+    );
+    let _ = writeln!(out);
+
+    let total_from_sales: i64 = unpaid_sales
+        .iter()
+        .filter(|s| s.debt_amount > 0)
+        .map(|s| s.debt_amount)
+        .sum();
+    let display_total = if total_from_sales > 0 {
+        total_from_sales
+    } else {
+        customer.total_debt.max(0)
+    };
+
+    let mut count = 0usize;
+    for sale in unpaid_sales {
+        if sale.debt_amount <= 0 {
+            continue;
+        }
+        count += 1;
+        let date_str = if sale.created_at.len() >= 10 {
+            &sale.created_at[..10]
+        } else {
+            sale.created_at.as_str()
+        };
+        let _ = write!(
+            out,
+            "{count}. *{}* ({date_str}): {}",
+            sale.invoice_no,
+            format_rupiah(sale.debt_amount)
+        );
+        if let Some(ref due) = sale.due_date {
+            if !due.trim().is_empty() {
+                let _ = write!(out, " — Jatuh tempo: {due}");
+            }
+        }
+        out.push('\n');
+    }
+
+    if count == 0 {
+        let _ = writeln!(
+            out,
+            "• Total Saldo Kasbon Tercatat: *{}*",
+            format_rupiah(display_total)
+        );
+    } else {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "*Total Tagihan: {}*", format_rupiah(display_total));
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Mohon kesediaannya untuk melakukan pembayaran saat waktu luang. Apabila sudah melakukan pembayaran, silakan abaikan pesan ini atau kirimkan bukti transfer kepada kami."
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Terima kasih atas kerja sama dan kepercayaannya.");
+    let _ = write!(out, "Salam hangat,\n*{}*", store.name.trim());
+    if !store.phone.trim().is_empty() {
+        let _ = write!(out, "\nTelp/WA: {}", store.phone.trim());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1363,6 +1649,9 @@ mod tests {
             debt_amount: 0,
             change_amount: 40000,
             returned_amount: 0,
+            points_earned: 0,
+            points_redeemed: 0,
+            points_discount_amount: 0,
             due_date: None,
             hold_label: None,
             notes: "Antar sore".to_string(),
@@ -1472,7 +1761,8 @@ mod tests {
         let r_html = render_receipt_html(&store, &sale, &items, &payments, &cfg);
         assert!(r_html.contains("58mm"));
         assert!(r_html.contains("INV-20261231-0001"));
-        assert!(r_html.contains("Rp 160.000"));
+        assert!(r_html.contains("Rp&nbsp;160.000"));
+        assert!(r_html.contains(r#"class="money""#));
         assert!(r_html.contains("<svg"));
 
         let inv_html = render_invoice_a4_html(&store, &sale, &items, &payments);
@@ -1506,5 +1796,70 @@ mod tests {
         assert!(ean_svg.contains("<svg"));
         let c128_svg = render_barcode_svg("SMB-001");
         assert!(c128_svg.contains("Barcode SMB-001"));
+    }
+
+    #[test]
+    fn phase2_whatsapp_and_escpos_diagnostics() {
+        let store = sample_store();
+        let (mut sale, items, payments) = sample_sale();
+        let mut cfg = ReceiptConfig::from(&store);
+        cfg.qr_text = String::new();
+
+        // Enriched default QR payload format
+        let qr = receipt_qr_payload(&store, &sale, &cfg);
+        assert_eq!(
+            qr,
+            "TOKO:Toko Sembako Makmur|INV:INV-20261231-0001|TGL:2026-12-31|TOT:160000"
+        );
+        let html = render_receipt_html(&store, &sale, &items, &payments, &cfg);
+        assert!(html.contains(&format!(r#"data-qr="{qr}""#)));
+        assert!(html.contains(r#"<span class="qr-tok">TOT:160000</span>"#));
+        assert!(!html.contains("word-break: break-all"));
+
+        let esc = build_escpos_receipt(&store, &sale, &items, &payments, &cfg);
+        assert!(esc.windows(qr.len()).any(|w| w == qr.as_bytes()));
+
+        // Drawer kick command
+        let kick = build_escpos_drawer_kick();
+        assert_eq!(kick, vec![0x1B, 0x40, 0x1B, 0x70, 0x00, 0x19, 0xFA]);
+
+        // Diagnostic test page (58mm & 80mm)
+        let test58 = build_escpos_test_page(&store, 58);
+        assert_eq!(&test58[..2], &[0x1B, 0x40]);
+        assert!(test58.windows(13).any(|w| w == b"TOKOLOKA-TEST"));
+        assert!(test58.ends_with(&[0x1D, 0x56, 0x42, 0x00]));
+        let test80 = build_escpos_test_page(&store, 80);
+        assert!(test80.windows(12).any(|w| w == b"80mm (48 kol"));
+
+        // WhatsApp receipt
+        let wa_receipt = format_whatsapp_receipt(&store, &sale, &items, &payments);
+        assert!(wa_receipt.contains("*Toko Sembako Makmur*"));
+        assert!(wa_receipt.contains("INV-20261231-0001"));
+        assert!(wa_receipt.contains("Rp 160.000"));
+        assert!(wa_receipt.contains("Beras Ramos Setra 5 Kg"));
+        assert!(wa_receipt.contains("Kembalian"));
+
+        // WhatsApp debt reminder
+        let customer = Customer {
+            id: "c1".to_string(),
+            code: "PLG-001".to_string(),
+            name: "Warung Bu Siti".to_string(),
+            phone: "081234567890".to_string(),
+            address: "Jl. Mawar".to_string(),
+            notes: String::new(),
+            credit_limit: 1_000_000,
+            total_debt: 250_000,
+            points: 0,
+            is_active: true,
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+        };
+        sale.debt_amount = 125_000;
+        sale.due_date = Some("2027-01-15".to_string());
+        let reminder = format_whatsapp_debt_reminder(&store, &customer, &[sale]);
+        assert!(reminder.contains("*Warung Bu Siti*"));
+        assert!(reminder.contains("INV-20261231-0001"));
+        assert!(reminder.contains("Rp 125.000"));
+        assert!(reminder.contains("2027-01-15"));
     }
 }

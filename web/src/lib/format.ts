@@ -268,7 +268,34 @@ export function permissionLabel(perm: string): string {
       return 'Stock Opname';
     case 'mobile_pos':
       return 'Kasir Mobile';
+    case 'customer_display':
+      return 'Layar Pembeli';
     default:
       return perm;
   }
 }
+
+/**
+ * Normalizes Indonesian phone numbers to international WhatsApp format (628...).
+ * Returns empty string if input has no usable digits.
+ */
+export function normalizeWaPhone(phone: string | null | undefined): string {
+  if (!phone) return '';
+  let digits = phone.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0062')) digits = digits.slice(2);
+  else if (digits.startsWith('0')) digits = `62${digits.slice(1)}`;
+  else if (digits.startsWith('8') && digits.length >= 8 && digits.length <= 13) digits = `62${digits}`;
+  return digits;
+}
+
+/**
+ * Builds a https://wa.me share link for receipts or kasbon reminders.
+ * If phone is empty, opens WhatsApp contact picker with prefilled text.
+ */
+export function buildWaShareUrl(phone: string | null | undefined, text: string): string {
+  const normalized = normalizeWaPhone(phone);
+  const encoded = encodeURIComponent(text);
+  return normalized ? `https://wa.me/${normalized}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
+}
+

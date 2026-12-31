@@ -134,7 +134,33 @@ Kebiasaan terbaik pemilik toko:
 
 ---
 
-## 10. Tanya Jawab Singkat (FAQ)
+## 10. Fitur Tambahan untuk Toko Modern
+
+### Produk Paket / Bundle (Hampers / Paket Tani / Paket Sembako)
+- Di **Produk → + Tambah Produk**, aktifkan **Paket / Bundle**, lalu pilih barang penyusun beserta jumlahnya di bagian **Komponen Paket**.
+- Setiap paket terjual, stok masing-masing komponen terpotong otomatis (dan kembali bila nota di-*void* atau diretur).
+
+### Poin Member (Loyalty)
+- Aktifkan di **Pengaturan → Profil Toko → Program Poin Member** (atur nominal belanja per 1 poin dan nilai tukar Rp per poin).
+- Pilih pelanggan saat **Bayar (`F8`)** di Kasir POS untuk mengumpulkan atau menukar poin menjadi potongan langsung. Riwayat poin bisa dilihat di **Kategori & Relasi → Pelanggan & Kasbon**.
+
+### Layar Pembeli (Customer Display)
+- Klik tombol **Layar Pembeli** di bilah atas untuk membuka layar khusus pembeli di monitor kedua, atau buka **WiFi & HP → Layar Pembeli di Tablet / HP** dan pindai QR Code-nya. Mode ini bersifat *read-only* (aman dilihat pembeli).
+
+### Kirim Struk & Pengingat Kasbon via WhatsApp
+- Setelah checkout selesai, klik **Kirim WhatsApp** pada pratinjau struk untuk mengirim nota rapi langsung ke HP pelanggan.
+- Di **Kategori & Relasi → Pelanggan & Kasbon**, klik **Tagih Kasbon via WA** untuk mengirim pengingat ramah berisi daftar nota belum lunas & totalnya.
+
+### Saran Restock PO Otomatis
+- Di **Stok & Pembelian → Pembelian**, buka kartu **Saran Restock Otomatis (PO)**. TokoLoka mengelompokkan barang stok menipis per suplier lengkap dengan tombol **Muat ke Form Pembelian** dan **Export Draft PO (.xlsx)**.
+
+### Kesehatan Backup & Optimasi Database
+- Di **Pengaturan → Backup & Restore**, indikator **Kesehatan Backup** memperingatkan bila sudah > 24 jam belum backup.
+- Klik **Optimalkan Database** setiap beberapa bulan untuk merapikan ukuran file SQLite dan memastikan integritas database tetap prima.
+
+---
+
+## 11. Tanya Jawab Singkat (FAQ)
 
 - **Apakah butuh internet?** Tidak. Semua fitur kasir, laporan, Excel, printer, dan bahkan scanner HP via WiFi bekerja 100% tanpa internet.
 - **Bagaimana kalau listrik tiba-tiba padam?** Database SQLite TokoLoka memakai mode WAL sehingga transaksi yang sudah selesai tetap aman.

@@ -121,3 +121,18 @@ pub fn scrub_product_cost_if_needed(ctx: &AuthContext, product: &mut Product) {
         product.buy_price_last = 0;
     }
 }
+
+/// Sembunyikan harga beli / HPP produk beserta seluruh komponen paket (bundle).
+pub fn scrub_product_detail_cost_if_needed(
+    ctx: &AuthContext,
+    detail: &mut tokoloka_core::models::ProductDetail,
+) {
+    let can_view = ctx.device_id.is_none() && ctx.role.can_view_cost();
+    if !can_view {
+        detail.product.buy_price_avg = 0;
+        detail.product.buy_price_last = 0;
+        for comp in &mut detail.bundle_items {
+            comp.component_buy_price_avg = 0;
+        }
+    }
+}

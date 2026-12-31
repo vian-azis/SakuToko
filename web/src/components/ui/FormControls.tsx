@@ -28,11 +28,6 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
           {props.required && <span className="ml-1 text-[var(--danger)]" aria-hidden="true">*</span>}
         </label>
       )}
-      {hint && (
-        <span id={hintId} className="text-xs text-[var(--ink-subtle)]">
-          {hint}
-        </span>
-      )}
       <div className="relative flex items-center">
         {leftAddon && (
           <span className="pointer-events-none absolute left-3 flex items-center text-[var(--ink-subtle)]">
@@ -62,6 +57,11 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
           </span>
         )}
       </div>
+      {hint && !error && (
+        <span id={hintId} className="text-xs text-[var(--ink-subtle)] leading-snug">
+          {hint}
+        </span>
+      )}
       {error && (
         <p id={errorId} role="alert" className="text-xs font-medium text-[var(--danger)]">
           {error}
@@ -104,11 +104,6 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
           {props.required && <span className="ml-1 text-[var(--danger)]" aria-hidden="true">*</span>}
         </label>
       )}
-      {hint && (
-        <span id={hintId} className="text-xs text-[var(--ink-subtle)]">
-          {hint}
-        </span>
-      )}
       <select
         ref={ref}
         id={selectId}
@@ -133,6 +128,11 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
             ))
           : children}
       </select>
+      {hint && !error && (
+        <span id={hintId} className="text-xs text-[var(--ink-subtle)] leading-snug">
+          {hint}
+        </span>
+      )}
       {error && (
         <p id={errorId} role="alert" className="text-xs font-medium text-[var(--danger)]">
           {error}
@@ -167,11 +167,6 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
           {props.required && <span className="ml-1 text-[var(--danger)]" aria-hidden="true">*</span>}
         </label>
       )}
-      {hint && (
-        <span id={hintId} className="text-xs text-[var(--ink-subtle)]">
-          {hint}
-        </span>
-      )}
       <textarea
         ref={ref}
         id={textareaId}
@@ -188,6 +183,11 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
         )}
         {...props}
       />
+      {hint && !error && (
+        <span id={hintId} className="text-xs text-[var(--ink-subtle)] leading-snug">
+          {hint}
+        </span>
+      )}
       {error && (
         <p id={errorId} role="alert" className="text-xs font-medium text-[var(--danger)]">
           {error}

@@ -23,6 +23,7 @@ export interface PagedResult<T> {
   page: number;
   page_size: number;
   total_pages: number;
+  fuzzy_matched?: boolean;
 }
 
 export interface AuthContext {
@@ -274,6 +275,21 @@ export interface PriceTier {
   label: string;
 }
 
+export interface ProductBundleItem {
+  component_product_id: string;
+  component_sku: string;
+  component_name: string;
+  component_base_unit: string;
+  component_stock_qty: number;
+  component_buy_price_avg: number;
+  qty: number;
+}
+
+export interface UpsertBundleComponentInput {
+  component_product_id: string;
+  qty: number;
+}
+
 export interface Product {
   id: string;
   sku: string;
@@ -292,6 +308,7 @@ export interface Product {
   image_path: string | null;
   thumb_path: string | null;
   expired_date: string | null;
+  is_bundle?: boolean;
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -300,6 +317,7 @@ export interface Product {
 export interface ProductDetail extends Product {
   units: ProductUnit[];
   price_tiers: PriceTier[];
+  bundle_items?: ProductBundleItem[];
 }
 
 export interface BarcodeLookupResult {
@@ -349,9 +367,11 @@ export interface UpsertProductRequest {
   image_path?: string | null;
   thumb_path?: string | null;
   expired_date?: string | null;
+  is_bundle?: boolean;
   is_active?: boolean;
   units?: UpsertProductUnitInput[];
   price_tiers?: UpsertPriceTierInput[];
+  bundle_items?: UpsertBundleComponentInput[];
 }
 
 export interface CashierShift {
@@ -408,6 +428,9 @@ export interface Sale {
   debt_amount: number;
   change_amount: number;
   returned_amount: number;
+  points_earned?: number;
+  points_redeemed?: number;
+  points_discount_amount?: number;
   due_date: string | null;
   hold_label: string | null;
   notes: string;
@@ -475,6 +498,7 @@ export interface CheckoutRequest {
   cart_discount_value?: number;
   apply_tax?: boolean;
   tax_percent?: number;
+  redeem_points?: number;
   due_date?: string | null;
   hold_sale_id?: string | null;
   notes?: string;
@@ -1092,6 +1116,94 @@ export interface PairExchangeResponse {
   store_name?: string;
 }
 
+export interface LoyaltySettings {
+  enabled: boolean;
+  earn_per_rp: number;
+  point_value_rp: number;
+}
+
+export interface PointTransaction {
+  id: number;
+  customer_id: string;
+  sale_id: string | null;
+  delta: number;
+  balance_after: number;
+  reason: string;
+  created_at: string;
+}
+
+export interface ReorderSuggestionItem {
+  product_id: string;
+  sku: string;
+  name: string;
+  base_unit: string;
+  stock_qty: number;
+  min_stock: number;
+  suggested_qty: number;
+  last_buy_price: number;
+  estimated_cost: number;
+}
+
+export interface SupplierReorderGroup {
+  supplier_id: string | null;
+  supplier_name: string;
+  supplier_phone: string;
+  items: ReorderSuggestionItem[];
+  total_items: number;
+  total_estimated_cost: number;
+}
+
+export interface DbTableCount {
+  table: string;
+  rows: number;
+}
+
+export interface DbDiagnostics {
+  db_path: string;
+  journal_mode: string;
+  schema_version: number;
+  integrity_status: string;
+  size_before_bytes: number;
+  size_after_bytes: number;
+  freelist_before: number;
+  freelist_after: number;
+  page_size: number;
+  page_count: number;
+  index_count: number;
+  table_counts: DbTableCount[];
+  optimized_at: string;
+}
+
+export interface BackupHealth {
+  latest_file_name: string | null;
+  latest_created_at: string | null;
+  age_hours: number | null;
+  total_backups: number;
+  total_bytes: number;
+  needs_backup: boolean;
+}
+
+export interface WhatsappMessageResponse {
+  text: string;
+  phone: string;
+  wa_url: string;
+}
+
+export interface DisplayInfoResponse {
+  display_token: string;
+  url: string;
+  qr_svg: string;
+  lan_ips: string[];
+}
+
+export interface RawPrinterActionResult {
+  ok: boolean;
+  bytes_len?: number;
+  printer_name?: string;
+  message?: string;
+  blob?: Blob;
+}
+
 export interface RealtimeEvent {
   event:
     | 'barcode_scanned'
@@ -1100,6 +1212,7 @@ export interface RealtimeEvent {
     | 'opname_submitted'
     | 'device_paired'
     | 'device_revoked'
+    | 'display_cart_updated'
     | 'ping'
     | string;
   barcode?: string;
@@ -1111,6 +1224,7 @@ export interface RealtimeEvent {
   product_id?: string;
   opname_id?: string;
   counted_qty?: number;
+  snapshot?: unknown;
   ts?: string;
   [key: string]: unknown;
 }

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Barcode,
+  Boxes,
   CalendarClock,
   CheckCircle2,
   Edit3,
@@ -52,6 +53,7 @@ import type {
   MediaSaveResult,
   NavRoute,
   Product,
+  UpsertBundleComponentInput,
   UpsertPriceTierInput,
   UpsertProductRequest,
   UpsertProductUnitInput,
@@ -76,7 +78,7 @@ const COMMON_UNITS = [
   'Meter',
 ];
 
-type ProductModalTab = 'info' | 'media' | 'units' | 'tiers';
+type ProductModalTab = 'info' | 'media' | 'units' | 'tiers' | 'bundle';
 
 interface ProductFormState {
   sku: string;
@@ -95,8 +97,10 @@ interface ProductFormState {
   image_path: string | null;
   thumb_path: string | null;
   is_active: boolean;
+  is_bundle: boolean;
   units: UpsertProductUnitInput[];
   price_tiers: UpsertPriceTierInput[];
+  bundle_items: UpsertBundleComponentInput[];
 }
 
 function emptyForm(): ProductFormState {
@@ -117,8 +121,10 @@ function emptyForm(): ProductFormState {
     image_path: null,
     thumb_path: null,
     is_active: true,
+    is_bundle: false,
     units: [],
     price_tiers: [],
+    bundle_items: [],
   };
 }
 
@@ -214,6 +220,30 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
   const total = productsQuery.data?.total ?? 0;
   const categories: Category[] = categoriesQuery.data ?? [];
 
+  // Fetch non-bundle products for bundle BOM picker
+  const bundleCandidatesQuery = useQuery({
+    queryKey: ['bundle-candidates'],
+    queryFn: () => api.products.list({ include_inactive: false, page: 1, page_size: 200 }),
+    enabled: modalOpen && form.is_bundle,
+    staleTime: 30_000,
+  });
+
+  const bundleCandidates = useMemo(
+    () =>
+      (bundleCandidatesQuery.data?.items ?? []).filter(
+        (cand) => !cand.is_bundle && cand.id !== editingId,
+      ),
+    [bundleCandidatesQuery.data?.items, editingId],
+  );
+
+  const bundleHppTotal = useMemo(() => {
+    const byId = new Map((bundleCandidatesQuery.data?.items ?? []).map((x) => [x.id, x]));
+    return form.bundle_items.reduce((sum, item) => {
+      const p = byId.get(item.component_product_id);
+      return sum + (p ? p.buy_price_avg * item.qty : 0);
+    }, 0);
+  }, [form.bundle_items, bundleCandidatesQuery.data?.items]);
+
   // Preview barcode SVG inside modal
   useEffect(() => {
     if (!modalOpen || !form.barcode.trim()) {
@@ -230,14 +260,16 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
     return () => clearTimeout(timer);
   }, [modalOpen, form.barcode]);
 
-  // Margin preview calculation
+  // Margin preview calculation (uses component sum HPP for bundles)
   const marginInfo = useMemo(() => {
-    const buy = parseFloat(form.buy_price_avg) || parseFloat(form.buy_price_last) || 0;
+    const buy = form.is_bundle
+      ? bundleHppTotal
+      : parseFloat(form.buy_price_avg) || parseFloat(form.buy_price_last) || 0;
     const sell = parseFloat(form.sell_price) || 0;
     const profit = sell - buy;
-    const pct = sell > 0 ? ((profit / sell) * 100) : 0;
+    const pct = sell > 0 ? (profit / sell) * 100 : 0;
     return { buy, sell, profit, pct };
-  }, [form.buy_price_avg, form.buy_price_last, form.sell_price]);
+  }, [form.is_bundle, bundleHppTotal, form.buy_price_avg, form.buy_price_last, form.sell_price]);
 
   const openCreateModal = () => {
     setEditingId(null);
@@ -272,6 +304,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
         image_path: detail.image_path,
         thumb_path: detail.thumb_path,
         is_active: detail.is_active,
+        is_bundle: Boolean(detail.is_bundle),
         units: detail.units.map((u) => ({
           unit_name: u.unit_name,
           conversion_factor: u.conversion_factor,
@@ -284,6 +317,10 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
           min_qty: t.min_qty,
           price: t.price,
           label: t.label,
+        })),
+        bundle_items: (detail.bundle_items ?? []).map((b) => ({
+          component_product_id: b.component_product_id,
+          qty: b.qty,
         })),
       });
     } catch (err) {
@@ -363,6 +400,15 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       image_path: form.image_path,
       thumb_path: form.thumb_path,
       is_active: form.is_active,
+      is_bundle: form.is_bundle,
+      bundle_items: form.is_bundle
+        ? form.bundle_items
+            .filter((b) => b.component_product_id && b.qty > 0)
+            .map((b) => ({
+              component_product_id: b.component_product_id,
+              qty: Number(b.qty),
+            }))
+        : [],
       units: form.units
         .filter((u) => u.unit_name.trim() && u.conversion_factor > 0)
         .map((u) => ({
@@ -640,6 +686,15 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
 
       {/* Product Table */}
       <Card padding="none" className="overflow-hidden">
+        {productsQuery.data?.fuzzy_matched && debouncedSearch && (
+          <div className="flex items-center gap-2 border-b border-[var(--info)]/30 bg-[var(--info-soft)] px-4 py-2 text-xs text-[var(--info)]">
+            <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              Tidak ada kecocokan persis — menampilkan hasil mirip untuk{' '}
+              <strong>&ldquo;{debouncedSearch}&rdquo;</strong>.
+            </span>
+          </div>
+        )}
         {productsQuery.isLoading ? (
           <div className="p-4 space-y-2.5">
             {Array.from({ length: 6 }).map((_, i) => (
@@ -688,7 +743,8 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
               <tbody>
                 {products.map((p) => {
                   const thumb = resolveMediaUrl(p.thumb_path || p.image_path);
-                  const isLow = p.stock_qty <= p.min_stock;
+                  const isBundle = Boolean(p.is_bundle);
+                  const isLow = !isBundle && p.stock_qty <= p.min_stock;
                   const expDays = daysUntil(p.expired_date);
                   const marginRp = p.sell_price - p.buy_price_avg;
                   const marginPct = p.sell_price > 0 ? (marginRp / p.sell_price) * 100 : 0;
@@ -712,7 +768,14 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                             )}
                           </div>
                           <div className="min-w-0">
-                            <p className="font-bold text-xs text-[var(--ink)] truncate">{p.name}</p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="font-bold text-xs text-[var(--ink)] truncate">{p.name}</p>
+                              {isBundle && (
+                                <Badge tone="brand" className="px-1.5 py-0 text-[10px]">
+                                  Paket
+                                </Badge>
+                              )}
+                            </div>
                             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-subtle)] font-mono">
                               <span>{p.sku}</span>
                               {p.barcode && <span>· {p.barcode}</span>}
@@ -730,7 +793,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                       </td>
                       {canSeeCost && (
                         <td className="text-right text-xs tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
-                          {formatRupiah(p.buy_price_avg)}
+                          {isBundle ? 'Otomatis' : formatRupiah(p.buy_price_avg)}
                         </td>
                       )}
                       <td className="text-right text-xs font-extrabold tabular-nums text-[var(--ink)] whitespace-nowrap">
@@ -739,24 +802,32 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                       </td>
                       {canSeeCost && (
                         <td className="text-right text-xs tabular-nums whitespace-nowrap">
-                          <span
-                            className={cn(
-                              'font-bold',
-                              marginRp < 0
-                                ? 'text-[var(--danger)]'
-                                : marginPct >= 15
-                                  ? 'text-[var(--success)]'
-                                  : 'text-[var(--warning)]',
-                            )}
-                          >
-                            {marginPct.toFixed(1)}%
-                          </span>
+                          {isBundle ? (
+                            <span className="text-[var(--ink-subtle)]">BOM</span>
+                          ) : (
+                            <span
+                              className={cn(
+                                'font-bold',
+                                marginRp < 0
+                                  ? 'text-[var(--danger)]'
+                                  : marginPct >= 15
+                                    ? 'text-[var(--success)]'
+                                    : 'text-[var(--warning)]',
+                              )}
+                            >
+                              {marginPct.toFixed(1)}%
+                            </span>
+                          )}
                         </td>
                       )}
                       <td className="text-right whitespace-nowrap">
-                        <Badge tone={p.stock_qty <= 0 ? 'danger' : isLow ? 'warning' : 'success'} className="tabular-nums">
-                          {formatNumber(p.stock_qty)} {p.base_unit}
-                        </Badge>
+                        {isBundle ? (
+                          <Badge tone="info">Paket</Badge>
+                        ) : (
+                          <Badge tone={p.stock_qty <= 0 ? 'danger' : isLow ? 'warning' : 'success'} className="tabular-nums">
+                            {formatNumber(p.stock_qty)} {p.base_unit}
+                          </Badge>
+                        )}
                       </td>
                       <td className="text-xs whitespace-nowrap">
                         {p.expired_date ? (
@@ -893,13 +964,23 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                   icon: <Sparkles className="h-4 w-4" />,
                   badge: form.price_tiers.length || undefined,
                 },
+                ...(form.is_bundle
+                  ? [
+                      {
+                        id: 'bundle' as const,
+                        label: 'Komponen Paket',
+                        icon: <Boxes className="h-4 w-4" />,
+                        badge: form.bundle_items.length || undefined,
+                      },
+                    ]
+                  : []),
               ]}
             />
 
             {/* TAB 1: INFO UTAMA */}
             {modalTab === 'info' && (
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 pt-1">
-                <div className="md:col-span-6">
+              <div className="grid grid-cols-1 md:grid-cols-12 items-start gap-x-3.5 gap-y-4 pt-1">
+                <div className="md:col-span-5">
                   <Input
                     label="Nama Produk"
                     required
@@ -909,13 +990,14 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                     autoFocus
                   />
                 </div>
-                <div className="md:col-span-3">
+                <div className="md:col-span-4">
                   <Select
                     label="Kategori"
                     value={form.category_id}
                     onChange={(e) => setForm((f) => ({ ...f, category_id: e.target.value }))}
+                    className="pr-8"
                   >
-                    <option value="">-- Tanpa Kategori --</option>
+                    <option value="">Tidak ada</option>
                     {categories.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.name}
@@ -940,49 +1022,60 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                 </div>
 
                 {/* SKU + Barcode */}
-                <div className="md:col-span-4 flex items-end gap-1.5">
-                  <Input
-                    label="SKU (Kode Barang)"
-                    hint="Kosongkan agar dibuat otomatis."
-                    value={form.sku}
-                    onChange={(e) => setForm((f) => ({ ...f, sku: e.target.value }))}
-                    placeholder="TL-10293"
-                    wrapperClassName="flex-1"
-                    className="font-mono"
-                  />
-                  <Button
-                    variant="outline"
-                    onClick={() => void handleAutoSku()}
-                    title="Buat SKU otomatis"
-                    className="mb-0"
-                  >
-                    <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                  </Button>
+                <div className="md:col-span-4">
+                  <div className="flex items-end gap-1.5">
+                    <Input
+                      label="SKU"
+                      value={form.sku}
+                      onChange={(e) => setForm((f) => ({ ...f, sku: e.target.value }))}
+                      placeholder="TL-10293"
+                      wrapperClassName="flex-1"
+                      className="font-mono"
+                    />
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      onClick={() => void handleAutoSku()}
+                      title="Buat SKU otomatis"
+                      aria-label="Buat SKU otomatis"
+                    >
+                      <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--ink-subtle)]">
+                    Kosongkan agar dibuat otomatis.
+                  </p>
                 </div>
 
-                <div className="md:col-span-5 flex items-end gap-1.5">
-                  <Input
-                    label="Barcode (EAN-13 / Code128)"
-                    value={form.barcode}
-                    onChange={(e) => setForm((f) => ({ ...f, barcode: e.target.value }))}
-                    placeholder="8991234567890"
-                    wrapperClassName="flex-1"
-                    className="font-mono"
-                  />
-                  <Button variant="outline" onClick={() => void handleAutoBarcode()}>
-                    Auto EAN-13
-                  </Button>
+                <div className="md:col-span-5">
+                  <div className="flex items-end gap-1.5">
+                    <Input
+                      label="Barcode"
+                      value={form.barcode}
+                      onChange={(e) => setForm((f) => ({ ...f, barcode: e.target.value }))}
+                      placeholder="8991234567890"
+                      wrapperClassName="flex-1"
+                      className="font-mono"
+                    />
+                    <Button variant="outline" onClick={() => void handleAutoBarcode()}>
+                      Auto EAN-13
+                    </Button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--ink-subtle)]">
+                    Dukungan EAN-13 &amp; Code128.
+                  </p>
                 </div>
 
-                <div className="md:col-span-3 flex items-end">
-                  <div className="h-12 w-full rounded-xl border border-[var(--border)] bg-white flex items-center justify-center p-1 overflow-hidden">
+                <div className="md:col-span-3 flex flex-col gap-1">
+                  <span className="text-sm font-medium text-[var(--ink)]">Preview Barcode</span>
+                  <div className="h-10 w-full rounded-[10px] border border-[var(--border)] bg-white flex items-center justify-center px-2 overflow-hidden">
                     {barcodeSvg ? (
                       <div
-                        className="h-full flex items-center justify-center [&>svg]:max-h-10 [&>svg]:w-auto"
+                        className="h-full flex items-center justify-center [&>svg]:max-h-8 [&>svg]:w-auto"
                         dangerouslySetInnerHTML={{ __html: barcodeSvg }}
                       />
                     ) : (
-                      <span className="text-[11px] text-neutral-400">Preview barcode</span>
+                      <span className="text-[11px] text-neutral-400">Belum ada barcode</span>
                     )}
                   </div>
                 </div>
@@ -1008,7 +1101,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                     </div>
                     <div className="md:col-span-3">
                       <Input
-                        label="Harga Beli Terakhir (Rp)"
+                        label="Harga Beli Terakhir"
                         type="number"
                         min="0"
                         value={form.buy_price_last}
@@ -1021,7 +1114,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
 
                 <div className={canSeeCost ? 'md:col-span-3' : 'md:col-span-6'}>
                   <Input
-                    label="Harga Jual Eceran (Rp)"
+                    label="Harga Jual (Rp)"
                     type="number"
                     min="0"
                     required
@@ -1032,20 +1125,19 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                 </div>
 
                 {canSeeCost && (
-                  <div className="md:col-span-3 flex flex-col justify-end">
+                  <div className="md:col-span-3 flex flex-col gap-1">
+                    <span className="text-sm font-medium text-[var(--ink)]">Estimasi Margin</span>
                     <div
                       className={cn(
-                        'rounded-xl border px-3 py-2 text-xs min-h-10 flex flex-col justify-center',
+                        'rounded-[10px] border px-3 text-xs min-h-10 flex items-center justify-between gap-2',
                         marginInfo.profit < 0
                           ? 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]'
                           : 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]',
                       )}
                     >
-                      <span className="font-semibold text-[10px] uppercase tracking-wide opacity-80">
-                        Estimasi Margin
-                      </span>
-                      <span className="font-extrabold tabular-nums">
-                        {marginInfo.pct.toFixed(1)}% ({formatRupiah(marginInfo.profit)})
+                      <span className="font-extrabold tabular-nums">{marginInfo.pct.toFixed(1)}%</span>
+                      <span className="font-semibold tabular-nums truncate">
+                        {formatRupiah(marginInfo.profit)}
                       </span>
                     </div>
                   </div>
@@ -1054,20 +1146,22 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                 {/* Stock, Min, Rack, Expired */}
                 <div className="md:col-span-3">
                   <Input
-                    label={editingId ? 'Stok Saat Ini (Read-only)' : 'Stok Awal'}
+                    label={editingId ? 'Stok Saat Ini' : 'Stok Awal'}
                     type="number"
                     step="any"
                     min="0"
                     disabled={Boolean(editingId)}
-                    hint={editingId ? 'Ubah stok via menu Pembelian / Opname.' : 'Boleh desimal (mis: 2.5 Kg).'}
                     value={form.stock_qty}
                     onChange={(e) => setForm((f) => ({ ...f, stock_qty: e.target.value }))}
                     className="tabular-nums"
                   />
+                  <p className="mt-1 text-[11px] text-[var(--ink-subtle)]">
+                    {editingId ? 'Ubah via Pembelian / Opname.' : 'Boleh desimal (mis: 2.5 Kg).'}
+                  </p>
                 </div>
                 <div className="md:col-span-3">
                   <Input
-                    label="Stok Minimum (Alert)"
+                    label="Stok Minimum"
                     type="number"
                     step="any"
                     min="0"
@@ -1075,6 +1169,9 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                     onChange={(e) => setForm((f) => ({ ...f, min_stock: e.target.value }))}
                     className="tabular-nums"
                   />
+                  <p className="mt-1 text-[11px] text-[var(--ink-subtle)]">
+                    Batas peringatan stok menipis.
+                  </p>
                 </div>
                 <div className="md:col-span-3">
                   <Input
@@ -1086,7 +1183,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                 </div>
                 <div className="md:col-span-3">
                   <Input
-                    label="Tanggal Kedaluwarsa"
+                    label="Kedaluwarsa"
                     type="date"
                     value={form.expired_date}
                     onChange={(e) => setForm((f) => ({ ...f, expired_date: e.target.value }))}
@@ -1102,14 +1199,25 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                     placeholder="Informasi tambahan, merek, varian, dll."
                   />
                 </div>
-                <div className="md:col-span-3 flex items-center pt-5">
-                  <label className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 px-3 py-2.5 text-sm font-semibold text-[var(--ink)] cursor-pointer w-full">
+                <div className="md:col-span-3 flex flex-col gap-2 pt-5">
+                  <label className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 px-3 py-2 text-xs font-semibold text-[var(--ink)] cursor-pointer w-full">
                     <input
                       type="checkbox"
                       checked={form.is_active}
                       onChange={(e) => setForm((f) => ({ ...f, is_active: e.target.checked }))}
                     />
                     Produk Aktif
+                  </label>
+                  <label className="inline-flex items-center gap-2 rounded-xl border border-[var(--brand)]/35 bg-[var(--brand-soft)]/50 px-3 py-2 text-xs font-bold text-[var(--brand)] cursor-pointer w-full">
+                    <input
+                      type="checkbox"
+                      checked={form.is_bundle}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setForm((f) => ({ ...f, is_bundle: next }));
+                      }}
+                    />
+                    Paket / Bundle (BOM)
                   </label>
                 </div>
               </div>
@@ -1441,6 +1549,154 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                         </div>
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB 5: KOMPONEN PAKET / BUNDLE (BOM) */}
+            {modalTab === 'bundle' && form.is_bundle && (
+              <div className="space-y-3 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-[var(--ink-muted)]">
+                    Saat paket terjual di kasir, stok setiap komponen di bawah akan otomatis dikurangi.
+                    Produk paket tidak boleh berisi paket lain.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    leftIcon={<Plus className="h-3.5 w-3.5" />}
+                    onClick={() =>
+                      setForm((f) => ({
+                        ...f,
+                        bundle_items: [
+                          ...f.bundle_items,
+                          {
+                            component_product_id: bundleCandidates[0]?.id ?? '',
+                            qty: 1,
+                          },
+                        ],
+                      }))
+                    }
+                    disabled={bundleCandidates.length === 0}
+                  >
+                    Tambah Komponen
+                  </Button>
+                </div>
+
+                {bundleCandidatesQuery.isLoading ? (
+                  <div className="py-6 flex justify-center">
+                    <Spinner label="Memuat daftar produk..." />
+                  </div>
+                ) : form.bundle_items.length === 0 ? (
+                  <EmptyState
+                    icon={<Boxes className="h-6 w-6" />}
+                    title="Belum ada komponen paket"
+                    description="Contoh: Paket Sembako Hemat = 1x Beras 5Kg + 1x Minyak 2L + 1x Gula 1Kg."
+                  />
+                ) : (
+                  <div className="space-y-2.5">
+                    {form.bundle_items.map((item, idx) => {
+                      const prod = bundleCandidates.find((c) => c.id === item.component_product_id);
+                      return (
+                        <div
+                          key={idx}
+                          className="grid grid-cols-12 gap-2 items-end rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3"
+                        >
+                          <div className="col-span-7 sm:col-span-6">
+                            <Select
+                              label="Produk Komponen"
+                              value={item.component_product_id}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setForm((f) => ({
+                                  ...f,
+                                  bundle_items: f.bundle_items.map((x, i) =>
+                                    i === idx ? { ...x, component_product_id: val } : x,
+                                  ),
+                                }));
+                              }}
+                            >
+                              <option value="">Pilih produk...</option>
+                              {bundleCandidates.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name} ({formatNumber(c.stock_qty)} {c.base_unit})
+                                </option>
+                              ))}
+                            </Select>
+                          </div>
+                          <div className="col-span-4 sm:col-span-2">
+                            <Input
+                              label={`Qty${prod ? ` (${prod.base_unit})` : ''}`}
+                              type="number"
+                              min="0.001"
+                              step="any"
+                              value={item.qty}
+                              onChange={(e) => {
+                                const val = Math.max(0, parseFloat(e.target.value) || 0);
+                                setForm((f) => ({
+                                  ...f,
+                                  bundle_items: f.bundle_items.map((x, i) =>
+                                    i === idx ? { ...x, qty: val } : x,
+                                  ),
+                                }));
+                              }}
+                              className="tabular-nums font-bold"
+                            />
+                          </div>
+                          {canSeeCost && (
+                            <div className="col-span-10 sm:col-span-3 flex flex-col justify-end pb-1.5 text-xs">
+                              <span className="text-[10px] uppercase text-[var(--ink-subtle)]">
+                                Subtotal HPP
+                              </span>
+                              <span className="font-bold tabular-nums text-[var(--ink)]">
+                                {formatRupiah(prod ? prod.buy_price_avg * item.qty : 0)}
+                              </span>
+                            </div>
+                          )}
+                          <div className={canSeeCost ? 'col-span-2 sm:col-span-1 flex justify-end' : 'col-span-1 flex justify-end'}>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              aria-label="Hapus komponen paket"
+                              onClick={() =>
+                                setForm((f) => ({
+                                  ...f,
+                                  bundle_items: f.bundle_items.filter((_, i) => i !== idx),
+                                }))
+                              }
+                            >
+                              <Trash2 className="h-4 w-4 text-[var(--danger)]" />
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {canSeeCost && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--brand-soft)] px-4 py-3 text-xs">
+                        <div>
+                          <span className="font-semibold text-[var(--brand)]">
+                            Total HPP Komponen Otomatis
+                          </span>
+                          <p className="text-base font-black text-[var(--brand)] tabular-nums">
+                            {formatRupiah(bundleHppTotal)}
+                          </p>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[var(--ink-muted)]">Harga Jual Paket:</span>{' '}
+                          <strong className="tabular-nums">{formatRupiah(marginInfo.sell)}</strong>
+                          <p
+                            className={cn(
+                              'font-bold tabular-nums',
+                              marginInfo.profit < 0 ? 'text-[var(--danger)]' : 'text-[var(--success)]',
+                            )}
+                          >
+                            Margin: {marginInfo.pct.toFixed(1)}% ({formatRupiah(marginInfo.profit)})
+                          </p>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

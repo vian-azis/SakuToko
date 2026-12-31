@@ -3,9 +3,12 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Banknote,
+  Copy,
   Edit3,
   FolderTree,
+  Gift,
   History,
+  MessageCircle,
   Phone,
   Plus,
   Printer,
@@ -20,6 +23,7 @@ import { ApiError, api, printHtmlDocument } from '../lib/api';
 import {
   formatDateIndo,
   formatDateTimeIndo,
+  formatNumber,
   formatRupiah,
   parseCurrencyInput,
   playBeep,
@@ -192,8 +196,16 @@ export default function CategoriesSuppliersPage({
     name: string;
     totalDebt: number;
     creditLimit?: number;
+    points?: number;
   } | null>(null);
-  const [historySubTab, setHistorySubTab] = useState<'sales' | 'payments'>('sales');
+  const [historySubTab, setHistorySubTab] = useState<'sales' | 'payments' | 'points'>('sales');
+  const [waReminder, setWaReminder] = useState<{
+    customerName: string;
+    phone: string;
+    text: string;
+    waUrl: string;
+  } | null>(null);
+  const [waBusyId, setWaBusyId] = useState<string | null>(null);
 
   // Queries
   const categoriesQuery = useQuery({
@@ -227,6 +239,33 @@ export default function CategoriesSuppliersPage({
       }),
     enabled: Boolean(historyParty),
   });
+
+  const historyPointsQuery = useQuery({
+    queryKey: ['customer-points', historyParty?.id],
+    queryFn: () => api.customers.listPoints(historyParty!.id, 50),
+    enabled: Boolean(historyParty && historyParty.partyType === 'CUSTOMER' && historySubTab === 'points'),
+  });
+
+  const handleOpenWaReminder = async (c: Customer) => {
+    setWaBusyId(c.id);
+    try {
+      const res = await api.printer.whatsappDebtReminder(c.id);
+      setWaReminder({
+        customerName: c.name,
+        phone: res.phone,
+        text: res.text,
+        waUrl: res.wa_url,
+      });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menyiapkan pengingat WA',
+        description: err instanceof ApiError ? err.message : undefined,
+        tone: 'error',
+      });
+    } finally {
+      setWaBusyId(null);
+    }
+  };
 
   const filteredCategories = useMemo(() => {
     const q = catSearch.trim().toLowerCase();
@@ -949,8 +988,11 @@ export default function CategoriesSuppliersPage({
                             </div>
                           </div>
                         </td>
-                        <td className="text-center text-xs font-bold tabular-nums text-[var(--brand)]">
-                          {c.points}
+                        <td className="text-center whitespace-nowrap">
+                          <Badge tone={c.points > 0 ? 'brand' : 'neutral'} className="tabular-nums">
+                            <Gift className="h-3 w-3" aria-hidden="true" />
+                            {formatNumber(c.points)}
+                          </Badge>
                         </td>
                         <td>
                           <Badge tone={c.is_active ? 'brand' : 'neutral'}>
@@ -960,29 +1002,41 @@ export default function CategoriesSuppliersPage({
                         <td className="text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
                             {c.total_debt > 0 && (
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                onClick={() => {
-                                  setPayParty({
-                                    partyType: 'CUSTOMER',
-                                    id: c.id,
-                                    name: c.name,
-                                    totalDebt: c.total_debt,
-                                  });
-                                  setPayAmountInput(String(c.total_debt));
-                                  setPayMethod('CASH');
-                                  setPayNotes('');
-                                }}
-                              >
-                                Bayar Kasbon
-                              </Button>
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  loading={waBusyId === c.id}
+                                  leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
+                                  title="Tagih kasbon via WhatsApp"
+                                  onClick={() => void handleOpenWaReminder(c)}
+                                >
+                                  Tagih WA
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  onClick={() => {
+                                    setPayParty({
+                                      partyType: 'CUSTOMER',
+                                      id: c.id,
+                                      name: c.name,
+                                      totalDebt: c.total_debt,
+                                    });
+                                    setPayAmountInput(String(c.total_debt));
+                                    setPayMethod('CASH');
+                                    setPayNotes('');
+                                  }}
+                                >
+                                  Bayar Kasbon
+                                </Button>
+                              </>
                             )}
                             <Button
                               size="icon"
                               variant="ghost"
                               className="min-h-8 min-w-8"
-                              title="Riwayat transaksi & cicilan"
+                              title="Riwayat belanja, cicilan & poin"
                               aria-label={`Riwayat ${c.name}`}
                               onClick={() => {
                                 setHistoryParty({
@@ -991,6 +1045,7 @@ export default function CategoriesSuppliersPage({
                                   name: c.name,
                                   totalDebt: c.total_debt,
                                   creditLimit: c.credit_limit,
+                                  points: c.points,
                                 });
                                 setHistorySubTab('sales');
                               }}
@@ -1351,7 +1406,7 @@ export default function CategoriesSuppliersPage({
         {historyParty && (
           <div className="space-y-3">
             {historyParty.partyType === 'CUSTOMER' && (
-              <Tabs<'sales' | 'payments'>
+              <Tabs<'sales' | 'payments' | 'points'>
                 ariaLabel="Riwayat pelanggan"
                 variant="pill"
                 value={historySubTab}
@@ -1359,11 +1414,61 @@ export default function CategoriesSuppliersPage({
                 tabs={[
                   { id: 'sales', label: 'Riwayat Belanja', icon: <Receipt className="h-4 w-4" /> },
                   { id: 'payments', label: 'Riwayat Cicilan', icon: <Banknote className="h-4 w-4" /> },
+                  {
+                    id: 'points',
+                    label: 'Riwayat Poin',
+                    icon: <Gift className="h-4 w-4" />,
+                    badge: historyParty.points,
+                  },
                 ]}
               />
             )}
 
-            {historySubTab === 'sales' && historyParty.partyType === 'CUSTOMER' ? (
+            {historySubTab === 'points' && historyParty.partyType === 'CUSTOMER' ? (
+              historyPointsQuery.isLoading ? (
+                <div className="py-8 flex justify-center">
+                  <Spinner />
+                </div>
+              ) : (historyPointsQuery.data ?? []).length === 0 ? (
+                <EmptyState
+                  icon={<Gift className="h-6 w-6" />}
+                  title="Belum ada mutasi poin member"
+                  description="Poin otomatis bertambah dari transaksi selesai saat program loyalitas aktif."
+                />
+              ) : (
+                <TableContainer ariaLabel="Riwayat poin loyalitas pelanggan" maxHeightClass="max-h-80">
+                  <thead>
+                    <tr>
+                      <th>Tanggal</th>
+                      <th>Keterangan</th>
+                      <th className="text-right">Perubahan</th>
+                      <th className="text-right">Saldo Akhir</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(historyPointsQuery.data ?? []).map((pt) => (
+                      <tr key={pt.id}>
+                        <td className="text-xs text-[var(--ink-muted)] whitespace-nowrap">
+                          {formatDateTimeIndo(pt.created_at)}
+                        </td>
+                        <td className="text-xs">{pt.reason}</td>
+                        <td
+                          className={cn(
+                            'text-right text-xs font-extrabold tabular-nums',
+                            pt.delta >= 0 ? 'text-[var(--success)]' : 'text-[var(--danger)]',
+                          )}
+                        >
+                          {pt.delta >= 0 ? `+${formatNumber(pt.delta)}` : formatNumber(pt.delta)}
+                        </td>
+                        <td className="text-right text-xs font-bold tabular-nums">
+                          {formatNumber(pt.balance_after)} poin
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </TableContainer>
+              )
+            ) : historySubTab === 'sales' && historyParty.partyType === 'CUSTOMER' ? (
               historySalesQuery.isLoading ? (
                 <div className="py-8 flex justify-center">
                   <Spinner />
@@ -1444,6 +1549,52 @@ export default function CategoriesSuppliersPage({
             )}
           </div>
         )}
+      </Dialog>
+
+      {/* ===== DIALOG: PENGINGAT KASBON WHATSAPP ===== */}
+      <Dialog
+        open={Boolean(waReminder)}
+        onClose={() => setWaReminder(null)}
+        title={`Pengingat Kasbon — ${waReminder?.customerName ?? ''}`}
+        description={
+          waReminder?.phone
+            ? `Tujuan WhatsApp: ${waReminder.phone}`
+            : 'Nomor HP pelanggan belum diisi — Anda tetap bisa menyalin atau memilih kontak di WhatsApp.'
+        }
+        size="md"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setWaReminder(null)}>
+              Tutup
+            </Button>
+            <Button
+              variant="outline"
+              leftIcon={<Copy className="h-4 w-4" />}
+              onClick={() => {
+                if (!waReminder) return;
+                void navigator.clipboard.writeText(waReminder.text).then(() => {
+                  addToast({ title: 'Pesan disalin!', description: 'Siap ditempel ke WhatsApp.', tone: 'success' });
+                });
+              }}
+            >
+              Salin Teks
+            </Button>
+            <Button
+              variant="success"
+              leftIcon={<MessageCircle className="h-4 w-4" />}
+              onClick={() => {
+                if (!waReminder) return;
+                window.open(waReminder.waUrl, '_blank', 'noopener,noreferrer');
+              }}
+            >
+              Buka WhatsApp
+            </Button>
+          </>
+        }
+      >
+        <pre className="whitespace-pre-wrap rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/55 p-4 text-xs font-sans leading-relaxed text-[var(--ink)]">
+          {waReminder?.text ?? ''}
+        </pre>
       </Dialog>
     </div>
   );

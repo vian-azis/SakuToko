@@ -438,3 +438,409 @@ async fn end_to_end_server_pairing_ws_revocation_pos_excel_backup() {
     let stopped = mgr.stop().await.expect("stop");
     assert!(!stopped.running);
 }
+
+#[tokio::test]
+async fn phase2_rnd_endpoints_and_display_relay() {
+    let (mgr, base, ws_base, client) = spawn_test_server().await;
+
+    // 1. Onboarding + demo seed
+    let ob: Value = client
+        .post(format!("{base}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko R&D Maju",
+            "tagline": "Tes Fase 2",
+            "address": "Jl. Riset No. 2",
+            "phone": "081200001111",
+            "owner_name": "Pemilik",
+            "owner_username": "owner",
+            "owner_password": "Password123!",
+            "owner_pin": "123456",
+            "seed_demo": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token = ob["token"].as_str().unwrap().to_string();
+
+    // Cashier account for RBAC & bundle component HPP scrub verification
+    client
+        .post(format!("{base}/api/users"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "username": "kasir_rnd",
+            "full_name": "Kasir Uji",
+            "role": "CASHIER",
+            "password": "KasirPassword1!",
+            "pin": "654321"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cashier: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({ "username": "kasir_rnd", "password": "KasirPassword1!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cashier_token = cashier["token"].as_str().unwrap().to_string();
+
+    // 2. Loyalty settings GET/PUT
+    let ls: Value = client
+        .put(format!("{base}/api/store/loyalty"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "enabled": true,
+            "earn_per_rp": 10000,
+            "point_value_rp": 100
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ls["enabled"], true);
+
+    // 3. Fuzzy typo search ("pupk" -> Pupuk Urea)
+    let fuzzy: Value = client
+        .get(format!("{base}/api/products?search=pupk"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fuzzy["fuzzy_matched"], true);
+    assert!(!fuzzy["items"].as_array().unwrap().is_empty());
+
+    // 4. Create component + bundle product -> verify cashier HPP scrub on bundle_items!
+    let comp: Value = client
+        .post(format!("{base}/api/products"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "sku": "CMP-01",
+            "name": "Komponen Kopi Sachet",
+            "base_unit": "Sachet",
+            "buy_price_avg": 2000,
+            "sell_price": 3000,
+            "stock_qty": 10.0,
+            "min_stock": 20.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let comp_id = comp["id"].as_str().unwrap().to_string();
+
+    let bundle: Value = client
+        .post(format!("{base}/api/products"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "sku": "BND-01",
+            "name": "Paket Ngopi 3 Sachet",
+            "base_unit": "Paket",
+            "sell_price": 8500,
+            "is_bundle": true,
+            "bundle_items": [{ "component_product_id": comp_id, "qty": 3.0 }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bundle_id = bundle["id"].as_str().unwrap().to_string();
+
+    let cashier_bundle: Value = client
+        .get(format!("{base}/api/products/{bundle_id}"))
+        .bearer_auth(&cashier_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cashier_bundle["bundle_items"][0]["component_buy_price_avg"],
+        0
+    );
+
+    // 5. Checkout bundle with split CASH (earns 1 point) + DEBT (triggers kasbon WA reminder)
+    let cust: Value = client
+        .post(format!("{base}/api/customers"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "name": "Bu Rina",
+            "phone": "081234567899",
+            "credit_limit": 500000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cust_id = cust["id"].as_str().unwrap().to_string();
+
+    let sale: Value = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "customer_id": cust_id,
+            "items": [{ "product_id": bundle_id, "qty": 2.0 }],
+            "payments": [
+                { "method": "CASH", "amount": 10000 },
+                { "method": "DEBT", "amount": 7000 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sale_id = sale["sale"]["id"].as_str().unwrap().to_string();
+    assert_eq!(sale["sale"]["points_earned"], 1);
+
+    // Component stock deducted 10 -> 4 (2 bundles x 3)
+    let comp_after: Value = client
+        .get(format!("{base}/api/products/{comp_id}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!((comp_after["stock_qty"].as_f64().unwrap() - 4.0).abs() < 0.001);
+
+    // Redeem 1 point on next sale (discount Rp 100) then void it to verify reversal
+    let sale2: Value = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "customer_id": cust_id,
+            "items": [{ "product_id": comp_id, "qty": 1.0 }],
+            "redeem_points": 1,
+            "payments": [{ "method": "CASH", "amount": 2900 }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sale2_id = sale2["sale"]["id"].as_str().unwrap().to_string();
+    assert_eq!(sale2["sale"]["points_redeemed"], 1);
+    assert_eq!(sale2["sale"]["points_discount_amount"], 100);
+
+    let void_resp = client
+        .post(format!("{base}/api/sales/{sale2_id}/void"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "reason": "Salah input uji", "supervisor_pin": "123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(void_resp.status(), StatusCode::OK);
+
+    let pts: Value = client
+        .get(format!("{base}/api/customers/{cust_id}/points?limit=10"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pts.as_array().unwrap().len(), 3); // earn + redeem + void reversal
+
+    let wa_receipt: Value = client
+        .get(format!("{base}/api/printer/whatsapp-receipt/{sale_id}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wa_receipt["phone"], "6281234567899");
+    assert!(wa_receipt["wa_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://wa.me/6281234567899?text="));
+
+    let wa_debt: Value = client
+        .get(format!(
+            "{base}/api/printer/whatsapp-debt-reminder/{cust_id}"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(wa_debt["text"].as_str().unwrap().contains("Bu Rina"));
+
+    // 6. ESC/POS test page + drawer kick bytes
+    let test_page = client
+        .get(format!(
+            "{base}/api/printer/escpos-test-page?paper_width_mm=58"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(test_page.starts_with(&[0x1B, 0x40]));
+
+    let drawer = client
+        .post(format!("{base}/api/printer/drawer-kick"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(drawer.ends_with(&[0x1B, 0x70, 0x00, 0x19, 0xFA]));
+
+    // 7. Reorder suggestions + Draft PO Excel export
+    let reorder: Value = client
+        .get(format!("{base}/api/reports/reorder-suggestions"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!reorder.as_array().unwrap().is_empty());
+
+    let po_xlsx = client
+        .get(format!("{base}/api/excel/export-reorder-po"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(po_xlsx.starts_with(b"PK\x03\x04"));
+
+    // 8. Optimize DB + Backup Health (RBAC: cashier rejected!)
+    assert_eq!(
+        client
+            .post(format!("{base}/api/backups/optimize-db"))
+            .bearer_auth(&cashier_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let diag: Value = client
+        .post(format!("{base}/api/backups/optimize-db"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diag["integrity_status"], "ok");
+
+    let bh: Value = client
+        .get(format!("{base}/api/backups/health"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bh["needs_backup"], true);
+
+    // 9. Customer Display read-only token + WS relay (cannot call REST API!)
+    let disp_info: Value = client
+        .get(format!("{base}/api/wifi/display-info"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let display_token = disp_info["display_token"].as_str().unwrap().to_string();
+    assert!(disp_info["qr_svg"].as_str().unwrap().contains("<svg"));
+    assert_eq!(
+        client
+            .get(format!("{base}/api/products"))
+            .bearer_auth(&display_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (mut display_ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/ws?token={display_token}"))
+            .await
+            .expect("display ws connect");
+    let connected_msg = tokio::time::timeout(Duration::from_secs(3), display_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMsg::Text(ct) = connected_msg else {
+        panic!("expected connected frame");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&ct).unwrap()["client_type"],
+        "display"
+    );
+
+    // Internal barcode event must NOT leak to read-only display socket
+    let _ = client
+        .post(format!("{base}/api/wifi/scan"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "barcode": "8991234567895" }))
+        .send()
+        .await
+        .unwrap();
+
+    let disp_resp = client
+        .post(format!("{base}/api/wifi/display"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "mode": "cart", "grand_total": 17000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disp_resp.status(), StatusCode::OK);
+
+    let ws_ev = tokio::time::timeout(Duration::from_secs(3), display_ws.next())
+        .await
+        .expect("timeout display_cart_updated")
+        .expect("stream")
+        .expect("msg");
+    let WsMsg::Text(txt) = ws_ev else {
+        panic!("expected text frame");
+    };
+    let parsed: Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(parsed["event"], "display_cart_updated");
+    assert_eq!(parsed["snapshot"]["grand_total"], 17000);
+
+    let _ = mgr.stop().await;
+}

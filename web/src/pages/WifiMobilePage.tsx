@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   Laptop,
+  Monitor,
   Power,
   QrCode,
   RefreshCw,
@@ -24,6 +25,7 @@ import { api, ApiError, useRealtimeEvents } from '../lib/api';
 import { formatRelativeIndo, formatTimeIndo, permissionLabel, roleLabel } from '../lib/format';
 import { useAppStore } from '../lib/store';
 import type {
+  DisplayInfoResponse,
   NavRoute,
   PairedDevice,
   PairingCodeResponse,
@@ -146,6 +148,23 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
   // Live activity feed
   const [activities, setActivities] = useState<ActivityItem[]>([]);
 
+  // Customer Display (read-only tablet/phone screen)
+  const [displayInfo, setDisplayInfo] = useState<DisplayInfoResponse | null>(null);
+  const [displayQrUrl, setDisplayQrUrl] = useState<string>('');
+  const [displayLoading, setDisplayLoading] = useState(false);
+
+  const loadDisplayInfo = useCallback(async () => {
+    setDisplayLoading(true);
+    try {
+      const info = await api.wifi.displayInfo();
+      setDisplayInfo(info);
+    } catch {
+      setDisplayInfo(null);
+    } finally {
+      setDisplayLoading(false);
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     try {
       const [st, devs] = await Promise.all([api.wifi.status(), api.wifi.listDevices()]);
@@ -154,6 +173,9 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
       if (st.port) setPortInput(String(st.port));
       if (st.lan_ips?.length) {
         setSelectedIp((prev) => prev || st.lan_ips[0]);
+      }
+      if (st.running) {
+        void loadDisplayInfo();
       }
     } catch (err) {
       addToast({
@@ -164,7 +186,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
     } finally {
       setLoading(false);
     }
-  }, [addToast]);
+  }, [addToast, loadDisplayInfo]);
 
   useEffect(() => {
     void loadData();
@@ -273,6 +295,11 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
     return buildPairingUrl(pairing.url, selectedIp, status?.port ?? (Number(portInput) || 8787));
   }, [pairing, selectedIp, status?.port, portInput]);
 
+  const activeDisplayUrl = useMemo(() => {
+    if (!displayInfo?.url) return '';
+    return buildPairingUrl(displayInfo.url, selectedIp, status?.port ?? (Number(portInput) || 8787));
+  }, [displayInfo?.url, selectedIp, status?.port, portInput]);
+
   // Render crisp SVG QR code as safe data URI
   useEffect(() => {
     if (!activePairingUrl) {
@@ -300,12 +327,40 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
     };
   }, [activePairingUrl]);
 
+  // Render crisp SVG QR code for read-only Customer Display
+  useEffect(() => {
+    if (!activeDisplayUrl) {
+      setDisplayQrUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toString(activeDisplayUrl, {
+      type: 'svg',
+      width: 220,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#042f2e', light: '#ffffff' },
+    })
+      .then((svg) => {
+        if (!cancelled) {
+          setDisplayQrUrl(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDisplayQrUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDisplayUrl]);
+
   const handleToggleServer = async () => {
     setToggling(true);
     try {
       if (status?.running) {
         const next = await api.wifi.stop();
         setStatus(next);
+        setDisplayInfo(null);
         addToast({ title: 'Server WiFi Lokal dihentikan', tone: 'info' });
       } else {
         const port = Number(portInput);
@@ -316,6 +371,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
         const next = await api.wifi.start(port);
         setStatus(next);
         if (next.lan_ips?.length && !selectedIp) setSelectedIp(next.lan_ips[0]);
+        void loadDisplayInfo();
         addToast({ title: 'Server WiFi Lokal aktif!', description: `Berjalan di port ${next.port}.`, tone: 'success' });
       }
     } catch (err) {
@@ -446,32 +502,32 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
       </Card>
 
       {/* Stats */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard
-          label="Status Server LAN"
+          label="Status Server"
           value={status?.running ? `Port ${currentPort}` : 'Berhenti'}
           sublabel={selectedIp || status?.lan_ips?.[0] || 'localhost'}
           tone={status?.running ? 'success' : 'neutral'}
           icon={status?.running ? <Wifi className="h-5 w-5" /> : <WifiOff className="h-5 w-5" />}
         />
         <StatCard
-          label="HP Online Saat Ini"
+          label="HP Online"
           value={onlineCount}
-          sublabel={`${activeDevices.length} perangkat terdaftar`}
+          sublabel={`${activeDevices.length} terdaftar`}
           tone="brand"
           icon={<Smartphone className="h-5 w-5" />}
         />
         <StatCard
-          label="Koneksi Live (WS)"
+          label="Koneksi Live"
           value={status?.connected_ws_clients ?? 0}
-          sublabel="Tab desktop & HP aktif"
+          sublabel="WebSocket aktif"
           tone="info"
           icon={<Laptop className="h-5 w-5" />}
         />
         <StatCard
-          label="Total Scan Diterima"
+          label="Total Scan HP"
           value={totalScans}
-          sublabel="Akumulasi semua perangkat"
+          sublabel="Semua perangkat"
           tone="warning"
           icon={<ScanBarcode className="h-5 w-5" />}
         />
@@ -690,6 +746,103 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
           )}
         </Card>
       </div>
+
+      {/* Read-Only Customer Display Card */}
+      <Card className="border-[var(--info)]/35 bg-gradient-to-br from-[var(--info-soft)]/55 via-[var(--surface)] to-[var(--surface)]">
+        <CardHeader
+          title="Layar Pembeli di Tablet / HP (Gratis!)"
+          subtitle="Ubah tablet Android bekas atau HP kedua jadi layar harga pembeli tanpa kabel tambahan"
+          action={
+            <div className="flex items-center gap-2">
+              <Badge tone="info" dot>
+                100% Read-Only
+              </Badge>
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={displayLoading}
+                leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                onClick={() => void loadDisplayInfo()}
+              >
+                Segarkan
+              </Button>
+            </div>
+          }
+        />
+        {!status?.running ? (
+          <p className="text-sm text-[var(--ink-muted)]">
+            Nyalakan <strong>Server WiFi Lokal</strong> terlebih dahulu untuk mendapatkan tautan &amp; QR Code Layar Pembeli.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-[auto_1fr] items-center">
+            <div className="flex flex-col items-center rounded-2xl border border-[var(--border)] bg-white p-4 text-slate-900 mx-auto md:mx-0">
+              {displayQrUrl ? (
+                <img
+                  src={displayQrUrl}
+                  alt={`QR Code Layar Pembeli ${activeDisplayUrl}`}
+                  className="h-44 w-44 rounded-lg"
+                />
+              ) : (
+                <div className="flex h-44 w-44 items-center justify-center text-xs text-slate-500">
+                  Menyiapkan QR...
+                </div>
+              )}
+              <span className="mt-1.5 text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1">
+                <Monitor className="h-3.5 w-3.5 text-teal-700" aria-hidden="true" />
+                Scan dari tablet pembeli
+              </span>
+            </div>
+            <div className="space-y-3 min-w-0">
+              <p className="text-sm text-[var(--ink-muted)] leading-relaxed">
+                Tautan khusus ini bersifat <strong>100% read-only</strong>: tablet hanya menampilkan{' '}
+                <strong>keranjang belanja, total, dan ucapan terima kasih</strong> secara real-time tanpa akses ke menu kasir, stok, atau laporan.
+              </p>
+              {activeDisplayUrl ? (
+                <div className="space-y-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-subtle)]">
+                    Alamat Layar Pembeli
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-2">
+                    <a
+                      href={activeDisplayUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="flex-1 min-w-0 text-xs font-mono text-[var(--brand)] underline [overflow-wrap:anywhere]"
+                    >
+                      {activeDisplayUrl}
+                    </a>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={copiedKey === 'display' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      onClick={() => void copyText('display', activeDisplayUrl, 'URL Layar Pembeli')}
+                    >
+                      {copiedKey === 'display' ? 'Tersalin' : 'Salin Link'}
+                    </Button>
+                    <a
+                      href={activeDisplayUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)]"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                      Buka
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--warning)]">
+                  Klik Segarkan untuk membuat token Layar Pembeli.
+                </p>
+              )}
+              <p className="text-[11px] text-[var(--ink-subtle)] flex items-start gap-1.5">
+                <Shield className="h-3.5 w-3.5 text-[var(--info)] shrink-0 mt-0.5" aria-hidden="true" />
+                Aman untuk pelanggan: token tampilan tidak bisa memanggil API transaksi atau membaca data toko lain.
+              </p>
+            </div>
+          </div>
+        )}
+      </Card>
 
       {/* Windows Firewall Helper Guide */}
       <Card>

@@ -94,3 +94,19 @@ Pengujian end-to-end terhadap binary standalone `tokoloka-server`:
   - `customers`: **7/7 valid, 0 error**.
   - Zero password hash (`$2y$...`) diekspor.
 - Backup `.zip` + verifikasi SHA-256 (`POST /api/backups/verify`): `200 OK`.
+
+---
+
+## 6. Verifikasi `EXPLAIN QUERY PLAN` Fitur Fase 2 (Skema v4)
+
+Seluruh query baru Fase 2 (`004_rnd_phase2.sql`) diverifikasi menggunakan index tanpa *full table scan*:
+
+| Query Fase 2 | Rencana Eksekusi (`EXPLAIN QUERY PLAN`) |
+| :--- | :--- |
+| `reorder_suggestions` (barang menipis non-paket) | `SCAN products USING INDEX idx_products_low_stock` + `USE TEMP B-TREE FOR ORDER BY` |
+| `reorder_suggestions` (suplier pembelian terakhir) | `SEARCH pi USING INDEX idx_purchase_items_product (product_id=?)` → `SEARCH pu USING PK (id=?)` → `SEARCH s USING PK (id=?) LEFT-JOIN` |
+| `product_bundles` (muat komponen paket) | `SEARCH pb USING PK (bundle_product_id=?)` → `SEARCH p USING PK (id=?)` |
+| `product_bundles` (validasi anti *nested bundle*) | `SEARCH product_bundles USING COVERING INDEX idx_product_bundles_component (component_product_id=?)` |
+| `point_transactions` (riwayat poin pelanggan) | `SEARCH point_transactions USING INDEX idx_point_transactions_customer (customer_id=?)` |
+
+*(Catatan: `reorder_suggestions` memfilter `pu.status = 'RECEIVED' AND pu.supplier_id IS NOT NULL` pada lookup suplier terakhir; keduanya tetap memakai PK lookup dari hasil `idx_purchase_items_product`.)*

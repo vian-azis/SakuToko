@@ -123,14 +123,14 @@ export function StatCard({
       )}
     >
       <div className="min-w-0 flex-1">
-        <p className="text-xs font-semibold uppercase tracking-wide text-[var(--ink-subtle)] truncate">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-subtle)] leading-snug">
           {label}
         </p>
-        <p className="mt-1.5 text-xl sm:text-2xl font-extrabold text-[var(--ink)] tabular-nums truncate">
+        <p className="mt-1.5 text-lg xl:text-xl font-extrabold text-[var(--ink)] tabular-nums leading-tight break-words">
           {value}
         </p>
         {(sublabel || trend) && (
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--ink-muted)] leading-snug">
             {trend && (
               <span
                 className={cn(
@@ -141,14 +141,14 @@ export function StatCard({
                 {trend.label}
               </span>
             )}
-            {sublabel && <span className="truncate">{sublabel}</span>}
+            {sublabel && <span>{sublabel}</span>}
           </div>
         )}
       </div>
       {icon && (
         <div
           className={cn(
-            'flex h-11 w-11 shrink-0 items-center justify-center rounded-xl',
+            'flex h-9 w-9 xl:h-10 xl:w-10 shrink-0 items-center justify-center rounded-xl',
             iconTone[tone],
           )}
           aria-hidden="true"

@@ -21,8 +21,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth_mw::{
-    require_desktop, require_desktop_or_device_perm, require_role, scrub_product_cost_if_needed,
-    Caller,
+    require_desktop, require_desktop_or_device_perm, require_role,
+    scrub_product_detail_cost_if_needed, Caller,
 };
 use crate::error::{ApiError, ApiResult, TooManyRequests};
 use crate::state::{
@@ -44,10 +44,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/verify-pin", post(verify_pin_handler))
         .route("/wifi/pair", post(wifi_pair_handler))
         .route("/media/{*path}", get(serve_media_handler))
-        // Store, Users, Audit
+        // Store, Loyalty, Users, Audit, System
         .route("/store", get(get_store_handler).put(update_store_handler))
         .route("/store/logo", post(upload_store_logo_handler))
         .route("/store/seed-demo", post(seed_demo_handler))
+        .route(
+            "/store/loyalty",
+            get(get_loyalty_settings_handler).put(update_loyalty_settings_handler),
+        )
         .route("/users", get(list_users_handler).post(create_user_handler))
         .route(
             "/users/{id}",
@@ -79,6 +83,7 @@ pub fn build_router(state: AppState) -> Router {
             "/customers/{id}",
             get(get_customer_handler).put(update_customer_handler),
         )
+        .route("/customers/{id}/points", get(list_customer_points_handler))
         // Products, Multi-units, Barcodes, Media upload/cleanup
         .route(
             "/products",
@@ -145,18 +150,38 @@ pub fn build_router(state: AppState) -> Router {
             get(inventory_valuation_handler),
         )
         .route("/reports/debts", get(debt_summary_handler))
+        .route(
+            "/reports/reorder-suggestions",
+            get(reorder_suggestions_handler),
+        )
         // Excel Import / Export
         .route("/excel/template/{kind}", get(excel_template_handler))
         .route("/excel/preview", post(excel_preview_handler))
         .route("/excel/commit", post(excel_commit_handler))
         .route("/excel/export/{kind}", get(excel_export_handler))
-        // Printer & Receipts
+        .route(
+            "/excel/export-reorder-po",
+            get(excel_export_reorder_po_handler),
+        )
+        // Printer, ESC/POS Diagnostics & WhatsApp
         .route("/printer/receipt-html/{sale_id}", get(receipt_html_handler))
         .route("/printer/invoice-html/{sale_id}", get(invoice_html_handler))
         .route("/printer/escpos/{sale_id}", get(escpos_handler))
         .route("/printer/labels-html", post(labels_html_handler))
+        .route("/printer/escpos-test-page", get(printer_test_page_handler))
+        .route("/printer/drawer-kick", post(printer_drawer_kick_handler))
+        .route(
+            "/printer/whatsapp-receipt/{sale_id}",
+            get(whatsapp_receipt_handler),
+        )
+        .route(
+            "/printer/whatsapp-debt-reminder/{customer_id}",
+            get(whatsapp_debt_handler),
+        )
         // Backups & Storage
         .route("/backups/stats", get(storage_stats_handler))
+        .route("/backups/health", get(backup_health_handler))
+        .route("/backups/optimize-db", post(optimize_db_handler))
         .route(
             "/backups",
             get(list_backups_handler).post(create_backup_handler),
@@ -167,14 +192,16 @@ pub fn build_router(state: AppState) -> Router {
             "/backups/download/{file_name}",
             get(download_backup_handler),
         )
-        // WiFi Companion Management & Scan Push
+        // WiFi Companion Management, Display Relay & Scan Push
         .route("/wifi/status", get(wifi_status_handler))
         .route("/wifi/start", post(wifi_start_handler))
         .route("/wifi/stop", post(wifi_stop_handler))
         .route("/wifi/pairing-code", post(wifi_create_pairing_handler))
         .route("/wifi/devices", get(wifi_list_devices_handler))
         .route("/wifi/devices/{id}", delete(wifi_revoke_device_handler))
-        .route("/wifi/scan", post(wifi_scan_handler));
+        .route("/wifi/scan", post(wifi_scan_handler))
+        .route("/wifi/display-info", get(wifi_display_info_handler))
+        .route("/wifi/display", post(wifi_display_broadcast_handler));
 
     // Izinkan CORS hanya dari same-origin / loopback / jaringan LAN privat (RFC 1918).
     let cors = CorsLayer::new()
@@ -690,7 +717,7 @@ async fn list_products_handler(
     )?;
     let mut res = products::list_products(&state.db, &filter)?;
     for item in &mut res.items {
-        scrub_product_cost_if_needed(&caller, &mut item.product);
+        scrub_product_detail_cost_if_needed(&caller, item);
     }
     Ok(Json(res))
 }
@@ -705,7 +732,7 @@ async fn get_product_handler(
         &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
     )?;
     let mut detail = products::get_product_detail(&state.db, &id)?;
-    scrub_product_cost_if_needed(&caller, &mut detail.product);
+    scrub_product_detail_cost_if_needed(&caller, &mut detail);
     Ok(Json(detail))
 }
 
@@ -719,7 +746,7 @@ async fn lookup_barcode_handler(
         &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
     )?;
     let mut res = products::lookup_by_barcode(&state.db, &code)?;
-    scrub_product_cost_if_needed(&caller, &mut res.product.product);
+    scrub_product_detail_cost_if_needed(&caller, &mut res.product);
     Ok(Json(res))
 }
 
@@ -1419,6 +1446,7 @@ async fn excel_export_handler(
 struct ReceiptQuery {
     width: Option<String>,
     paper_width: Option<String>,
+    paper_width_mm: Option<u32>,
     open_drawer: Option<bool>,
 }
 
@@ -1927,7 +1955,7 @@ async fn wifi_scan_handler(
 
     let mut found = products::lookup_by_barcode(&state.db, barcode).ok();
     if let Some(ref mut f) = found {
-        scrub_product_cost_if_needed(&caller, &mut f.product.product);
+        scrub_product_detail_cost_if_needed(&caller, &mut f.product);
     }
 
     let product_detail = found.as_ref().map(|f| &f.product);
@@ -1952,6 +1980,282 @@ async fn wifi_scan_handler(
         "product": product_detail,
         "matched_unit": matched_unit,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 R&D Handlers (Loyalty, PO Suggestions, DB Optimizer, Backup Health,
+// WhatsApp Receipts/Debt Reminders, ESC/POS Diagnostics, Customer Display)
+// ---------------------------------------------------------------------------
+
+async fn get_loyalty_settings_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<LoyaltySettings>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    Ok(Json(store::get_loyalty_settings(&state.db)?))
+}
+
+async fn update_loyalty_settings_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<LoyaltySettings>,
+) -> ApiResult<Json<LoyaltySettings>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::update_loyalty_settings(
+        &state.db, &caller, &req,
+    )?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PointsLimitQuery {
+    limit: Option<i64>,
+}
+
+async fn list_customer_points_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Query(q): Query<PointsLimitQuery>,
+) -> ApiResult<Json<Vec<PointTransaction>>> {
+    require_desktop(&caller)?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    Ok(Json(store::list_point_transactions(&state.db, &id, limit)?))
+}
+
+async fn optimize_db_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<DbDiagnostics>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    Ok(Json(tokoloka_core::db::optimize_database(&state.db)?))
+}
+
+async fn reorder_suggestions_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Vec<SupplierReorderGroup>>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(reports::reorder_suggestions(&state.db)?))
+}
+
+async fn excel_export_reorder_po_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> Result<Response, ApiError> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let groups = reports::reorder_suggestions(&state.db)?;
+    let bytes = excel::export_reorder_po_excel(&store_profile, &groups)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, XLSX_MIME.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"draft_po_tokoloka.xlsx\"".to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn backup_health_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<backup::BackupHealth>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(backup::backup_health(state.db.data_dir())?))
+}
+
+async fn printer_test_page_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<ReceiptQuery>,
+) -> Result<Response, ApiError> {
+    require_desktop(&caller)?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let width_mm: u32 = if let Some(mm) = q.paper_width_mm {
+        if mm <= 60 {
+            58
+        } else {
+            80
+        }
+    } else {
+        let width_str = q
+            .width
+            .or(q.paper_width)
+            .unwrap_or_else(|| store_profile.receipt_paper_width.clone());
+        if width_str.contains("58") {
+            58
+        } else {
+            80
+        }
+    };
+    let bytes = printer::build_escpos_test_page(&store_profile, width_mm);
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"tes_printer_{width_mm}mm.bin\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn printer_drawer_kick_handler(Caller(caller): Caller) -> Result<Response, ApiError> {
+    require_desktop(&caller)?;
+    let bytes = printer::build_escpos_drawer_kick();
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"buka_laci_kas.bin\"".to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn whatsapp_receipt_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(sale_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_desktop(&caller)?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let detail = sales::get_sale_detail(&state.db, &sale_id)?;
+    let phone = detail
+        .sale
+        .customer_id
+        .as_deref()
+        .and_then(|cid| store::get_customer(&state.db, cid).ok())
+        .map(|c| c.phone)
+        .unwrap_or_default();
+    let text = printer::format_whatsapp_receipt(
+        &store_profile,
+        &detail.sale,
+        &detail.items,
+        &detail.payments,
+    );
+    let wa_url = build_wa_share_url(&phone, &text);
+    Ok(Json(json!({
+        "text": text,
+        "phone": normalize_wa_phone(&phone),
+        "wa_url": wa_url,
+    })))
+}
+
+async fn whatsapp_debt_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(customer_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_desktop(&caller)?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let customer = store::get_customer(&state.db, &customer_id)?;
+    let unpaid = sales::list_sales(
+        &state.db,
+        &SaleFilter {
+            customer_id: Some(customer_id),
+            debt_only: Some(true),
+            page: Some(1),
+            page_size: Some(100),
+            ..Default::default()
+        },
+    )?;
+    let text = printer::format_whatsapp_debt_reminder(&store_profile, &customer, &unpaid.items);
+    let wa_url = build_wa_share_url(&customer.phone, &text);
+    Ok(Json(json!({
+        "text": text,
+        "phone": normalize_wa_phone(&customer.phone),
+        "wa_url": wa_url,
+    })))
+}
+
+async fn wifi_display_info_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    require_desktop(&caller)?;
+    let display_token = state.get_or_create_display_token()?;
+    let lan_ips = detect_lan_ips();
+    let primary_ip = lan_ips
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let rt = state.runtime_info();
+    let url = format!(
+        "http://{primary_ip}:{}/display?token={display_token}",
+        rt.port
+    );
+    let qr_svg = render_qr_svg(&url)?;
+    Ok(Json(json!({
+        "display_token": display_token,
+        "url": url,
+        "qr_svg": qr_svg,
+        "lan_ips": lan_ips,
+    })))
+}
+
+async fn wifi_display_broadcast_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    let snapshot = body.get("snapshot").cloned().unwrap_or(body);
+    state.broadcast_event("display_cart_updated", json!({ "snapshot": snapshot }));
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn normalize_wa_phone(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = digits.strip_prefix("00") {
+        rest.to_string()
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        format!("62{rest}")
+    } else if digits.starts_with('8') {
+        format!("62{digits}")
+    } else {
+        digits
+    }
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn build_wa_share_url(phone: &str, text: &str) -> String {
+    let normalized = normalize_wa_phone(phone);
+    let encoded = percent_encode_query(text);
+    if normalized.is_empty() {
+        format!("https://wa.me/?text={encoded}")
+    } else {
+        format!("https://wa.me/{normalized}?text={encoded}")
+    }
 }
 
 // ---------------------------------------------------------------------------

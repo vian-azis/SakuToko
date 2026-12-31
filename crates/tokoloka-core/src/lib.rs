@@ -45,7 +45,7 @@ mod tests {
     fn test_migrations_and_wal_pragmas_file_db() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Database::open_at_dir(dir.path()).expect("open file db");
-        assert_eq!(db.schema_version().expect("schema version"), 3);
+        assert_eq!(db.schema_version().expect("schema version"), 4);
 
         let (journal_mode, fk, temp_store): (String, i64, i64) = db
             .with_conn(|conn| {
@@ -183,7 +183,9 @@ mod tests {
                 expired_date: None,
                 is_active: true,
                 units: None,
+                is_bundle: false,
                 price_tiers: None,
+                bundle_items: None,
             },
         );
         assert!(matches!(forbidden, Err(AppError::Forbidden(_))));
@@ -217,7 +219,9 @@ mod tests {
                 expired_date: None,
                 is_active: true,
                 units: None,
+                is_bundle: false,
                 price_tiers: None,
+                bundle_items: None,
             },
         )
         .expect("create product");
@@ -292,12 +296,14 @@ mod tests {
                     sell_price: 120_000,
                     is_default: false,
                 }]),
+                is_bundle: false,
                 price_tiers: Some(vec![UpsertPriceTierInput {
                     unit_name: None,
                     min_qty: 5.0,
                     price: 3200,
                     label: "Grosir 5+".to_string(),
                 }]),
+                bundle_items: None,
             },
         )
         .expect("create indomie");
@@ -379,6 +385,7 @@ mod tests {
                 apply_tax: Some(false),
                 tax_percent: None,
                 due_date: Some("2027-01-10".to_string()),
+                redeem_points: None,
                 hold_sale_id: None,
                 notes: String::new(),
             },
@@ -425,6 +432,7 @@ mod tests {
                 apply_tax: Some(false),
                 tax_percent: None,
                 due_date: None,
+                redeem_points: None,
                 hold_sale_id: None,
                 notes: String::new(),
             },
@@ -544,7 +552,9 @@ mod tests {
                     sell_price: 125_000,
                     is_default: false,
                 }]),
+                is_bundle: false,
                 price_tiers: None,
+                bundle_items: None,
             },
         )
         .expect("beras");
@@ -768,5 +778,535 @@ mod tests {
             Ok(())
         })
         .expect("eqp assertions");
+    }
+
+    #[test]
+    fn test_bundle_checkout_void_return_and_nested_rejection() {
+        let (db, owner) = setup_owner_db();
+
+        let mk_item = |sku: &str, name: &str, hpp: i64, sell: i64, stock: f64| {
+            products::create_product(
+                &db,
+                &owner,
+                &UpsertProductRequest {
+                    sku: Some(sku.to_string()),
+                    barcode: None,
+                    name: name.to_string(),
+                    category_id: None,
+                    base_unit: "Kg".to_string(),
+                    buy_price_avg: hpp,
+                    buy_price_last: Some(hpp),
+                    sell_price: sell,
+                    stock_qty: stock,
+                    min_stock: 1.0,
+                    rack_location: "A1".to_string(),
+                    description: String::new(),
+                    image_path: None,
+                    thumb_path: None,
+                    expired_date: None,
+                    is_bundle: false,
+                    is_active: true,
+                    units: None,
+                    price_tiers: None,
+                    bundle_items: None,
+                },
+            )
+            .expect("create component")
+        };
+
+        let beras = mk_item("BRS-C", "Beras Component", 12_000, 15_000, 20.0);
+        let gula = mk_item("GUL-C", "Gula Component", 15_000, 18_000, 10.0);
+
+        let paket = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("PKT-LEBARAN".to_string()),
+                barcode: None,
+                name: "Paket Sembako Hemat".to_string(),
+                category_id: None,
+                base_unit: "Paket".to_string(),
+                buy_price_avg: 0, // auto-computed from components
+                buy_price_last: None,
+                sell_price: 85_000,
+                stock_qty: 99.0, // ignored for bundles
+                min_stock: 5.0,
+                rack_location: "P1".to_string(),
+                description: "2kg beras + 1kg gula".to_string(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: true,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: Some(vec![
+                    UpsertBundleComponentInput {
+                        component_product_id: beras.product.id.clone(),
+                        qty: 2.0,
+                    },
+                    UpsertBundleComponentInput {
+                        component_product_id: gula.product.id.clone(),
+                        qty: 1.0,
+                    },
+                ]),
+            },
+        )
+        .expect("create bundle");
+
+        assert!(paket.product.is_bundle);
+        assert_eq!(paket.product.stock_qty, 0.0);
+        assert_eq!(paket.product.buy_price_avg, 2 * 12_000 + 15_000);
+        assert_eq!(paket.bundle_items.len(), 2);
+
+        // Reject nested bundle (paket inside another bundle)
+        let nested = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("PKT-NEST".to_string()),
+                barcode: None,
+                name: "Paket Nested".to_string(),
+                category_id: None,
+                base_unit: "Paket".to_string(),
+                buy_price_avg: 0,
+                buy_price_last: None,
+                sell_price: 100_000,
+                stock_qty: 0.0,
+                min_stock: 0.0,
+                rack_location: String::new(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: true,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: Some(vec![UpsertBundleComponentInput {
+                    component_product_id: paket.product.id.clone(),
+                    qty: 1.0,
+                }]),
+            },
+        );
+        assert!(matches!(nested, Err(AppError::Validation(_))));
+
+        // Checkout 2 Paket => deducts 4kg beras, 2kg gula; HPP = 2 * 39_000 = 78_000
+        let sale = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: paket.product.id.clone(),
+                    unit_name: None,
+                    qty: 2.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 170_000,
+                    reference: String::new(),
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("bundle checkout");
+        assert_eq!(sale.sale.hpp_total, 78_000);
+        assert!(
+            (products::get_product_detail(&db, &beras.product.id)
+                .unwrap()
+                .product
+                .stock_qty
+                - 16.0)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (products::get_product_detail(&db, &gula.product.id)
+                .unwrap()
+                .product
+                .stock_qty
+                - 8.0)
+                .abs()
+                < 0.001
+        );
+
+        // Ensure SALE_BUNDLE movement recorded
+        let movs = inventory::list_stock_movements(
+            &db,
+            &StockMovementFilter {
+                product_id: Some(beras.product.id.clone()),
+                movement_type: Some("SALE_BUNDLE".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("bundle movement");
+        assert_eq!(movs.total, 1);
+
+        // Return 1 Paket with restock => beras 16 -> 18, gula 8 -> 9
+        sales::create_sale_return(
+            &db,
+            &owner,
+            &CreateSaleReturnRequest {
+                sale_id: sale.sale.id.clone(),
+                items: vec![SaleReturnItemInput {
+                    sale_item_id: sale.items[0].id.clone(),
+                    qty: 1.0,
+                    restock: true,
+                }],
+                refund_method: "CASH".to_string(),
+                reason: "Kelebihan beli".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        )
+        .expect("return bundle");
+        assert!(
+            (products::get_product_detail(&db, &beras.product.id)
+                .unwrap()
+                .product
+                .stock_qty
+                - 18.0)
+                .abs()
+                < 0.001
+        );
+
+        // Void remaining 1 Paket => beras 18 -> 20, gula 9 -> 10
+        sales::void_sale(
+            &db,
+            &owner,
+            &sale.sale.id,
+            &VoidSaleRequest {
+                reason: "Batal pesan".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        )
+        .expect("void bundle");
+        assert!(
+            (products::get_product_detail(&db, &beras.product.id)
+                .unwrap()
+                .product
+                .stock_qty
+                - 20.0)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (products::get_product_detail(&db, &gula.product.id)
+                .unwrap()
+                .product
+                .stock_qty
+                - 10.0)
+                .abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn test_loyalty_earn_redeem_and_void_reversal() {
+        let (db, owner) = setup_owner_db();
+        store::update_loyalty_settings(
+            &db,
+            &owner,
+            &LoyaltySettings {
+                enabled: true,
+                earn_per_rp: 10_000,
+                point_value_rp: 500,
+            },
+        )
+        .expect("set loyalty");
+
+        let cust = store::create_customer(
+            &db,
+            &owner,
+            &UpsertCustomerRequest {
+                code: Some("MBR-1".to_string()),
+                name: "Member Setia".to_string(),
+                phone: "08123".to_string(),
+                address: String::new(),
+                notes: String::new(),
+                credit_limit: 0,
+                is_active: true,
+            },
+        )
+        .expect("customer");
+
+        let item = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("LOY-1".to_string()),
+                barcode: None,
+                name: "Minyak Kemasan 2L".to_string(),
+                category_id: None,
+                base_unit: "Pouch".to_string(),
+                buy_price_avg: 30_000,
+                buy_price_last: None,
+                sell_price: 50_000,
+                stock_qty: 20.0,
+                min_stock: 2.0,
+                rack_location: "B1".to_string(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: false,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: None,
+            },
+        )
+        .expect("item");
+
+        // Sale 1: Rp 50.000 => earns 5 points
+        let s1 = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: item.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 50_000,
+                    reference: String::new(),
+                }],
+                customer_id: Some(cust.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("sale 1");
+        assert_eq!(s1.sale.points_earned, 5);
+        assert_eq!(store::get_customer(&db, &cust.id).unwrap().points, 5);
+
+        // Sale 2: redeem 4 points (4 * 500 = Rp 2.000 discount) -> grand_total 48.000 -> earns 4 points -> final balance 5 - 4 + 4 = 5
+        let s2 = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: item.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 48_000,
+                    reference: String::new(),
+                }],
+                customer_id: Some(cust.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: Some(4),
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("sale 2");
+        assert_eq!(s2.sale.points_redeemed, 4);
+        assert_eq!(s2.sale.points_discount_amount, 2_000);
+        assert_eq!(s2.sale.grand_total, 48_000);
+        assert_eq!(s2.sale.points_earned, 4);
+        assert_eq!(store::get_customer(&db, &cust.id).unwrap().points, 5);
+
+        // Void sale 2 => balance stays 5 (refund 4, clawback 4)
+        sales::void_sale(
+            &db,
+            &owner,
+            &s2.sale.id,
+            &VoidSaleRequest {
+                reason: "Salah input".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        )
+        .expect("void s2");
+        assert_eq!(store::get_customer(&db, &cust.id).unwrap().points, 5);
+
+        // Void sale 1 => balance returns to 0
+        sales::void_sale(
+            &db,
+            &owner,
+            &s1.sale.id,
+            &VoidSaleRequest {
+                reason: "Batal".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        )
+        .expect("void s1");
+        assert_eq!(store::get_customer(&db, &cust.id).unwrap().points, 0);
+
+        let txns = store::list_point_transactions(&db, &cust.id, 20).expect("point txns");
+        assert_eq!(txns.len(), 5);
+    }
+
+    #[test]
+    fn test_fuzzy_typo_search_fallback() {
+        let (db, owner) = setup_owner_db();
+        auth::seed_demo_data(&db, &owner).expect("seed");
+
+        // Exact FTS5 search must have fuzzy_matched == false
+        let exact = products::list_products(
+            &db,
+            &ProductFilter {
+                search: Some("pupuk".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("exact search");
+        assert!(exact.total >= 1);
+        assert!(!exact.fuzzy_matched);
+
+        // Typo "pupk" -> Pupuk
+        let fuzzy1 = products::list_products(
+            &db,
+            &ProductFilter {
+                search: Some("pupk".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("fuzzy pupk");
+        assert!(fuzzy1.fuzzy_matched);
+        assert!(fuzzy1
+            .items
+            .iter()
+            .any(|p| p.product.name.contains("Pupuk")));
+
+        // Typo "minyk" -> Minyak
+        let fuzzy2 = products::list_products(
+            &db,
+            &ProductFilter {
+                search: Some("minyk".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("fuzzy minyk");
+        assert!(fuzzy2.fuzzy_matched);
+        assert!(fuzzy2
+            .items
+            .iter()
+            .any(|p| p.product.name.contains("Minyak")));
+    }
+
+    #[test]
+    fn test_reorder_suggestions_and_db_diagnostics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open_at_dir(dir.path()).expect("open file db");
+        let owner = auth::complete_onboarding(
+            &db,
+            &OnboardingRequest {
+                store_name: "Toko Diag".to_string(),
+                tagline: String::new(),
+                address: String::new(),
+                phone: String::new(),
+                owner_name: "Bos".to_string(),
+                owner_username: "bos".to_string(),
+                owner_password: "password123".to_string(),
+                owner_pin: Some("123456".to_string()),
+                seed_demo: true,
+            },
+        )
+        .expect("onboard")
+        .context;
+
+        let sup = store::create_supplier(
+            &db,
+            &owner,
+            &UpsertSupplierRequest {
+                code: Some("SUP-PREF".to_string()),
+                name: "CV Utama".to_string(),
+                contact_person: "Pak Ali".to_string(),
+                phone: "081299990000".to_string(),
+                address: String::new(),
+                notes: String::new(),
+                is_active: true,
+            },
+        )
+        .expect("sup");
+
+        // Record a purchase for one low-stock item (Telur) so it groups under CV Utama
+        let telur = products::list_products(
+            &db,
+            &ProductFilter {
+                search: Some("Telur".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("find telur")
+        .items
+        .into_iter()
+        .next()
+        .expect("telur exists");
+
+        inventory::create_purchase(
+            &db,
+            &owner,
+            &CreatePurchaseRequest {
+                supplier_id: Some(sup.id.clone()),
+                invoice_ref: "SJ-PO".to_string(),
+                hpp_method: Some(HppMethod::Last),
+                payment_method: "CASH".to_string(),
+                discount_amount: 0,
+                tax_amount: 0,
+                paid_amount: None,
+                due_date: None,
+                notes: String::new(),
+                items: vec![PurchaseItemInput {
+                    product_id: telur.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0, // stays below min_stock (15.5 <= 20)
+                    unit_cost: 26_000,
+                    expired_date: None,
+                }],
+            },
+        )
+        .expect("po");
+
+        let groups = reports::reorder_suggestions(&db).expect("reorder suggestions");
+        assert!(!groups.is_empty());
+        let cv_group = groups
+            .iter()
+            .find(|g| g.supplier_id.as_deref() == Some(sup.id.as_str()))
+            .expect("CV Utama group");
+        assert_eq!(cv_group.items[0].sku, "TLR-001");
+        assert!((cv_group.items[0].suggested_qty - 25.0).abs() < 0.001); // ceil(20*2 - 15.5) = 25
+
+        let diag = db::optimize_database(&db).expect("optimize db");
+        assert_eq!(diag.integrity_status.to_lowercase(), "ok");
+        assert_eq!(diag.schema_version, 4);
+        assert_eq!(diag.journal_mode.to_lowercase(), "wal");
+        assert!(diag.index_count >= 25);
+        assert!(diag.size_after_bytes > 0);
+        assert!(diag
+            .table_counts
+            .iter()
+            .any(|t| t.table == "products" && t.rows == 24));
     }
 }

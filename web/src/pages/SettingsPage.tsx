@@ -4,6 +4,7 @@ import {
   Database,
   Download,
   Eye,
+  Gift,
   HardDrive,
   History,
   KeyRound,
@@ -14,12 +15,14 @@ import {
   Save,
   Settings,
   ShieldCheck,
+  Sparkles,
   Store,
   Trash2,
   Upload,
   Users,
   Edit3,
   AlertTriangle,
+  Wrench,
 } from 'lucide-react';
 import { api, ApiError, downloadBlob, printHtmlDocument, resolveMediaUrl } from '../lib/api';
 import {
@@ -32,9 +35,12 @@ import {
 import { useAppStore } from '../lib/store';
 import type {
   AuditLog,
+  BackupHealth,
   BackupInfo,
   BackupManifest,
+  DbDiagnostics,
   HppMethod,
+  LoyaltySettings,
   MediaSaveResult,
   NavRoute,
   StorageStats,
@@ -119,6 +125,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
   // Backup State
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+  const [backupHealth, setBackupHealth] = useState<BackupHealth | null>(null);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
   const [backupLoading, setBackupLoading] = useState(false);
   const [backupNote, setBackupNote] = useState('');
@@ -128,13 +135,31 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   const [verifyingFile, setVerifyingFile] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<BackupInfo | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [dbDiag, setDbDiag] = useState<DbDiagnostics | null>(null);
+  const [optimizingDb, setOptimizingDb] = useState(false);
+
+  // Loyalty Points State
+  const [loyalty, setLoyalty] = useState<LoyaltySettings>({
+    enabled: false,
+    earn_per_rp: 10000,
+    point_value_rp: 100,
+  });
+  const [savingLoyalty, setSavingLoyalty] = useState(false);
+
+  // Hardware ESC/POS Diagnostic State
+  const [testingEscpos, setTestingEscpos] = useState(false);
+  const [kickingDrawer, setKickingDrawer] = useState(false);
 
   const loadStore = useCallback(async () => {
     setProfileLoading(true);
     try {
-      const data = await api.store.get();
+      const [data, loyaltyData] = await Promise.all([
+        api.store.get(),
+        api.store.getLoyaltySettings().catch(() => null),
+      ]);
       setForm(data);
       setStoreGlobal(data);
+      if (loyaltyData) setLoyalty(loyaltyData);
     } catch (err) {
       if (storeFromGlobal) setForm(storeFromGlobal);
       addToast({
@@ -187,15 +212,125 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     if (!isOwner) return;
     setBackupLoading(true);
     try {
-      const [stats, list] = await Promise.all([api.backups.storageStats(), api.backups.list()]);
+      const [stats, list, health] = await Promise.all([
+        api.backups.storageStats(),
+        api.backups.list(),
+        api.backups.health().catch(() => null),
+      ]);
       setStorageStats(stats);
       setBackups(list);
+      setBackupHealth(health);
     } catch (err) {
       addToast({ title: 'Gagal memuat data backup', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
     } finally {
       setBackupLoading(false);
     }
   }, [isOwner, addToast]);
+
+  const handleSaveLoyalty = async () => {
+    const earnPer = Math.max(100, Math.round(Number(loyalty.earn_per_rp) || 0));
+    const pointVal = Math.max(1, Math.round(Number(loyalty.point_value_rp) || 0));
+    setSavingLoyalty(true);
+    try {
+      const updated = await api.store.updateLoyaltySettings({
+        enabled: loyalty.enabled,
+        earn_per_rp: earnPer,
+        point_value_rp: pointVal,
+      });
+      setLoyalty(updated);
+      addToast({ title: 'Pengaturan Poin Member disimpan', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menyimpan pengaturan poin',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setSavingLoyalty(false);
+    }
+  };
+
+  const handleEscposTestPage = async () => {
+    setTestingEscpos(true);
+    try {
+      const mm = form.receipt_paper_width === '58mm' ? 58 : 80;
+      const res = await api.printer.escposTestPage(mm);
+      if (res.blob) {
+        downloadBlob(res.blob, `escpos_test_${mm}mm.bin`);
+        addToast({
+          title: `File tes ESC/POS (${mm}mm) diunduh`,
+          description: `${res.bytes_len ?? res.blob.size} byte siap dikirim ke printer thermal.`,
+          tone: 'success',
+        });
+      } else {
+        addToast({
+          title: 'Halaman tes thermal terkirim!',
+          description: res.message || `Printer: ${res.printer_name || 'Default'} (${res.bytes_len ?? 0} byte).`,
+          tone: 'success',
+        });
+      }
+    } catch (err) {
+      addToast({
+        title: 'Gagal mencetak halaman tes thermal',
+        description: err instanceof ApiError ? err.message : 'Pastikan printer thermal ESC/POS terhubung.',
+        tone: 'error',
+      });
+    } finally {
+      setTestingEscpos(false);
+    }
+  };
+
+  const handleDrawerKick = async () => {
+    setKickingDrawer(true);
+    try {
+      const res = await api.printer.drawerKick();
+      if (res.blob) {
+        downloadBlob(res.blob, 'escpos_drawer_kick.bin');
+        addToast({
+          title: 'Pulsa buka laci kas (.bin) diunduh',
+          description: 'Kirim file ESC p 0 25 250 ke printer thermal (mode desktop mengirim otomatis).',
+          tone: 'info',
+        });
+      } else {
+        addToast({
+          title: 'Sinyal buka laci kas terkirim!',
+          description: res.message || `Printer: ${res.printer_name || 'Default'}.`,
+          tone: 'success',
+        });
+      }
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengirim sinyal laci kas',
+        description: err instanceof ApiError ? err.message : 'Pastikan kabel RJ11 & printer terhubung.',
+        tone: 'error',
+      });
+    } finally {
+      setKickingDrawer(false);
+    }
+  };
+
+  const handleOptimizeDb = async () => {
+    setOptimizingDb(true);
+    try {
+      const diag = await api.backups.optimizeDb();
+      setDbDiag(diag);
+      const saved = Math.max(0, diag.size_before_bytes - diag.size_after_bytes);
+      addToast({
+        title: 'Optimasi database selesai!',
+        description: `Integritas: ${diag.integrity_status}${saved > 0 ? ` • Hemat ${formatBytes(saved)}` : ''}`,
+        tone: diag.integrity_status.toLowerCase() === 'ok' ? 'success' : 'warning',
+      });
+      void loadBackups();
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengoptimalkan database',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setOptimizingDb(false);
+    }
+  };
 
   useEffect(() => {
     if (tab === 'users') void loadUsers();
@@ -296,29 +431,6 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       </body></html>`;
     printHtmlDocument(html, width);
     addToast({ title: `Mengirim test cetak (${width})`, tone: 'info' });
-  };
-
-  const handleTestDrawer = async () => {
-    try {
-      const sales = await api.sales.list({ page: 1, page_size: 1 });
-      const latest = sales.items[0];
-      if (!latest) {
-        addToast({
-          title: 'Belum ada transaksi contoh',
-          description: 'Lakukan 1 transaksi POS terlebih dahulu untuk menguji perintah ESC/POS laci kasir.',
-          tone: 'warning',
-        });
-        return;
-      }
-      await api.printer.printEscpos(latest.id, true);
-      addToast({ title: 'Sinyal buka laci kasir (ESC/POS) terkirim', tone: 'success' });
-    } catch (err) {
-      addToast({
-        title: 'Gagal mengirim sinyal laci kasir',
-        description: err instanceof ApiError ? err.message : 'Pastikan printer thermal ESC/POS terhubung.',
-        tone: 'error',
-      });
-    }
   };
 
   // Users CRUD
@@ -526,6 +638,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       {/* TAB 1: PROFIL TOKO */}
       {tab === 'profile' && (
         profileLoading ? <Skeleton className="h-64" /> : (
+          <div className="space-y-5">
           <Card>
             <CardHeader
               title="Identitas & Profil Toko"
@@ -652,6 +765,91 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </div>
             )}
           </Card>
+
+          <Card>
+            <CardHeader
+              title="Program Poin Member (Loyalty)"
+              subtitle="Berikan poin belanja otomatis bagi pelanggan terdaftar untuk ditukar potongan harga di kasir"
+              action={
+                <Badge tone={loyalty.enabled ? 'success' : 'neutral'} dot>
+                  {loyalty.enabled ? 'Aktif' : 'Nonaktif'}
+                </Badge>
+              }
+            />
+            <div className="space-y-4">
+              <label className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={isCashier}
+                  checked={loyalty.enabled}
+                  onChange={(e) => setLoyalty((prev) => ({ ...prev, enabled: e.target.checked }))}
+                  className="h-4 w-4"
+                />
+                <div>
+                  <p className="text-sm font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                    <Gift className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                    Aktifkan Program Poin Member
+                  </p>
+                  <p className="text-xs text-[var(--ink-muted)]">
+                    Pelanggan yang dipilih saat checkout akan mendapat poin otomatis dan bisa menukarnya jadi diskon nota.
+                  </p>
+                </div>
+              </label>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Input
+                  label="Belanja per 1 Poin (Rp)"
+                  type="number"
+                  min={100}
+                  step={500}
+                  disabled={isCashier || !loyalty.enabled}
+                  value={loyalty.earn_per_rp}
+                  onChange={(e) =>
+                    setLoyalty((prev) => ({ ...prev, earn_per_rp: Number(e.target.value) || 0 }))
+                  }
+                  hint="Misal 10.000 = belanja Rp 50.000 dapat 5 poin"
+                />
+                <Input
+                  label="Nilai Tukar 1 Poin (Rp)"
+                  type="number"
+                  min={1}
+                  step={50}
+                  disabled={isCashier || !loyalty.enabled}
+                  value={loyalty.point_value_rp}
+                  onChange={(e) =>
+                    setLoyalty((prev) => ({ ...prev, point_value_rp: Number(e.target.value) || 0 }))
+                  }
+                  hint="Misal 100 = 10 poin memotong tagihan Rp 1.000"
+                />
+              </div>
+
+              {loyalty.enabled && loyalty.earn_per_rp > 0 && loyalty.point_value_rp > 0 && (
+                <div className="rounded-xl border border-[var(--brand)]/25 bg-[var(--brand-soft)] px-4 py-2.5 text-xs text-[var(--ink)] flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                  <span>
+                    Simulasi: Belanja <strong>{formatRupiah(100000)}</strong> → dapat{' '}
+                    <strong>{Math.floor(100000 / loyalty.earn_per_rp)} poin</strong> senilai{' '}
+                    <strong>{formatRupiah(Math.floor(100000 / loyalty.earn_per_rp) * loyalty.point_value_rp)}</strong>{' '}
+                    ({((loyalty.point_value_rp / loyalty.earn_per_rp) * 100).toFixed(2)}% cashback poin).
+                  </span>
+                </div>
+              )}
+
+              {!isCashier && (
+                <div className="flex justify-end pt-1">
+                  <Button
+                    variant="primary"
+                    loading={savingLoyalty}
+                    leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => void handleSaveLoyalty()}
+                  >
+                    Simpan Poin Member
+                  </Button>
+                </div>
+              )}
+            </div>
+          </Card>
+          </div>
         )
       )}
 
@@ -669,8 +867,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 value={paperWidth}
                 onChange={(e) => setForm({ ...form, receipt_paper_width: e.target.value })}
                 options={[
-                  { value: '58mm', label: 'Thermal 58mm (32 karakter / mini)' },
-                  { value: '80mm', label: 'Thermal 80mm (48 karakter / standar)' },
+                  { value: '58mm', label: 'Thermal 58mm (32 kar)' },
+                  { value: '80mm', label: 'Thermal 80mm (48 kar)' },
                 ]}
               />
               <Select
@@ -678,19 +876,19 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 value={form.printer_mode ?? 'browser'}
                 onChange={(e) => setForm({ ...form, printer_mode: e.target.value })}
                 options={[
-                  { value: 'browser', label: 'Browser Print (Semua Printer / PDF)' },
-                  { value: 'escpos', label: 'Raw ESC/POS (Thermal USB/LAN Cepat)' },
+                  { value: 'browser', label: 'Browser Print / PDF' },
+                  { value: 'escpos', label: 'Raw ESC/POS (Thermal)' },
                 ]}
               />
               <Input
                 label="Nama Printer (Opsional)"
-                placeholder="Contoh: POS-80 / Epson TM-T82"
+                placeholder="Contoh: POS-80 / TM-T82"
                 value={form.printer_name ?? ''}
                 onChange={(e) => setForm({ ...form, printer_name: e.target.value })}
               />
               <Input
                 label="Teks QR Footer (Opsional)"
-                placeholder="Contoh: WA 0812xxxx / instagram.com/toko"
+                placeholder="Contoh: WA 0812xxxx"
                 value={form.receipt_qr_text ?? ''}
                 onChange={(e) => setForm({ ...form, receipt_qr_text: e.target.value })}
               />
@@ -789,15 +987,25 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
                   onClick={handleTestPrint}
                 >
-                  Test Cetak Struk
+                  Test Cetak Struk (Browser)
                 </Button>
                 <Button
                   variant="outline"
                   size="sm"
-                  leftIcon={<KeyRound className="h-4 w-4" aria-hidden="true" />}
-                  onClick={() => void handleTestDrawer()}
+                  loading={testingEscpos}
+                  leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleEscposTestPage()}
                 >
-                  Test Buka Laci
+                  Cetak Halaman Tes Thermal
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={kickingDrawer}
+                  leftIcon={<KeyRound className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleDrawerKick()}
+                >
+                  Tes Buka Laci Kas
                 </Button>
               </div>
               {!isCashier && (
@@ -1125,32 +1333,76 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       {/* TAB 5: BACKUP & RESTORE */}
       {tab === 'backup' && (
         <div className="space-y-5">
+          {backupHealth && (
+            <div
+              className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
+                backupHealth.needs_backup
+                  ? 'border-[var(--warning)]/45 bg-[var(--warning-soft)]'
+                  : 'border-[var(--success)]/35 bg-[var(--success-soft)]'
+              }`}
+              role="status"
+            >
+              <div className="flex items-start gap-3">
+                {backupHealth.needs_backup ? (
+                  <AlertTriangle className="h-5 w-5 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <ShieldCheck className="h-5 w-5 text-[var(--success)] shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <div>
+                  <p className="text-sm font-bold text-[var(--ink)]">
+                    {backupHealth.needs_backup
+                      ? backupHealth.total_backups === 0
+                        ? 'Belum ada cadangan database — buat backup pertama Anda sekarang!'
+                        : `Sudah lebih dari 24 jam belum backup! (${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : '-'})`
+                      : `Kesehatan Backup Aman — Cadangan terakhir ${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : 'baru saja'}`}
+                  </p>
+                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                    {backupHealth.latest_file_name
+                      ? `${backupHealth.latest_file_name} • Total ${formatNumber(backupHealth.total_backups)} file (${formatBytes(backupHealth.total_bytes)})`
+                      : 'Backup otomatis harian melindungi seluruh transaksi & stok toko Anda.'}
+                  </p>
+                </div>
+              </div>
+              {backupHealth.needs_backup && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={creatingBackup}
+                  leftIcon={<Database className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleCreateBackup()}
+                >
+                  Backup Sekarang
+                </Button>
+              )}
+            </div>
+          )}
+
           {storageStats && (
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <StatCard
-                label="Ukuran Database"
+                label="Database"
                 value={formatBytes(storageStats.db_bytes)}
                 sublabel={`WAL: ${formatBytes(storageStats.wal_bytes)}`}
                 icon={<Database className="h-5 w-5" />}
                 tone="brand"
               />
               <StatCard
-                label="Media Gambar WebP"
+                label="Media WebP"
                 value={formatBytes(storageStats.media_bytes)}
-                sublabel={`${formatNumber(storageStats.media_files)} file tersimpan`}
+                sublabel={`${formatNumber(storageStats.media_files)} file`}
                 icon={<HardDrive className="h-5 w-5" />}
                 tone="info"
               />
               <StatCard
-                label="Total File Backup"
+                label="File Backup"
                 value={formatNumber(storageStats.backup_files)}
                 sublabel={formatBytes(storageStats.backup_bytes)}
                 icon={<ShieldCheck className="h-5 w-5" />}
                 tone="success"
               />
               <StatCard
-                label="Mode Penyimpanan"
-                value={storageStats.portable_mode ? 'Portable USB' : 'AppData Lokal'}
+                label="Mode Simpan"
+                value={storageStats.portable_mode ? 'Portable' : 'AppData'}
                 sublabel={storageStats.data_dir}
                 icon={<HardDrive className="h-5 w-5" />}
                 tone="warning"
@@ -1230,6 +1482,88 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </Button>
             </Card>
           </div>
+
+          <Card className="space-y-4">
+            <CardHeader
+              title="Diagnostik & Optimalkan Database"
+              subtitle="Jalankan PRAGMA optimize, ANALYZE, WAL checkpoint, VACUUM & integrity_check agar SQLite tetap cepat dan ramping"
+              action={
+                <Button
+                  variant="outline"
+                  loading={optimizingDb}
+                  leftIcon={<Wrench className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleOptimizeDb()}
+                >
+                  Optimalkan &amp; Cek Kesehatan
+                </Button>
+              }
+            />
+            {dbDiag ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={dbDiag.integrity_status.toLowerCase() === 'ok' ? 'success' : 'danger'} dot>
+                    Integritas: {dbDiag.integrity_status.toUpperCase()}
+                  </Badge>
+                  <Badge tone="brand">Mode: {dbDiag.journal_mode.toUpperCase()}</Badge>
+                  <Badge tone="info">Schema v{dbDiag.schema_version}</Badge>
+                  <Badge tone="neutral">{formatNumber(dbDiag.index_count)} indeks aktif</Badge>
+                  <span className="text-xs text-[var(--ink-subtle)] ml-auto">
+                    Dicek: {formatDateTimeIndo(dbDiag.optimized_at)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <StatCard
+                    label="Ukuran Sebelum"
+                    value={formatBytes(dbDiag.size_before_bytes)}
+                    sublabel={`Freelist: ${formatNumber(dbDiag.freelist_before)} hal`}
+                    tone="neutral"
+                  />
+                  <StatCard
+                    label="Ukuran Sesudah"
+                    value={formatBytes(dbDiag.size_after_bytes)}
+                    sublabel={`Freelist: ${formatNumber(dbDiag.freelist_after)} hal`}
+                    tone="success"
+                  />
+                  <StatCard
+                    label="Ruang Dihemat"
+                    value={formatBytes(Math.max(0, dbDiag.size_before_bytes - dbDiag.size_after_bytes))}
+                    sublabel={`${formatNumber(dbDiag.page_count)} hal × ${formatBytes(dbDiag.page_size)}`}
+                    tone="brand"
+                  />
+                  <StatCard
+                    label="Total Indeks"
+                    value={formatNumber(dbDiag.index_count)}
+                    sublabel="FTS5 + Composite + Partial"
+                    tone="info"
+                  />
+                </div>
+
+                {dbDiag.table_counts.length > 0 && (
+                  <div>
+                    <p className="text-xs font-bold uppercase tracking-wide text-[var(--ink-subtle)] mb-2">
+                      Jumlah Baris Tabel Utama
+                    </p>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 text-xs">
+                      {dbDiag.table_counts.map((tc) => (
+                        <div
+                          key={tc.table}
+                          className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 px-3 py-2"
+                        >
+                          <span className="font-mono text-[var(--ink-muted)] truncate">{tc.table}</span>
+                          <strong className="tabular-nums text-[var(--ink)] ml-2">{formatNumber(tc.rows)}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--ink-muted)]">
+                Belum ada diagnostik dijalankan pada sesi ini. Klik <strong>Optimalkan &amp; Cek Kesehatan</strong> untuk membersihkan ruang kosong database dan memverifikasi integritas tabel.
+              </p>
+            )}
+          </Card>
 
           <Card>
             <CardHeader

@@ -29,7 +29,9 @@ portable.flag
 .env.*
 !.env.example
 
-# OS & editor files
+# OS, Python & editor files
+__pycache__/
+*.py[cod]
 .DS_Store
 Thumbs.db
 desktop.ini

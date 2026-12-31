@@ -13,6 +13,8 @@ pub struct PagedResult<T> {
     pub page: i64,
     pub page_size: i64,
     pub total_pages: i64,
+    #[serde(default)]
+    pub fuzzy_matched: bool,
 }
 
 impl<T> PagedResult<T> {
@@ -30,6 +32,7 @@ impl<T> PagedResult<T> {
             page: safe_page,
             page_size: safe_size,
             total_pages,
+            fuzzy_matched: false,
         }
     }
 }
@@ -439,6 +442,23 @@ pub struct PriceTier {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductBundleItem {
+    pub component_product_id: String,
+    pub component_sku: String,
+    pub component_name: String,
+    pub component_base_unit: String,
+    pub component_stock_qty: f64,
+    pub component_buy_price_avg: i64,
+    pub qty: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertBundleComponentInput {
+    pub component_product_id: String,
+    pub qty: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Product {
     pub id: String,
     pub sku: String,
@@ -457,6 +477,8 @@ pub struct Product {
     pub image_path: Option<String>,
     pub thumb_path: Option<String>,
     pub expired_date: Option<String>,
+    #[serde(default)]
+    pub is_bundle: bool,
     pub is_active: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -468,6 +490,8 @@ pub struct ProductDetail {
     pub product: Product,
     pub units: Vec<ProductUnit>,
     pub price_tiers: Vec<PriceTier>,
+    #[serde(default)]
+    pub bundle_items: Vec<ProductBundleItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -539,12 +563,16 @@ pub struct UpsertProductRequest {
     pub thumb_path: Option<String>,
     #[serde(default)]
     pub expired_date: Option<String>,
+    #[serde(default)]
+    pub is_bundle: bool,
     #[serde(default = "default_true")]
     pub is_active: bool,
     #[serde(default)]
     pub units: Option<Vec<UpsertProductUnitInput>>,
     #[serde(default)]
     pub price_tiers: Option<Vec<UpsertPriceTierInput>>,
+    #[serde(default)]
+    pub bundle_items: Option<Vec<UpsertBundleComponentInput>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +711,12 @@ pub struct Sale {
     pub debt_amount: i64,
     pub change_amount: i64,
     pub returned_amount: i64,
+    #[serde(default)]
+    pub points_earned: i64,
+    #[serde(default)]
+    pub points_redeemed: i64,
+    #[serde(default)]
+    pub points_discount_amount: i64,
     pub due_date: Option<String>,
     pub hold_label: Option<String>,
     pub notes: String,
@@ -767,6 +801,8 @@ pub struct CheckoutRequest {
     pub apply_tax: Option<bool>,
     #[serde(default)]
     pub tax_percent: Option<f64>,
+    #[serde(default)]
+    pub redeem_points: Option<i64>,
     #[serde(default)]
     pub due_date: Option<String>,
     #[serde(default)]
@@ -1506,6 +1542,74 @@ pub struct BackupInfo {
     pub note: String,
     pub is_auto: bool,
     pub sha256: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 R&D: Loyalty Points, Smart Reorder PO, DB Optimizer & Diagnostics
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoyaltySettings {
+    pub enabled: bool,
+    pub earn_per_rp: i64,
+    pub point_value_rp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointTransaction {
+    pub id: String,
+    pub customer_id: String,
+    pub sale_id: Option<String>,
+    pub delta: i64,
+    pub balance_after: i64,
+    pub reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReorderSuggestionItem {
+    pub product_id: String,
+    pub sku: String,
+    pub name: String,
+    pub base_unit: String,
+    pub stock_qty: f64,
+    pub min_stock: f64,
+    pub suggested_qty: f64,
+    pub last_buy_price: i64,
+    pub estimated_cost: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupplierReorderGroup {
+    pub supplier_id: Option<String>,
+    pub supplier_name: String,
+    pub supplier_phone: String,
+    pub items: Vec<ReorderSuggestionItem>,
+    pub total_items: usize,
+    pub total_estimated_cost: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbTableCount {
+    pub table: String,
+    pub rows: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbDiagnostics {
+    pub db_path: String,
+    pub journal_mode: String,
+    pub schema_version: i64,
+    pub integrity_status: String,
+    pub size_before_bytes: u64,
+    pub size_after_bytes: u64,
+    pub freelist_before: i64,
+    pub freelist_after: i64,
+    pub page_size: i64,
+    pub page_count: i64,
+    pub index_count: i64,
+    pub table_counts: Vec<DbTableCount>,
+    pub optimized_at: String,
 }
 
 fn default_true() -> bool {

@@ -1,11 +1,12 @@
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::json;
 
 use crate::db::{new_id, next_doc_no, now_iso, write_audit, Database};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AuthContext, Category, Customer, HppMethod, StoreProfile, Supplier, UpdateStoreProfileRequest,
-    UpsertCategoryRequest, UpsertCustomerRequest, UpsertSupplierRequest,
+    AuthContext, Category, Customer, HppMethod, LoyaltySettings, PointTransaction, StoreProfile,
+    Supplier, UpdateStoreProfileRequest, UpsertCategoryRequest, UpsertCustomerRequest,
+    UpsertSupplierRequest,
 };
 
 fn map_store_profile(row: &Row<'_>) -> rusqlite::Result<StoreProfile> {
@@ -730,5 +731,149 @@ pub fn update_customer(
             Some(&json!({ "credit_limit": req.credit_limit })),
         )?;
         Ok(c)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Customer Loyalty Points (Poin Member)
+// ---------------------------------------------------------------------------
+
+pub fn get_loyalty_settings_conn(conn: &Connection) -> LoyaltySettings {
+    let read_kv = |key: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM app_kv WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
+
+    let enabled = read_kv("loyalty_enabled")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let earn_per_rp = read_kv("loyalty_earn_per_rp")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(10_000);
+    let point_value_rp = read_kv("loyalty_point_value_rp")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(100);
+
+    LoyaltySettings {
+        enabled,
+        earn_per_rp,
+        point_value_rp,
+    }
+}
+
+pub fn get_loyalty_settings(db: &Database) -> AppResult<LoyaltySettings> {
+    db.with_conn(|conn| Ok(get_loyalty_settings_conn(conn)))
+}
+
+pub fn update_loyalty_settings(
+    db: &Database,
+    actor: &AuthContext,
+    req: &LoyaltySettings,
+) -> AppResult<LoyaltySettings> {
+    if !actor.role.can_manage_catalog() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik atau Manajer yang dapat mengubah pengaturan poin member.".to_string(),
+        ));
+    }
+    if req.earn_per_rp <= 0 {
+        return Err(AppError::Validation(
+            "Nominal belanja per 1 poin harus lebih dari Rp 0.".to_string(),
+        ));
+    }
+    if req.point_value_rp < 0 {
+        return Err(AppError::Validation(
+            "Nilai tukar per 1 poin tidak boleh negatif.".to_string(),
+        ));
+    }
+    let now = now_iso();
+    db.with_tx(|tx| {
+        let pairs = [
+            ("loyalty_enabled", if req.enabled { "1" } else { "0" }.to_string()),
+            ("loyalty_earn_per_rp", req.earn_per_rp.to_string()),
+            ("loyalty_point_value_rp", req.point_value_rp.to_string()),
+        ];
+        for (k, v) in pairs {
+            tx.execute(
+                "INSERT INTO app_kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![k, v, now],
+            )?;
+        }
+        write_audit(
+            tx,
+            actor,
+            "LOYALTY_SETTINGS_UPDATE",
+            "app_kv",
+            Some("loyalty"),
+            &format!(
+                "Atur poin member: aktif={}, per Rp {}, nilai 1 poin = Rp {}",
+                req.enabled, req.earn_per_rp, req.point_value_rp
+            ),
+            None,
+        )?;
+        Ok(req.clone())
+    })
+}
+
+pub fn record_point_transaction(
+    conn: &Connection,
+    customer_id: &str,
+    sale_id: Option<&str>,
+    delta: i64,
+    balance_after: i64,
+    reason: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO point_transactions (id, customer_id, sale_id, delta, balance_after, reason, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            new_id(),
+            customer_id,
+            sale_id,
+            delta,
+            balance_after,
+            reason,
+            now_iso()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_point_transactions(
+    db: &Database,
+    customer_id: &str,
+    limit: i64,
+) -> AppResult<Vec<PointTransaction>> {
+    let lim = limit.clamp(1, 200);
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, customer_id, sale_id, delta, balance_after, reason, created_at
+             FROM point_transactions
+             WHERE customer_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![customer_id, lim], |r| {
+                Ok(PointTransaction {
+                    id: r.get(0)?,
+                    customer_id: r.get(1)?,
+                    sale_id: r.get(2)?,
+                    delta: r.get(3)?,
+                    balance_after: r.get(4)?,
+                    reason: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     })
 }

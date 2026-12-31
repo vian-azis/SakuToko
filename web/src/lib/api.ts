@@ -1,8 +1,10 @@
 import { useEffect, useRef } from 'react';
 import { useAppStore } from './store';
+import type { CustomerDisplaySnapshot } from './display';
 import type {
   AuditFilter,
   AuditLog,
+  BackupHealth,
   BackupInfo,
   BackupManifest,
   BarcodeLabelConfig,
@@ -22,8 +24,10 @@ import type {
   CreateUserRequest,
   Customer,
   DashboardSummary,
+  DbDiagnostics,
   DebtPayment,
   DebtSummaryReport,
+  DisplayInfoResponse,
   ExportKind,
   HoldSaleRequest,
   ImportCommitRequest,
@@ -33,6 +37,7 @@ import type {
   LoginPasswordRequest,
   LoginPinRequest,
   LoginResponse,
+  LoyaltySettings,
   ManualStockAdjustRequest,
   MediaSaveResult,
   OnboardingRequest,
@@ -42,12 +47,14 @@ import type {
   PairedDevice,
   PairingCodeResponse,
   PagedResult,
+  PointTransaction,
   Product,
   ProductDetail,
   ProductFilter,
   ProfitLossReport,
   Purchase,
   PurchaseDetail,
+  RawPrinterActionResult,
   RealtimeEvent,
   ReportFilter,
   Sale,
@@ -63,6 +70,7 @@ import type {
   StorageStats,
   StoreProfile,
   Supplier,
+  SupplierReorderGroup,
   TemplateKind,
   UpdateStoreProfileRequest,
   UpdateUserRequest,
@@ -74,6 +82,7 @@ import type {
   User,
   UserRole,
   VoidSaleRequest,
+  WhatsappMessageResponse,
   WifiPermission,
   WifiServerStatus,
 } from '../types';
@@ -362,6 +371,17 @@ export const api = {
         method: 'POST',
         tauriCmd: 'seed_demo_data',
       }),
+    getLoyaltySettings: () =>
+      request<LoyaltySettings>('/api/store/loyalty', {
+        tauriCmd: 'get_loyalty_settings',
+      }),
+    updateLoyaltySettings: (data: LoyaltySettings) =>
+      request<LoyaltySettings>('/api/store/loyalty', {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_loyalty_settings',
+        tauriArgs: { req: data },
+      }),
   },
 
   // Users & Audit Logs
@@ -480,6 +500,12 @@ export const api = {
         body: data,
         tauriCmd: 'update_customer',
         tauriArgs: { id, req: data },
+      }),
+    listPoints: (customerId: string, limit = 50) =>
+      request<PointTransaction[]>(`/api/customers/${customerId}/points`, {
+        query: { limit },
+        tauriCmd: 'list_point_transactions',
+        tauriArgs: { customerId, limit },
       }),
   },
 
@@ -780,6 +806,10 @@ export const api = {
       request<DebtSummaryReport>('/api/reports/debts', {
         tauriCmd: 'debt_summary_report',
       }),
+    reorderSuggestions: () =>
+      request<SupplierReorderGroup[]>('/api/reports/reorder-suggestions', {
+        tauriCmd: 'reorder_suggestions',
+      }),
   },
 
   // Excel Import / Export
@@ -809,6 +839,10 @@ export const api = {
         query: filter,
         blob: true,
       }),
+    exportReorderPo: () =>
+      request<Blob>('/api/excel/export-reorder-po', {
+        blob: true,
+      }),
   },
 
   // Printer & Receipts
@@ -833,12 +867,52 @@ export const api = {
         blob: true,
       }),
     printEscpos: (saleId: string, openDrawer = false) =>
-      request<{ ok: boolean; bytes_len?: number; message?: string }>(`/api/printer/escpos/${saleId}`, {
+      request<RawPrinterActionResult>(`/api/printer/escpos/${saleId}`, {
         method: 'GET',
         query: openDrawer ? { open_drawer: true } : undefined,
         tauriCmd: 'print_sale_escpos',
         tauriArgs: { saleId, openDrawer },
       }),
+    whatsappReceipt: (saleId: string) =>
+      request<WhatsappMessageResponse>(`/api/printer/whatsapp-receipt/${saleId}`, {
+        tauriCmd: 'format_whatsapp_receipt',
+        tauriArgs: { saleId },
+      }),
+    whatsappDebtReminder: (customerId: string) =>
+      request<WhatsappMessageResponse>(`/api/printer/whatsapp-debt-reminder/${customerId}`, {
+        tauriCmd: 'format_whatsapp_debt_reminder',
+        tauriArgs: { customerId },
+      }),
+    escposTestPage: async (paperWidthMm: 58 | 80 = 58): Promise<RawPrinterActionResult> => {
+      if (isTauri()) {
+        return tauriInvoke<RawPrinterActionResult>('print_raw_escpos_test_page', { paperWidthMm });
+      }
+      const blob = await request<Blob>('/api/printer/escpos-test-page', {
+        query: { paper_width_mm: paperWidthMm },
+        blob: true,
+      });
+      return {
+        ok: true,
+        bytes_len: blob.size,
+        message: `File tes ESC/POS ${paperWidthMm}mm siap (${blob.size} byte).`,
+        blob,
+      };
+    },
+    drawerKick: async (): Promise<RawPrinterActionResult> => {
+      if (isTauri()) {
+        return tauriInvoke<RawPrinterActionResult>('open_cash_drawer', {});
+      }
+      const blob = await request<Blob>('/api/printer/drawer-kick', {
+        method: 'POST',
+        blob: true,
+      });
+      return {
+        ok: true,
+        bytes_len: blob.size,
+        message: `Perintah buka laci kas siap (${blob.size} byte).`,
+        blob,
+      };
+    },
   },
 
   // Backups & Storage
@@ -846,6 +920,15 @@ export const api = {
     storageStats: () =>
       request<StorageStats>('/api/backups/stats', {
         tauriCmd: 'get_storage_stats',
+      }),
+    health: () =>
+      request<BackupHealth>('/api/backups/health', {
+        tauriCmd: 'backup_health',
+      }),
+    optimizeDb: () =>
+      request<DbDiagnostics>('/api/backups/optimize-db', {
+        method: 'POST',
+        tauriCmd: 'optimize_database',
       }),
     list: () =>
       request<BackupInfo[]>('/api/backups', {
@@ -927,6 +1010,17 @@ export const api = {
         body: data,
         preferDeviceToken,
       }),
+    displayInfo: () =>
+      request<DisplayInfoResponse>('/api/wifi/display-info', {
+        tauriCmd: 'get_display_info',
+      }),
+    publishDisplay: (snapshot: CustomerDisplaySnapshot) =>
+      request<{ ok: boolean }>('/api/wifi/display', {
+        method: 'POST',
+        body: { snapshot },
+        tauriCmd: 'publish_display_snapshot',
+        tauriArgs: { snapshot },
+      }),
   },
 
   // Mobile Companion Endpoints (phone over WiFi)
@@ -949,19 +1043,21 @@ export const api = {
 export interface UseRealtimeOptions {
   enabled?: boolean;
   preferDeviceToken?: boolean;
+  tokenOverride?: string | null;
 }
 
 export function useRealtimeEvents(
   onEvent: (event: RealtimeEvent) => void,
   options: UseRealtimeOptions = {},
 ): void {
-  const { enabled = true, preferDeviceToken = false } = options;
+  const { enabled = true, preferDeviceToken = false, tokenOverride = null } = options;
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
 
-  const token = useAppStore((s) =>
+  const storeToken = useAppStore((s) =>
     preferDeviceToken ? s.deviceToken ?? s.token : s.token ?? s.deviceToken,
   );
+  const token = tokenOverride || storeToken;
   const setWsConnected = useAppStore((s) => s.setWsConnected);
 
   useEffect(() => {

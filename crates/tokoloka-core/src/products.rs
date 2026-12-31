@@ -6,8 +6,9 @@ use crate::db::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AuthContext, BarcodeLookupResult, PagedResult, PriceTier, Product, ProductDetail,
-    ProductFilter, ProductUnit, UpsertPriceTierInput, UpsertProductRequest, UpsertProductUnitInput,
+    AuthContext, BarcodeLookupResult, PagedResult, PriceTier, Product, ProductBundleItem,
+    ProductDetail, ProductFilter, ProductUnit, UpsertBundleComponentInput, UpsertPriceTierInput,
+    UpsertProductRequest, UpsertProductUnitInput,
 };
 
 fn map_product(row: &Row<'_>) -> rusqlite::Result<Product> {
@@ -29,6 +30,7 @@ fn map_product(row: &Row<'_>) -> rusqlite::Result<Product> {
         image_path: row.get("image_path")?,
         thumb_path: row.get("thumb_path")?,
         expired_date: row.get("expired_date")?,
+        is_bundle: row.get::<_, i64>("is_bundle").unwrap_or(0) != 0,
         is_active: row.get::<_, i64>("is_active")? != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -80,6 +82,32 @@ fn load_tiers(conn: &Connection, product_id: &str) -> AppResult<Vec<PriceTier>> 
     Ok(out)
 }
 
+pub fn load_bundle_items(conn: &Connection, product_id: &str) -> AppResult<Vec<ProductBundleItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT pb.component_product_id, p.sku, p.name, p.base_unit, p.stock_qty, p.buy_price_avg, pb.qty
+         FROM product_bundles pb
+         JOIN products p ON p.id = pb.component_product_id
+         WHERE pb.bundle_product_id = ?1
+         ORDER BY p.name ASC",
+    )?;
+    let rows = stmt.query_map(params![product_id], |row| {
+        Ok(ProductBundleItem {
+            component_product_id: row.get(0)?,
+            component_sku: row.get(1)?,
+            component_name: row.get(2)?,
+            component_base_unit: row.get(3)?,
+            component_stock_qty: row.get(4)?,
+            component_buy_price_avg: row.get(5)?,
+            qty: row.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 pub fn get_product_detail_conn(conn: &Connection, id: &str) -> AppResult<ProductDetail> {
     let product = conn
         .query_row(
@@ -94,10 +122,16 @@ pub fn get_product_detail_conn(conn: &Connection, id: &str) -> AppResult<Product
         .ok_or_else(|| AppError::NotFound("Produk tidak ditemukan.".to_string()))?;
     let units = load_units(conn, &product.id)?;
     let price_tiers = load_tiers(conn, &product.id)?;
+    let bundle_items = if product.is_bundle {
+        load_bundle_items(conn, &product.id)?
+    } else {
+        Vec::new()
+    };
     Ok(ProductDetail {
         product,
         units,
         price_tiers,
+        bundle_items,
     })
 }
 
@@ -125,6 +159,114 @@ pub fn build_fts_query(raw: &str) -> Option<String> {
     }
 }
 
+/// Jarak Damerau-Levenshtein (OSA) untuk mencocokkan salah ketik seperti "pupk" -> "pupuk" atau "minyk" -> "minyak".
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let n = a_chars.len();
+    let m = b_chars.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(n + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(m + 1) {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            let mut val = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1
+                && j > 1
+                && a_chars[i - 1] == b_chars[j - 2]
+                && a_chars[i - 2] == b_chars[j - 1]
+            {
+                val = val.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = val;
+        }
+    }
+    dp[n][m]
+}
+
+fn is_ordered_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut h_iter = haystack.chars();
+    for c in needle.chars() {
+        if !h_iter.any(|hc| hc == c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fuzzy_match_score(query: &str, name: &str, sku: &str) -> Option<usize> {
+    let q_norm: Vec<String> = query
+        .split_whitespace()
+        .map(|t| {
+            t.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if q_norm.is_empty() {
+        return None;
+    }
+
+    let combined = format!("{name} {sku}");
+    let target_tokens: Vec<String> = combined
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|t| t.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if target_tokens.is_empty() {
+        return None;
+    }
+
+    let mut total_cost = 0usize;
+    for qt in &q_norm {
+        let qlen = qt.chars().count();
+        let max_dist = if qlen <= 4 {
+            1
+        } else if qlen <= 7 {
+            2
+        } else {
+            3
+        };
+        let mut best: Option<usize> = None;
+        for tt in &target_tokens {
+            let tlen = tt.chars().count();
+            if tt == qt || tt.starts_with(qt.as_str()) {
+                best = Some(0);
+                break;
+            }
+            if tt.contains(qt.as_str()) {
+                best = Some(best.map_or(1, |b| b.min(1)));
+                continue;
+            }
+            if tlen.abs_diff(qlen) <= max_dist {
+                let d = damerau_levenshtein(qt, tt);
+                if d <= max_dist {
+                    best = Some(best.map_or(d, |b| b.min(d)));
+                }
+            } else if qlen >= 4 && tlen <= qlen + 2 && is_ordered_subsequence(qt, tt) {
+                best = Some(best.map_or(2, |b| b.min(2)));
+            }
+        }
+        total_cost += best?;
+    }
+    Some(total_cost)
+}
+
 pub fn list_products(
     db: &Database,
     filter: &ProductFilter,
@@ -137,8 +279,13 @@ pub fn list_products(
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let mut join_fts = false;
+        let search_trimmed = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        if let Some(search) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(search) = search_trimmed {
             if let Some(fts_q) = build_fts_query(search) {
                 join_fts = true;
                 clauses.push("products_fts MATCH ?".to_string());
@@ -191,6 +338,58 @@ pub fn list_products(
         let count_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let total: i64 = conn.query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))?;
 
+        if total == 0 && join_fts {
+            if let Some(search) = search_trimmed.filter(|s| s.chars().count() >= 3) {
+                let mut f_clauses = Vec::new();
+                let mut f_args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+                if !filter.include_inactive.unwrap_or(false) {
+                    f_clauses.push("is_active = 1".to_string());
+                }
+                if let Some(cat_id) = filter.category_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    f_clauses.push("category_id = ?".to_string());
+                    f_args.push(Box::new(cat_id.to_string()));
+                }
+                if filter.low_stock_only.unwrap_or(false) {
+                    f_clauses.push("is_active = 1 AND stock_qty <= min_stock".to_string());
+                }
+                let f_where = if f_clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!("WHERE {}", f_clauses.join(" AND "))
+                };
+                let cand_sql = format!("SELECT id, name, sku FROM products {f_where} LIMIT 5000");
+                let f_refs: Vec<&dyn rusqlite::ToSql> = f_args.iter().map(|b| b.as_ref()).collect();
+                let mut cand_stmt = conn.prepare(&cand_sql)?;
+                let mut matched: Vec<(usize, String, String)> = cand_stmt
+                    .query_map(f_refs.as_slice(), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    })?
+                    .filter_map(Result::ok)
+                    .filter_map(|(id, name, sku)| {
+                        fuzzy_match_score(search, &name, &sku).map(|score| (score, name, id))
+                    })
+                    .collect();
+
+                if !matched.is_empty() {
+                    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let fuzzy_total = matched.len() as i64;
+                    let page_ids: Vec<String> = matched
+                        .into_iter()
+                        .skip(offset as usize)
+                        .take(page_size as usize)
+                        .map(|(_, _, id)| id)
+                        .collect();
+                    let mut items = Vec::with_capacity(page_ids.len());
+                    for id in page_ids {
+                        items.push(get_product_detail_conn(conn, &id)?);
+                    }
+                    let mut res = PagedResult::new(items, fuzzy_total, page, page_size);
+                    res.fuzzy_matched = true;
+                    return Ok(res);
+                }
+            }
+        }
+
         let data_sql = format!(
             "SELECT p.*, c.name AS category_name {from_sql} {where_sql} {order_sql} LIMIT ? OFFSET ?"
         );
@@ -205,10 +404,16 @@ pub fn list_products(
             let p = r?;
             let units = load_units(conn, &p.id)?;
             let price_tiers = load_tiers(conn, &p.id)?;
+            let bundle_items = if p.is_bundle {
+                load_bundle_items(conn, &p.id)?
+            } else {
+                Vec::new()
+            };
             items.push(ProductDetail {
                 product: p,
                 units,
                 price_tiers,
+                bundle_items,
             });
         }
         Ok(PagedResult::new(items, total, page, page_size))
@@ -369,6 +574,101 @@ fn save_units_and_tiers(
     Ok(())
 }
 
+fn save_bundle_items(
+    conn: &Connection,
+    product_id: &str,
+    is_bundle: bool,
+    bundle_items: Option<&[UpsertBundleComponentInput]>,
+) -> AppResult<Option<i64>> {
+    if !is_bundle {
+        conn.execute(
+            "DELETE FROM product_bundles WHERE bundle_product_id = ?1",
+            params![product_id],
+        )?;
+        return Ok(None);
+    }
+
+    // Pastikan produk ini belum digunakan sebagai komponen dalam paket lain (no nested bundle).
+    let used_in_other: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM product_bundles WHERE component_product_id = ?1",
+        params![product_id],
+        |r| r.get(0),
+    )?;
+    if used_in_other > 0 {
+        return Err(AppError::Validation(
+            "Produk ini sudah menjadi komponen paket lain sehingga tidak dapat dijadikan paket bersarang."
+                .to_string(),
+        ));
+    }
+
+    let Some(items) = bundle_items else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Err(AppError::Validation(
+            "Produk paket/bundle harus memiliki minimal 1 komponen produk.".to_string(),
+        ));
+    }
+
+    conn.execute(
+        "DELETE FROM product_bundles WHERE bundle_product_id = ?1",
+        params![product_id],
+    )?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut total_hpp = 0.0f64;
+
+    for comp in items {
+        let cid = comp.component_product_id.trim();
+        if cid.is_empty() {
+            return Err(AppError::Validation(
+                "ID komponen paket tidak boleh kosong.".to_string(),
+            ));
+        }
+        if cid == product_id {
+            return Err(AppError::Validation(
+                "Produk paket tidak boleh berisi dirinya sendiri.".to_string(),
+            ));
+        }
+        if !seen.insert(cid.to_string()) {
+            return Err(AppError::Validation(
+                "Komponen yang sama tercantum lebih dari sekali dalam paket.".to_string(),
+            ));
+        }
+        if comp.qty <= 0.0 || !comp.qty.is_finite() {
+            return Err(AppError::Validation(
+                "Jumlah komponen paket harus lebih dari 0.".to_string(),
+            ));
+        }
+
+        let found: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT name, is_bundle, buy_price_avg FROM products WHERE id = ?1",
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (comp_name, comp_is_bundle, comp_hpp) = found.ok_or_else(|| {
+            AppError::NotFound("Komponen produk paket tidak ditemukan.".to_string())
+        })?;
+        if comp_is_bundle != 0 {
+            return Err(AppError::Validation(format!(
+                "Komponen \"{comp_name}\" adalah paket/bundle. Paket bersarang tidak diizinkan."
+            )));
+        }
+
+        let qty_rounded = round_qty(comp.qty);
+        total_hpp += qty_rounded * (comp_hpp as f64);
+        conn.execute(
+            "INSERT INTO product_bundles (bundle_product_id, component_product_id, qty)
+             VALUES (?1, ?2, ?3)",
+            params![product_id, cid, qty_rounded],
+        )?;
+    }
+
+    Ok(Some(total_hpp.round() as i64))
+}
+
 pub fn create_product(
     db: &Database,
     actor: &AuthContext,
@@ -414,19 +714,29 @@ pub fn create_product(
     };
 
     db.with_tx(|tx| {
+        if req.is_bundle && req.bundle_items.as_deref().is_none_or(<[_]>::is_empty) {
+            return Err(AppError::Validation(
+                "Produk paket/bundle harus memiliki minimal 1 komponen produk.".to_string(),
+            ));
+        }
+
         let sku = match req.sku.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => s.to_string(),
             None => next_doc_no(tx, "PRD")?,
         };
-        let initial_stock = round_qty(req.stock_qty);
+        let initial_stock = if req.is_bundle {
+            0.0
+        } else {
+            round_qty(req.stock_qty)
+        };
 
         tx.execute(
             "INSERT INTO products (
                 id, sku, barcode, name, category_id, base_unit,
                 buy_price_avg, buy_price_last, sell_price, stock_qty, min_stock,
                 rack_location, description, image_path, thumb_path, expired_date,
-                is_active, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+                is_bundle, is_active, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
             params![
                 id,
                 sku,
@@ -444,12 +754,23 @@ pub fn create_product(
                 req.image_path.as_deref().filter(|s| !s.is_empty()),
                 req.thumb_path.as_deref().filter(|s| !s.is_empty()),
                 expired_date,
+                i64::from(req.is_bundle),
                 i64::from(req.is_active),
                 now,
             ],
         )?;
 
         save_units_and_tiers(tx, &id, req.units.as_deref(), req.price_tiers.as_deref())?;
+        if let Some(bundle_hpp) =
+            save_bundle_items(tx, &id, req.is_bundle, req.bundle_items.as_deref())?
+        {
+            if req.buy_price_avg == 0 {
+                tx.execute(
+                    "UPDATE products SET buy_price_avg = ?1, buy_price_last = ?1 WHERE id = ?2",
+                    params![bundle_hpp, id],
+                )?;
+            }
+        }
 
         if initial_stock != 0.0 {
             record_stock_movement(
@@ -475,7 +796,7 @@ pub fn create_product(
             "product",
             Some(&id),
             &format!("Tambah produk \"{name}\" (SKU: {sku})"),
-            Some(&json!({ "sell_price": req.sell_price, "stock_qty": initial_stock })),
+            Some(&json!({ "sell_price": req.sell_price, "stock_qty": initial_stock, "is_bundle": req.is_bundle })),
         )?;
 
         get_product_detail_conn(tx, &id)
@@ -541,8 +862,8 @@ pub fn update_product(
                 sku = ?1, barcode = ?2, name = ?3, category_id = ?4, base_unit = ?5,
                 buy_price_avg = ?6, buy_price_last = ?7, sell_price = ?8, min_stock = ?9,
                 rack_location = ?10, description = ?11, image_path = ?12, thumb_path = ?13,
-                expired_date = ?14, is_active = ?15, updated_at = ?16
-             WHERE id = ?17",
+                expired_date = ?14, is_bundle = ?15, is_active = ?16, updated_at = ?17
+             WHERE id = ?18",
             params![
                 sku,
                 barcode,
@@ -558,6 +879,7 @@ pub fn update_product(
                 image_path,
                 thumb_path,
                 expired_date,
+                i64::from(req.is_bundle),
                 i64::from(req.is_active),
                 now,
                 id,
@@ -565,6 +887,27 @@ pub fn update_product(
         )?;
 
         save_units_and_tiers(tx, id, req.units.as_deref(), req.price_tiers.as_deref())?;
+        if let Some(bundle_hpp) =
+            save_bundle_items(tx, id, req.is_bundle, req.bundle_items.as_deref())?
+        {
+            if req.buy_price_avg == 0 {
+                tx.execute(
+                    "UPDATE products SET buy_price_avg = ?1, buy_price_last = ?1 WHERE id = ?2",
+                    params![bundle_hpp, id],
+                )?;
+            }
+        } else if req.is_bundle && req.bundle_items.is_none() {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM product_bundles WHERE bundle_product_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if count == 0 {
+                return Err(AppError::Validation(
+                    "Produk paket/bundle harus memiliki minimal 1 komponen produk.".to_string(),
+                ));
+            }
+        }
 
         if existing.sell_price != req.sell_price || existing.buy_price_avg != req.buy_price_avg {
             write_audit(

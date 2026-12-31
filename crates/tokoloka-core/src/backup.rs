@@ -4,8 +4,9 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use rusqlite::{backup::Backup, params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -555,6 +556,65 @@ fn read_manifest_meta(zip_path: &Path) -> Option<(String, String)> {
     Some((parsed.created_at, parsed.note))
 }
 
+/// Ringkasan kesehatan jadwal backup lokal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupHealth {
+    pub latest_file_name: Option<String>,
+    pub latest_created_at: Option<String>,
+    pub age_hours: Option<f64>,
+    pub total_backups: usize,
+    pub total_bytes: u64,
+    pub needs_backup: bool,
+}
+
+/// Memeriksa status kesehatan backup di `<data_dir>/backups/` (butuh backup bila kosong atau > 24 jam).
+pub fn backup_health(data_dir: &Path) -> AppResult<BackupHealth> {
+    let backups = list_backups(data_dir)?;
+    let total_backups = backups.len();
+    let total_bytes: u64 = backups.iter().map(|b| b.size_bytes).sum();
+
+    let Some(latest) = backups.first() else {
+        return Ok(BackupHealth {
+            latest_file_name: None,
+            latest_created_at: None,
+            age_hours: None,
+            total_backups: 0,
+            total_bytes: 0,
+            needs_backup: true,
+        });
+    };
+
+    let parsed_dt: Option<DateTime<Utc>> = DateTime::parse_from_rfc3339(&latest.created_at)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+        .or_else(|| {
+            fs::metadata(&latest.file_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Utc>::from)
+        });
+
+    let age_hours = parsed_dt.map(|dt| {
+        let secs = (Utc::now() - dt).num_seconds().max(0);
+        ((secs as f64 / 3600.0) * 100.0).round() / 100.0
+    });
+    let latest_created_at = if !latest.created_at.is_empty() {
+        Some(latest.created_at.clone())
+    } else {
+        parsed_dt.map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    };
+    let needs_backup = age_hours.map(|h| h >= 24.0).unwrap_or(true);
+
+    Ok(BackupHealth {
+        latest_file_name: Some(latest.file_name.clone()),
+        latest_created_at,
+        age_hours,
+        total_backups,
+        total_bytes,
+        needs_backup,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -676,5 +736,54 @@ mod tests {
             .filter(|b| b.file_name.starts_with("tokoloka_auto_"))
             .collect();
         assert_eq!(autos.len(), 2);
+    }
+
+    #[test]
+    fn backup_health_reports_empty_fresh_and_stale() {
+        let tmp = TempDir::new().expect("tempdir");
+        let empty = backup_health(tmp.path()).expect("empty health");
+        assert!(empty.needs_backup);
+        assert_eq!(empty.total_backups, 0);
+        assert!(empty.latest_file_name.is_none());
+
+        let db = Database::open_at_dir(tmp.path()).expect("open db");
+        let created = create_backup(&db, None, "Snapshot baru", false).expect("backup");
+        let fresh = backup_health(tmp.path()).expect("fresh health");
+        assert!(!fresh.needs_backup);
+        assert_eq!(fresh.total_backups, 1);
+        assert_eq!(fresh.total_bytes, created.size_bytes);
+        assert_eq!(
+            fresh.latest_file_name.as_deref(),
+            Some(created.file_name.as_str())
+        );
+        assert!(fresh.age_hours.unwrap_or(99.0) < 1.0);
+
+        // Stale zip (>24h ago in manifest.json)
+        let stale_dir = TempDir::new().expect("stale dir");
+        fs::create_dir_all(stale_dir.path().join("backups")).expect("mkdir");
+        let stale_zip = stale_dir
+            .path()
+            .join("backups")
+            .join("tokoloka_backup_old.zip");
+        let f = File::create(&stale_zip).expect("create stale");
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("manifest.json", opts)
+            .expect("start manifest");
+        let old_manifest = BackupManifest {
+            app_version: "0.1.0".to_string(),
+            created_at: "2025-01-01T00:00:00Z".to_string(),
+            note: "Lama".to_string(),
+            schema_version: 3,
+            row_counts: BTreeMap::new(),
+            files: BTreeMap::new(),
+        };
+        zw.write_all(&serde_json::to_vec(&old_manifest).expect("json"))
+            .expect("write");
+        zw.finish().expect("finish");
+
+        let stale = backup_health(stale_dir.path()).expect("stale health");
+        assert!(stale.needs_backup);
+        assert!(stale.age_hours.unwrap_or(0.0) > 24.0);
     }
 }

@@ -19,6 +19,7 @@ const ReportsPage = React.lazy(() => import('./pages/ReportsPage'));
 const WifiMobilePage = React.lazy(() => import('./pages/WifiMobilePage'));
 const SettingsPage = React.lazy(() => import('./pages/SettingsPage'));
 const MobileCompanionPage = React.lazy(() => import('./pages/MobileCompanionPage'));
+const CustomerDisplayPage = React.lazy(() => import('./pages/CustomerDisplayPage'));
 
 const VALID_ROUTES: NavRoute[] = [
   'dashboard',
@@ -32,8 +33,20 @@ const VALID_ROUTES: NavRoute[] = [
   'settings',
 ];
 
+function detectDisplayMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname;
+  const hash = window.location.hash;
+  const params = new URLSearchParams(window.location.search);
+  if (path.startsWith('/display')) return true;
+  if (hash.startsWith('#/display')) return true;
+  if (params.get('mode') === 'display') return true;
+  return false;
+}
+
 function detectMobileMode(): boolean {
   if (typeof window === 'undefined') return false;
+  if (detectDisplayMode()) return false;
   const path = window.location.pathname;
   const hash = window.location.hash;
   const params = new URLSearchParams(window.location.search);
@@ -66,10 +79,12 @@ export function App() {
   const syncSystemTheme = useAppStore((s) => s.syncSystemTheme);
   const addToast = useAppStore((s) => s.addToast);
 
+  const [displayMode, setDisplayMode] = useState<boolean>(() => detectDisplayMode());
   const [mobileMode] = useState<boolean>(() => detectMobileMode());
   const [route, setRoute] = useState<NavRoute>(() => readHashRoute());
 
   const navigate = useCallback((next: NavRoute) => {
+    setDisplayMode(false);
     setRoute(next);
     if (typeof window !== 'undefined') {
       const targetHash = `#/${next}`;
@@ -81,7 +96,10 @@ export function App() {
 
   // Hash router sync
   useEffect(() => {
-    const onHash = () => setRoute(readHashRoute());
+    const onHash = () => {
+      setDisplayMode(detectDisplayMode());
+      setRoute(readHashRoute());
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -105,54 +123,80 @@ export function App() {
     };
   }, [setTheme, syncSystemTheme]);
 
-  // Onboarding status (skip on mobile companion mode)
+  const standaloneMode = mobileMode || displayMode;
+  const [verifiedToken, setVerifiedToken] = useState<string | null>(null);
+
+  // Onboarding status (skip on mobile companion / customer display modes)
   const onboardingQuery = useQuery({
     queryKey: ['onboarding-status'],
     queryFn: () => api.onboarding.status(),
-    enabled: !mobileMode,
+    enabled: !standaloneMode,
     retry: 1,
   });
 
+  const onboardingData = onboardingQuery.data;
+  const onboardingCompleted = Boolean(
+    onboardingData &&
+      onboardingData.initialized &&
+      onboardingData.has_users &&
+      onboardingData.onboarding_completed,
+  );
   const isAuthenticated = Boolean(token && user);
+  const sessionVerified = Boolean(token && verifiedToken === token);
   const isOwnerOrManager = user?.role === 'OWNER' || user?.role === 'MANAGER';
 
-  // Verify existing session on startup
+  // Clear stale session tokens immediately if onboarding has not completed (e.g. fresh/reset DB)
   useEffect(() => {
-    if (mobileMode || !token) return;
+    if (standaloneMode || !onboardingData || onboardingCompleted) return;
+    if (token || user) {
+      setVerifiedToken(null);
+      clearSession();
+    }
+  }, [standaloneMode, onboardingData, onboardingCompleted, token, user, clearSession]);
+
+  // Verify existing session once after onboarding is confirmed complete
+  useEffect(() => {
+    if (standaloneMode || !onboardingCompleted || !token) return;
+    if (verifiedToken === token) return;
     let active = true;
     api.auth
       .me()
       .then((freshUser) => {
-        if (active) useAppStore.getState().setSession(token, freshUser, true);
+        if (!active) return;
+        useAppStore.getState().setSession(token, freshUser, true);
+        setVerifiedToken(token);
       })
       .catch((err) => {
         if (active && err?.status === 401) {
+          setVerifiedToken(null);
           clearSession();
         }
       });
     return () => {
       active = false;
     };
-  }, [mobileMode, token, clearSession]);
+  }, [standaloneMode, onboardingCompleted, token, verifiedToken, clearSession]);
 
-  // Load store profile & active shift once logged in
+  const canFetchProtected = !standaloneMode && onboardingCompleted && isAuthenticated && sessionVerified;
+
+  // Load store profile & active shift once onboarding is complete and session is verified
   const storeQuery = useQuery({
     queryKey: ['store-profile'],
     queryFn: () => api.store.get(),
-    enabled: !mobileMode && isAuthenticated,
+    enabled: canFetchProtected,
   });
 
   const shiftQuery = useQuery({
     queryKey: ['active-shift'],
     queryFn: () => api.shifts.active(),
-    enabled: !mobileMode && isAuthenticated,
+    enabled: canFetchProtected,
     refetchInterval: 45_000,
   });
 
   const wifiQuery = useQuery({
     queryKey: ['wifi-status'],
     queryFn: () => api.wifi.status(),
-    enabled: !mobileMode && isAuthenticated && isOwnerOrManager,
+    enabled: canFetchProtected && isOwnerOrManager,
     refetchInterval: 15_000,
   });
 
@@ -166,14 +210,14 @@ export function App() {
 
   // Role guard for restricted routes
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!canFetchProtected) return;
     if (
       !isOwnerOrManager &&
       (route === 'excel' || route === 'reports' || route === 'wifi' || route === 'settings')
     ) {
       navigate('pos');
     }
-  }, [isAuthenticated, isOwnerOrManager, route, navigate]);
+  }, [canFetchProtected, isOwnerOrManager, route, navigate]);
 
   // Global realtime cache invalidation
   const handleRealtimeEvent = useCallback(
@@ -215,7 +259,7 @@ export function App() {
   );
 
   useRealtimeEvents(handleRealtimeEvent, {
-    enabled: !mobileMode && isAuthenticated,
+    enabled: canFetchProtected,
   });
 
   const handleLockOrLogout = async () => {
@@ -224,9 +268,30 @@ export function App() {
     } catch {
       // Clear local session even if server unreachable
     }
+    setVerifiedToken(null);
     clearSession();
     queryClient.clear();
   };
+
+  // Dedicated secondary Customer Display screen (no login required)
+  if (displayMode) {
+    return (
+      <>
+        <ErrorBoundary>
+          <Suspense
+            fallback={
+              <div className="min-h-dvh flex items-center justify-center bg-[var(--bg)]">
+                <Spinner size="lg" label="Membuka Layar Pembeli..." />
+              </div>
+            }
+          >
+            <CustomerDisplayPage />
+          </Suspense>
+        </ErrorBoundary>
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
 
   // Dedicated mobile companion PWA mode
   if (mobileMode) {
@@ -283,14 +348,15 @@ export function App() {
     );
   }
 
-  const onboarding = onboardingQuery.data;
-  if (onboarding && (!onboarding.initialized || !onboarding.has_users || !onboarding.onboarding_completed)) {
+  if (onboardingData && !onboardingCompleted) {
     return (
       <>
         <OnboardingPage
-          portableMode={onboarding.portable_mode}
-          dataDir={onboarding.data_dir}
+          portableMode={onboardingData.portable_mode}
+          dataDir={onboardingData.data_dir}
           onComplete={(nextRoute) => {
+            const freshToken = useAppStore.getState().token;
+            if (freshToken) setVerifiedToken(freshToken);
             onboardingQuery.refetch();
             navigate(nextRoute);
           }}
@@ -304,8 +370,10 @@ export function App() {
     return (
       <>
         <LoginPage
-          storeName={store?.name || onboarding?.store_name}
+          storeName={store?.name || onboardingData?.store_name}
           onSuccess={() => {
+            const freshToken = useAppStore.getState().token;
+            if (freshToken) setVerifiedToken(freshToken);
             queryClient.invalidateQueries({ queryKey: ['store-profile'] });
             queryClient.invalidateQueries({ queryKey: ['active-shift'] });
           }}

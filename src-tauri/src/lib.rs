@@ -333,6 +333,9 @@ fn list_products(
         for p in &mut res.items {
             p.product.buy_price_avg = 0;
             p.product.buy_price_last = 0;
+            for c in &mut p.bundle_items {
+                c.component_buy_price_avg = 0;
+            }
         }
     }
     Ok(res)
@@ -345,6 +348,9 @@ fn get_product_detail(state: State<'_, DesktopState>, id: String) -> Result<Prod
     if !actor.role.can_view_cost() {
         detail.product.buy_price_avg = 0;
         detail.product.buy_price_last = 0;
+        for c in &mut detail.bundle_items {
+            c.component_buy_price_avg = 0;
+        }
     }
     Ok(detail)
 }
@@ -359,6 +365,9 @@ fn lookup_by_barcode(
     if !actor.role.can_view_cost() {
         found.product.product.buy_price_avg = 0;
         found.product.product.buy_price_last = 0;
+        for c in &mut found.product.bundle_items {
+            c.component_buy_price_avg = 0;
+        }
     }
     Ok(found)
 }
@@ -948,6 +957,230 @@ fn wifi_revoke_device(
     Ok(serde_json::json!({ "ok": true }))
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2 R&D commands (Loyalty, PO Suggestions, DB Optimizer, Backup Health,
+// WhatsApp Receipts/Reminders, ESC/POS Diagnostics, Customer Display)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_loyalty_settings(state: State<'_, DesktopState>) -> Result<LoyaltySettings, String> {
+    let _ = state.require_actor()?;
+    store::get_loyalty_settings(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_loyalty_settings(
+    state: State<'_, DesktopState>,
+    req: LoyaltySettings,
+) -> Result<LoyaltySettings, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::update_loyalty_settings(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_point_transactions(
+    state: State<'_, DesktopState>,
+    customer_id: String,
+    limit: Option<i64>,
+) -> Result<Vec<PointTransaction>, String> {
+    let _ = state.require_actor()?;
+    store::list_point_transactions(&state.db, &customer_id, limit.unwrap_or(50).clamp(1, 500))
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn reorder_suggestions(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<SupplierReorderGroup>, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    reports::reorder_suggestions(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn optimize_database(state: State<'_, DesktopState>) -> Result<DbDiagnostics, String> {
+    let _ = state.require_role(&[UserRole::Owner])?;
+    tokoloka_core::db::optimize_database(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
+fn backup_health(state: State<'_, DesktopState>) -> Result<backup::BackupHealth, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    backup::backup_health(state.db.data_dir()).map_err(err_str)
+}
+
+#[tauri::command]
+fn format_whatsapp_receipt(
+    state: State<'_, DesktopState>,
+    sale_id: String,
+) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    let store_profile = store::get_store_profile(&state.db).map_err(err_str)?;
+    let detail = sales::get_sale_detail(&state.db, &sale_id).map_err(err_str)?;
+    let phone = detail
+        .sale
+        .customer_id
+        .as_deref()
+        .and_then(|cid| store::get_customer(&state.db, cid).ok())
+        .map(|c| c.phone)
+        .unwrap_or_default();
+    let text = printer::format_whatsapp_receipt(
+        &store_profile,
+        &detail.sale,
+        &detail.items,
+        &detail.payments,
+    );
+    let norm = normalize_wa_phone(&phone);
+    Ok(serde_json::json!({
+        "text": text,
+        "phone": norm,
+        "wa_url": build_wa_share_url(&norm, &text),
+    }))
+}
+
+#[tauri::command]
+fn format_whatsapp_debt_reminder(
+    state: State<'_, DesktopState>,
+    customer_id: String,
+) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    let store_profile = store::get_store_profile(&state.db).map_err(err_str)?;
+    let customer = store::get_customer(&state.db, &customer_id).map_err(err_str)?;
+    let unpaid = sales::list_sales(
+        &state.db,
+        &SaleFilter {
+            customer_id: Some(customer_id),
+            debt_only: Some(true),
+            page: Some(1),
+            page_size: Some(100),
+            ..Default::default()
+        },
+    )
+    .map_err(err_str)?;
+    let text = printer::format_whatsapp_debt_reminder(&store_profile, &customer, &unpaid.items);
+    let norm = normalize_wa_phone(&customer.phone);
+    Ok(serde_json::json!({
+        "text": text,
+        "phone": norm,
+        "wa_url": build_wa_share_url(&norm, &text),
+    }))
+}
+
+#[tauri::command]
+fn print_raw_escpos_test_page(
+    state: State<'_, DesktopState>,
+    paper_width_mm: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    let store_profile = store::get_store_profile(&state.db).map_err(err_str)?;
+    let width_mm = paper_width_mm.unwrap_or_else(|| {
+        if store_profile.receipt_paper_width.contains("58") {
+            58
+        } else {
+            80
+        }
+    });
+    let bytes = printer::build_escpos_test_page(&store_profile, width_mm);
+    let result =
+        printer_win::send_raw_escpos(&store_profile.printer_name, "Tes Printer TokoLoka", &bytes)?;
+    Ok(serde_json::json!({
+        "ok": result.sent,
+        "bytes_len": bytes.len(),
+        "printer_name": result.printer_name,
+        "message": result.message,
+    }))
+}
+
+#[tauri::command]
+fn open_cash_drawer(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    let store_profile = store::get_store_profile(&state.db).map_err(err_str)?;
+    let bytes = printer::build_escpos_drawer_kick();
+    let result =
+        printer_win::send_raw_escpos(&store_profile.printer_name, "Buka Laci Kas", &bytes)?;
+    Ok(serde_json::json!({
+        "ok": result.sent,
+        "bytes_len": bytes.len(),
+        "printer_name": result.printer_name,
+        "message": result.message,
+    }))
+}
+
+#[tauri::command]
+fn get_display_info(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    let display_token = state
+        .wifi
+        .state()
+        .get_or_create_display_token()
+        .map_err(err_str)?;
+    let lan_ips = tokoloka_server::detect_lan_ips();
+    let primary_ip = lan_ips
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let rt = state.wifi.state().runtime_info();
+    let url = format!(
+        "http://{primary_ip}:{}/display?token={display_token}",
+        rt.port
+    );
+    let qr_svg = tokoloka_server::state::render_qr_svg(&url).map_err(err_str)?;
+    Ok(serde_json::json!({
+        "display_token": display_token,
+        "url": url,
+        "qr_svg": qr_svg,
+        "lan_ips": lan_ips,
+    }))
+}
+
+#[tauri::command]
+fn publish_display_snapshot(
+    state: State<'_, DesktopState>,
+    snapshot: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    state.wifi.state().broadcast_event(
+        "display_cart_updated",
+        serde_json::json!({ "snapshot": snapshot }),
+    );
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+fn normalize_wa_phone(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = digits.strip_prefix("00") {
+        rest.to_string()
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        format!("62{rest}")
+    } else if digits.starts_with('8') {
+        format!("62{digits}")
+    } else {
+        digits
+    }
+}
+
+fn build_wa_share_url(normalized_phone: &str, text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len() * 2);
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                encoded.push('%');
+                encoded.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    if normalized_phone.is_empty() {
+        format!("https://wa.me/?text={encoded}")
+    } else {
+        format!("https://wa.me/{normalized_phone}?text={encoded}")
+    }
+}
+
 fn resolve_bundled_web_dist() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe_path) = std::env::current_exe() {
@@ -1090,6 +1323,18 @@ pub fn run() {
             wifi_create_pairing,
             wifi_list_devices,
             wifi_revoke_device,
+            get_loyalty_settings,
+            update_loyalty_settings,
+            list_point_transactions,
+            reorder_suggestions,
+            optimize_database,
+            backup_health,
+            format_whatsapp_receipt,
+            format_whatsapp_debt_reminder,
+            print_raw_escpos_test_page,
+            open_cash_drawer,
+            get_display_info,
+            publish_display_snapshot,
         ])
         .run(tauri::generate_context!())
         .expect("Gagal menjalankan aplikasi desktop TokoLoka");

@@ -130,9 +130,9 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         {[
           { label: 'Transaksi Baru', desc: 'Scan & Checkout (F8)', icon: ShoppingCart, route: 'pos' as NavRoute, show: true },
-          { label: 'Tambah / Cek Produk', desc: 'Kelola stok & harga', icon: PackagePlus, route: 'products' as NavRoute, show: true },
+          { label: 'Tambah Produk', desc: 'Kelola stok & harga', icon: PackagePlus, route: 'products' as NavRoute, show: true },
           { label: 'Import Excel', desc: 'Upload massal .xlsx', icon: FileSpreadsheet, route: 'excel' as NavRoute, show: canSeeProfit },
-          { label: 'Hubungkan HP WiFi', desc: 'Scanner barcode nirkabel', icon: Smartphone, route: 'wifi' as NavRoute, show: canSeeProfit },
+          { label: 'HP Scanner WiFi', desc: 'Scanner barcode nirkabel', icon: Smartphone, route: 'wifi' as NavRoute, show: canSeeProfit },
         ]
           .filter((s) => s.show)
           .map((item) => {
@@ -147,9 +147,9 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                 <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--brand-soft)] text-[var(--brand)] group-hover:bg-[var(--brand)] group-hover:text-[var(--brand-ink)] transition-colors">
                   <Icon className="h-5 w-5" aria-hidden="true" />
                 </span>
-                <div className="min-w-0">
-                  <div className="text-sm font-bold text-[var(--ink)] truncate">{item.label}</div>
-                  <div className="text-xs text-[var(--ink-subtle)] truncate">{item.desc}</div>
+                <div className="min-w-0 leading-snug">
+                  <div className="text-sm font-bold text-[var(--ink)]">{item.label}</div>
+                  <div className="text-xs text-[var(--ink-subtle)]">{item.desc}</div>
                 </div>
               </button>
             );

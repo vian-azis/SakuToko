@@ -8,11 +8,14 @@ import {
   Calculator,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
   FileText,
+  Gift,
   History,
   Keyboard,
   Layers,
+  MessageCircle,
   Minus,
   Package,
   PauseCircle,
@@ -50,6 +53,11 @@ import {
   playBeep,
   toIsoDateInput,
 } from '../lib/format';
+import {
+  createIdleDisplaySnapshot,
+  publishCustomerDisplay,
+  type CustomerDisplaySnapshot,
+} from '../lib/display';
 import { useAppStore } from '../lib/store';
 import { cn } from '../lib/cn';
 import {
@@ -101,6 +109,7 @@ interface CartLine {
   discountAmount: number;
   notes: string;
   showNote: boolean;
+  isBundle?: boolean;
 }
 
 interface PaymentDraft {
@@ -165,6 +174,7 @@ function makeLineFromProduct(
     discountAmount: 0,
     notes: '',
     showNote: false,
+    isBundle: Boolean(detail.is_bundle),
   };
 }
 
@@ -333,6 +343,9 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const [receiptLoading, setReceiptLoading] = useState(false);
   const [lastSaleId, setLastSaleId] = useState<string | null>(null);
   const [lastSaleChange, setLastSaleChange] = useState<number>(0);
+  const [lastSalePoints, setLastSalePoints] = useState<{ earned: number; redeemed: number; discount: number } | null>(null);
+  const [redeemPoints, setRedeemPoints] = useState<number>(0);
+  const [waLoading, setWaLoading] = useState(false);
 
   const [customerQuickModal, setCustomerQuickModal] = useState(false);
   const [newCustomerName, setNewCustomerName] = useState('');
@@ -397,6 +410,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     staleTime: 30_000,
   });
 
+  // Fetch loyalty program settings
+  const loyaltyQuery = useQuery({
+    queryKey: ['loyalty-settings'],
+    queryFn: () => api.store.getLoyaltySettings(),
+    staleTime: 60_000,
+  });
+
   // Fetch held sales
   const heldQuery = useQuery({
     queryKey: ['held-sales'],
@@ -458,6 +478,69 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       totalItems,
     };
   }, [cart, cartDiscountType, cartDiscountValue, applyTax, store?.tax_percent]);
+
+  // Live Customer Display sync (dual-monitor BroadcastChannel + WiFi tablet relay)
+  const paidDisplayUntilRef = useRef<number>(0);
+  const emitDisplaySnapshot = useCallback((snapshot: CustomerDisplaySnapshot) => {
+    publishCustomerDisplay(snapshot);
+    void api.wifi.publishDisplay(snapshot).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (cartSummary.computedLines.length === 0 && Date.now() < paidDisplayUntilRef.current) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (cartSummary.computedLines.length === 0) {
+        emitDisplaySnapshot(
+          createIdleDisplaySnapshot({
+            store_name: store?.name,
+            store_tagline: store?.tagline,
+            store_logo_path: store?.logo_path,
+            qris_text: store?.receipt_qr_text,
+            cashier_name: user?.full_name,
+          }),
+        );
+        return;
+      }
+      paidDisplayUntilRef.current = 0;
+      emitDisplaySnapshot({
+        mode: 'cart',
+        store_name: store?.name,
+        store_tagline: store?.tagline,
+        store_logo_path: store?.logo_path,
+        qris_text: store?.receipt_qr_text,
+        cashier_name: user?.full_name,
+        customer_name: selectedCustomer?.name ?? null,
+        customer_points: selectedCustomer?.points ?? null,
+        items: cartSummary.computedLines.map(({ line, calc }) => ({
+          name: line.name,
+          unit_name: line.unitName,
+          qty: line.qty,
+          unit_price: calc.resolvedPrice,
+          discount_amount: line.discountAmount > 0 ? line.discountAmount : undefined,
+          line_total: calc.lineTotal,
+          tier_applied: calc.tierLabel,
+        })),
+        subtotal: cartSummary.subtotal,
+        discount_total: cartSummary.itemDiscountTotal + cartSummary.cartDiscountAmount,
+        tax_amount: cartSummary.taxAmount,
+        grand_total: cartSummary.grandTotal,
+        updated_at: new Date().toISOString(),
+      });
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [
+    cartSummary,
+    emitDisplaySnapshot,
+    store?.name,
+    store?.tagline,
+    store?.logo_path,
+    store?.receipt_qr_text,
+    user?.full_name,
+    selectedCustomer?.name,
+    selectedCustomer?.points,
+  ]);
 
   // Add product detail to cart
   const addDetailToCart = useCallback(
@@ -557,10 +640,11 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
   // Open Receipt Preview
   const openReceiptPreview = useCallback(
-    async (saleId: string, invoiceNo: string, changeAmt = 0) => {
+    async (saleId: string, invoiceNo: string, changeAmt = 0, points?: { earned: number; redeemed: number; discount: number } | null) => {
       setReceiptSaleId(saleId);
       setReceiptInvoiceNo(invoiceNo);
       setLastSaleChange(changeAmt);
+      setLastSalePoints(points ?? null);
       setReceiptOpen(true);
       setReceiptLoading(true);
       try {
@@ -624,6 +708,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     }
     setSplitMode(false);
     setSingleMethod('CASH');
+    setRedeemPoints(0);
     setSingleAmountInput(String(cartSummary.grandTotal));
     setSingleRef('');
     const d = new Date();
@@ -840,9 +925,36 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     }
   };
 
+  // Loyalty point redemption calculation
+  const loyaltyCalc = useMemo(() => {
+    const cfg = loyaltyQuery.data;
+    const enabled = Boolean(cfg?.enabled && cfg.point_value_rp > 0);
+    const available = selectedCustomer?.points ?? 0;
+    const maxRedeem =
+      enabled && selectedCustomer
+        ? Math.min(available, Math.floor(cartSummary.grandTotal / (cfg?.point_value_rp ?? 1)))
+        : 0;
+    const appliedPoints = Math.min(Math.max(0, Math.floor(redeemPoints)), maxRedeem);
+    const discountAmount = enabled ? appliedPoints * (cfg?.point_value_rp ?? 0) : 0;
+    const netPayable = Math.max(0, cartSummary.grandTotal - discountAmount);
+    const estEarned =
+      enabled && (cfg?.earn_per_rp ?? 0) > 0 ? Math.floor(netPayable / (cfg?.earn_per_rp ?? 1)) : 0;
+    return {
+      enabled,
+      available,
+      maxRedeem,
+      appliedPoints,
+      discountAmount,
+      netPayable,
+      estEarned,
+      pointValueRp: cfg?.point_value_rp ?? 0,
+      earnPerRp: cfg?.earn_per_rp ?? 0,
+    };
+  }, [loyaltyQuery.data, selectedCustomer, cartSummary.grandTotal, redeemPoints]);
+
   // Checkout payment calculations
   const checkoutCalc = useMemo(() => {
-    const total = cartSummary.grandTotal;
+    const total = loyaltyCalc.netPayable;
     const payments: CheckoutPaymentInput[] = splitMode
       ? splitPayments
           .filter((p) => p.amount > 0)
@@ -894,7 +1006,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       projectedCustomerDebt,
       exceedsCreditLimit,
     };
-  }, [cartSummary.grandTotal, splitMode, splitPayments, singleMethod, singleAmountInput, singleRef, selectedCustomer]);
+  }, [loyaltyCalc.netPayable, splitMode, splitPayments, singleMethod, singleAmountInput, singleRef, selectedCustomer]);
 
   const handleCheckoutSubmit = async () => {
     if (cart.length === 0) return;
@@ -938,10 +1050,65 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         due_date: checkoutCalc.hasDebt && debtDueDate ? debtDueDate : null,
         hold_sale_id: activeHoldId,
         notes: cartNotes.trim() || undefined,
+        redeem_points: loyaltyCalc.appliedPoints > 0 ? loyaltyCalc.appliedPoints : undefined,
       });
 
+      const earned = detail.sale.points_earned ?? 0;
+      const redeemed = detail.sale.points_redeemed ?? 0;
+      const ptsDisc = detail.sale.points_discount_amount ?? 0;
+      setLastSalePoints(
+        earned > 0 || redeemed > 0 ? { earned, redeemed, discount: ptsDisc } : null,
+      );
+
       playBeep('success');
+      paidDisplayUntilRef.current = Date.now() + 12_000;
+      emitDisplaySnapshot({
+        mode: 'paid',
+        store_name: store?.name,
+        store_tagline: store?.tagline,
+        store_logo_path: store?.logo_path,
+        qris_text: store?.receipt_qr_text,
+        cashier_name: user?.full_name,
+        customer_name: detail.sale.customer_name || null,
+        customer_points: selectedCustomer
+          ? Math.max(0, (selectedCustomer.points ?? 0) - redeemed + earned)
+          : null,
+        items: detail.items.map((it) => ({
+          name: it.product_name,
+          unit_name: it.unit_name,
+          qty: it.qty,
+          unit_price: it.unit_price,
+          discount_amount: it.discount_amount > 0 ? it.discount_amount : undefined,
+          line_total: it.line_total,
+          tier_applied: it.tier_applied,
+        })),
+        subtotal: detail.sale.subtotal,
+        discount_total:
+          detail.sale.item_discount_total + detail.sale.cart_discount_amount + ptsDisc,
+        tax_amount: detail.sale.tax_amount,
+        grand_total: detail.sale.grand_total,
+        paid_total: detail.sale.paid_total,
+        change_amount: detail.sale.change_amount,
+        invoice_no: detail.sale.invoice_no,
+        updated_at: new Date().toISOString(),
+      });
+      setTimeout(() => {
+        if (Date.now() >= paidDisplayUntilRef.current && paidDisplayUntilRef.current > 0) {
+          paidDisplayUntilRef.current = 0;
+          emitDisplaySnapshot(
+            createIdleDisplaySnapshot({
+              store_name: store?.name,
+              store_tagline: store?.tagline,
+              store_logo_path: store?.logo_path,
+              qris_text: store?.receipt_qr_text,
+              cashier_name: user?.full_name,
+            }),
+          );
+        }
+      }, 12_200);
+
       setCheckoutOpen(false);
+      setRedeemPoints(0);
       resetCart();
       setLastSaleId(detail.sale.id);
       setMobilePane('catalog');
@@ -955,14 +1122,23 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
       addToast({
         title: `Transaksi ${detail.sale.invoice_no} berhasil!`,
-        description:
+        description: [
           detail.sale.change_amount > 0
             ? `Kembalian: ${formatRupiah(detail.sale.change_amount)}`
             : `Total: ${formatRupiah(detail.sale.grand_total)}`,
+          earned > 0 ? `+${earned} poin member` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
         tone: 'success',
       });
 
-      await openReceiptPreview(detail.sale.id, detail.sale.invoice_no, detail.sale.change_amount);
+      await openReceiptPreview(
+        detail.sale.id,
+        detail.sale.invoice_no,
+        detail.sale.change_amount,
+        earned > 0 || redeemed > 0 ? { earned, redeemed, discount: ptsDisc } : null,
+      );
     } catch (err) {
       playBeep('error');
       const msg = err instanceof ApiError ? err.message : 'Transaksi gagal diproses.';
@@ -1261,6 +1437,25 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     }
   };
 
+  const handleWhatsappReceipt = async (saleId: string, copyOnly = false) => {
+    setWaLoading(true);
+    try {
+      const res = await api.printer.whatsappReceipt(saleId);
+      if (copyOnly) {
+        await navigator.clipboard.writeText(res.text);
+        addToast({ title: 'Teks struk disalin!', description: 'Siap ditempel ke WhatsApp.', tone: 'success' });
+      } else {
+        window.open(res.wa_url, '_blank', 'noopener,noreferrer');
+        addToast({ title: 'Membuka WhatsApp...', description: res.phone ? `Tujuan: ${res.phone}` : 'Pilih kontak pelanggan di WhatsApp.', tone: 'info' });
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Gagal menyiapkan struk WhatsApp.';
+      addToast({ title: 'Gagal kirim WhatsApp', description: msg, tone: 'error' });
+    } finally {
+      setWaLoading(false);
+    }
+  };
+
   // Quick customer add
   const handleQuickAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1443,7 +1638,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               </form>
             </search>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               <button
                 type="button"
                 onClick={() => {
@@ -1481,7 +1676,16 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
           </div>
 
           {/* Product Grid */}
-          <div className="flex-1 overflow-y-auto p-3">
+          <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+            {productsQuery.data?.fuzzy_matched && debouncedSearch && (
+              <div className="flex items-center gap-2 rounded-xl border border-[var(--info)]/35 bg-[var(--info-soft)] px-3 py-2 text-xs text-[var(--info)]">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Tidak ada kecocokan persis — menampilkan hasil mirip untuk{' '}
+                  <strong>&ldquo;{debouncedSearch}&rdquo;</strong>.
+                </span>
+              </div>
+            )}
             {productsQuery.isLoading ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
                 {Array.from({ length: 8 }).map((_, i) => (
@@ -1505,8 +1709,9 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
                 {products.map((p) => {
                   const thumb = resolveMediaUrl(p.thumb_path || p.image_path);
-                  const outOfStock = p.stock_qty <= 0;
-                  const lowStock = !outOfStock && p.stock_qty <= p.min_stock;
+                  const isBundle = Boolean(p.is_bundle);
+                  const outOfStock = !isBundle && p.stock_qty <= 0;
+                  const lowStock = !isBundle && !outOfStock && p.stock_qty <= p.min_stock;
                   return (
                     <button
                       key={p.id}
@@ -1528,18 +1733,25 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                         ) : (
                           <Package className="h-8 w-8 text-[var(--ink-subtle)]/50" aria-hidden="true" />
                         )}
-                        <span
-                          className={cn(
-                            'absolute top-1.5 right-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums shadow-xs',
-                            outOfStock
-                              ? 'bg-[var(--danger)] text-white'
-                              : lowStock
-                                ? 'bg-[var(--warning)] text-white'
-                                : 'bg-[var(--surface)]/92 text-[var(--ink)] border border-[var(--border)]',
-                          )}
-                        >
-                          {outOfStock ? 'Habis' : `${formatNumber(p.stock_qty)} ${p.base_unit}`}
-                        </span>
+                        {isBundle && (
+                          <span className="absolute top-1.5 left-1.5 rounded-full bg-[var(--brand)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand-ink)] shadow-xs">
+                            Paket
+                          </span>
+                        )}
+                        {!isBundle && (
+                          <span
+                            className={cn(
+                              'absolute top-1.5 right-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums shadow-xs',
+                              outOfStock
+                                ? 'bg-[var(--danger)] text-white'
+                                : lowStock
+                                  ? 'bg-[var(--warning)] text-white'
+                                  : 'bg-[var(--surface)]/92 text-[var(--ink)] border border-[var(--border)]',
+                            )}
+                          >
+                            {outOfStock ? 'Habis' : `${formatNumber(p.stock_qty)} ${p.base_unit}`}
+                          </span>
+                        )}
                       </div>
                       <div className="flex-1 flex flex-col p-2.5 gap-1">
                         <p className="text-xs font-bold text-[var(--ink)] leading-snug line-clamp-2 min-h-[2.1rem]">
@@ -1549,11 +1761,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                           <span className="font-mono truncate">{p.sku}</span>
                           {p.rack_location && <span className="shrink-0">Rak {p.rack_location}</span>}
                         </div>
-                        <div className="mt-auto pt-1 flex items-baseline justify-between gap-1">
-                          <span className="text-sm font-extrabold text-[var(--brand)] tabular-nums">
+                        <div className="mt-auto pt-1 flex flex-wrap items-baseline gap-x-1 gap-y-0">
+                          <span className="text-sm font-extrabold text-[var(--brand)] tabular-nums whitespace-nowrap">
                             {formatRupiah(p.sell_price)}
                           </span>
-                          <span className="text-[10px] text-[var(--ink-subtle)]">/{p.base_unit}</span>
+                          <span className="text-[10px] font-medium text-[var(--ink-subtle)] whitespace-nowrap">
+                            /{p.base_unit}
+                          </span>
                         </div>
                       </div>
                     </button>
@@ -1650,11 +1864,17 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             </div>
 
             {selectedCustomer && (
-              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] px-1">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] px-1">
                 <span className="text-[var(--ink-muted)] inline-flex items-center gap-1">
                   <Users className="h-3 w-3" aria-hidden="true" />
                   Limit: <strong className="tabular-nums">{formatRupiah(selectedCustomer.credit_limit)}</strong>
                 </span>
+                {loyaltyCalc.enabled && (
+                  <span className="inline-flex items-center gap-1 font-bold text-[var(--brand)] tabular-nums">
+                    <Gift className="h-3 w-3" aria-hidden="true" />
+                    {formatNumber(selectedCustomer.points)} poin
+                  </span>
+                )}
                 <span
                   className={cn(
                     'font-semibold tabular-nums',
@@ -1689,9 +1909,16 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   <div key={line.key} className="p-2.5 space-y-2 hover:bg-[var(--surface-muted)]/30">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <p className="text-xs font-bold text-[var(--ink)] leading-snug">
-                          {line.name}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-xs font-bold text-[var(--ink)] leading-snug">
+                            {line.name}
+                          </p>
+                          {line.isBundle && (
+                            <Badge tone="brand" className="px-1.5 py-0 text-[10px]">
+                              Paket
+                            </Badge>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                           <span className="text-[11px] font-semibold text-[var(--ink-muted)] tabular-nums">
                             {formatRupiah(calc.resolvedPrice)}/{line.unitName}
@@ -1912,7 +2139,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         open={checkoutOpen}
         onClose={() => setCheckoutOpen(false)}
         title="Pembayaran Transaksi"
-        description={`Total tagihan: ${formatRupiah(cartSummary.grandTotal)} (${formatNumber(cartSummary.totalItems)} item)`}
+        description={`Total tagihan: ${formatRupiah(loyaltyCalc.netPayable)} (${formatNumber(cartSummary.totalItems)} item)`}
         size="lg"
         footer={
           <>
@@ -1926,7 +2153,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               onClick={() => void handleCheckoutSubmit()}
               leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
             >
-              Selesaikan Bayar {formatRupiah(cartSummary.grandTotal)}
+              Selesaikan Bayar {formatRupiah(loyaltyCalc.netPayable)}
             </Button>
           </>
         }
@@ -1935,10 +2162,22 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
           {/* Grand total banner */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--brand-soft)] border border-[var(--brand)]/25 p-4">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-wide text-[var(--brand)]">Total Tagihan</p>
-              <p className="text-3xl font-black text-[var(--brand)] tabular-nums">
-                {formatRupiah(cartSummary.grandTotal)}
+              <p className="text-xs font-semibold uppercase tracking-wide text-[var(--brand)]">
+                Total Tagihan
+                {loyaltyCalc.discountAmount > 0 && (
+                  <span className="ml-2 font-normal line-through opacity-75">
+                    {formatRupiah(cartSummary.grandTotal)}
+                  </span>
+                )}
               </p>
+              <p className="text-3xl font-black text-[var(--brand)] tabular-nums">
+                {formatRupiah(loyaltyCalc.netPayable)}
+              </p>
+              {loyaltyCalc.enabled && selectedCustomer && loyaltyCalc.estEarned > 0 && (
+                <p className="mt-0.5 text-[11px] font-semibold text-[var(--brand)]">
+                  Estimasi perolehan: +{loyaltyCalc.estEarned} poin member
+                </p>
+              )}
             </div>
             <label className="inline-flex items-center gap-2 rounded-xl border border-[var(--brand)]/30 bg-[var(--surface)] px-3 py-2 text-xs font-bold text-[var(--ink)] cursor-pointer">
               <input
@@ -1949,11 +2188,11 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   setSplitMode(next);
                   if (next && splitPayments.length === 1) {
                     setSplitPayments([
-                      { id: 'p-1', method: 'CASH', amount: Math.floor(cartSummary.grandTotal / 2), reference: '' },
+                      { id: 'p-1', method: 'CASH', amount: Math.floor(loyaltyCalc.netPayable / 2), reference: '' },
                       {
                         id: 'p-2',
                         method: 'QRIS',
-                        amount: cartSummary.grandTotal - Math.floor(cartSummary.grandTotal / 2),
+                        amount: loyaltyCalc.netPayable - Math.floor(loyaltyCalc.netPayable / 2),
                         reference: '',
                       },
                     ]);
@@ -1964,6 +2203,63 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               Split Payment (Gabung Metode)
             </label>
           </div>
+
+          {/* Loyalty Points Redemption */}
+          {loyaltyCalc.enabled && selectedCustomer && loyaltyCalc.available > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--info)]/35 bg-[var(--info-soft)]/70 p-3">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[var(--info)] inline-flex items-center gap-1.5">
+                  <Gift className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  Tukar Poin Member ({selectedCustomer.name})
+                </p>
+                <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                  Saldo: <strong className="tabular-nums">{formatNumber(loyaltyCalc.available)} poin</strong>{' '}
+                  · 1 poin = {formatRupiah(loyaltyCalc.pointValueRp)} (maks {formatNumber(loyaltyCalc.maxRedeem)} poin)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={loyaltyCalc.maxRedeem}
+                  aria-label="Jumlah poin yang ditukar"
+                  value={loyaltyCalc.appliedPoints || ''}
+                  placeholder="0"
+                  onChange={(e) => {
+                    const next = Math.min(
+                      loyaltyCalc.maxRedeem,
+                      Math.max(0, parseInt(e.target.value, 10) || 0),
+                    );
+                    setRedeemPoints(next);
+                    const nextTotal = Math.max(0, cartSummary.grandTotal - next * loyaltyCalc.pointValueRp);
+                    if (!splitMode && (singleMethod === 'CASH' || singleMethod === 'DEBT')) {
+                      setSingleAmountInput(String(nextTotal));
+                    }
+                  }}
+                  className="h-9 w-20 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-center text-xs font-bold tabular-nums text-[var(--ink)]"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const next = loyaltyCalc.appliedPoints === loyaltyCalc.maxRedeem ? 0 : loyaltyCalc.maxRedeem;
+                    setRedeemPoints(next);
+                    const nextTotal = Math.max(0, cartSummary.grandTotal - next * loyaltyCalc.pointValueRp);
+                    if (!splitMode && (singleMethod === 'CASH' || singleMethod === 'DEBT')) {
+                      setSingleAmountInput(String(nextTotal));
+                    }
+                  }}
+                >
+                  {loyaltyCalc.appliedPoints === loyaltyCalc.maxRedeem ? 'Batal' : 'Pakai Maks'}
+                </Button>
+                {loyaltyCalc.discountAmount > 0 && (
+                  <span className="text-xs font-extrabold text-[var(--success)] tabular-nums">
+                    -{formatRupiah(loyaltyCalc.discountAmount)}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Single Payment Mode */}
           {!splitMode ? (
@@ -1981,7 +2277,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                     onClick={() => {
                       setSingleMethod(m.id);
                       if (m.id === 'CASH' || m.id === 'DEBT') {
-                        setSingleAmountInput(String(cartSummary.grandTotal));
+                        setSingleAmountInput(String(loyaltyCalc.netPayable));
                       }
                     }}
                     className={cn(
@@ -2012,7 +2308,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                     <Button
                       size="sm"
                       variant="primary"
-                      onClick={() => setSingleAmountInput(String(cartSummary.grandTotal))}
+                      onClick={() => setSingleAmountInput(String(loyaltyCalc.netPayable))}
                     >
                       Uang Pas
                     </Button>
@@ -2854,36 +3150,91 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             ? `Kembalian pelanggan: ${formatRupiah(lastSaleChange)}`
             : 'Pilih ukuran kertas thermal untuk preview & cetak.'
         }
-        size="md"
+        size="lg"
         footer={
-          <>
-            <Button variant="ghost" onClick={() => void handleSendEscpos()}>
-              {isTauri() ? 'Cetak ESC/POS Raw' : 'Unduh ESC/POS (.bin)'}
+          <div className="flex w-full flex-wrap sm:flex-nowrap items-center justify-end gap-2">
+            {receiptSaleId && (
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={waLoading}
+                  leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
+                  onClick={() => void handleWhatsappReceipt(receiptSaleId, false)}
+                >
+                  WA
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={waLoading}
+                  leftIcon={<Copy className="h-3.5 w-3.5" />}
+                  onClick={() => void handleWhatsappReceipt(receiptSaleId, true)}
+                >
+                  Salin
+                </Button>
+              </>
+            )}
+            <Button size="sm" variant="outline" onClick={() => void handleSendEscpos()}>
+              ESC/POS
             </Button>
             {receiptSaleId && (
               <Button
+                size="sm"
                 variant="outline"
-                leftIcon={<FileText className="h-4 w-4" />}
+                leftIcon={<FileText className="h-3.5 w-3.5" />}
                 onClick={() => void handlePrintA4(receiptSaleId)}
               >
-                Invoice A4
+                A4
               </Button>
             )}
             <Button
+              size="sm"
               variant="primary"
-              leftIcon={<Printer className="h-4 w-4" />}
+              leftIcon={<Printer className="h-3.5 w-3.5" />}
               disabled={!receiptHtml}
               onClick={() => printHtmlDocument(receiptHtml, receiptPaper)}
             >
               Cetak {receiptPaper}
             </Button>
-            <Button variant="success" onClick={() => setReceiptOpen(false)}>
+            <Button
+              size="sm"
+              variant="success"
+              onClick={() => {
+                paidDisplayUntilRef.current = 0;
+                emitDisplaySnapshot(
+                  createIdleDisplaySnapshot({
+                    store_name: store?.name,
+                    store_tagline: store?.tagline,
+                    store_logo_path: store?.logo_path,
+                    qris_text: store?.receipt_qr_text,
+                    cashier_name: user?.full_name,
+                  }),
+                );
+                setReceiptOpen(false);
+              }}
+            >
               Transaksi Baru
             </Button>
-          </>
+          </div>
         }
       >
         <div className="space-y-3">
+          {lastSalePoints && (lastSalePoints.earned > 0 || lastSalePoints.redeemed > 0) && (
+            <div className="flex flex-wrap items-center justify-center gap-3 rounded-xl border border-[var(--info)]/35 bg-[var(--info-soft)] px-3 py-2 text-xs font-semibold text-[var(--info)]">
+              <Gift className="h-4 w-4 shrink-0" aria-hidden="true" />
+              {lastSalePoints.redeemed > 0 && (
+                <span className="tabular-nums">
+                  Ditukar: -{lastSalePoints.redeemed} poin ({formatRupiah(lastSalePoints.discount)})
+                </span>
+              )}
+              {lastSalePoints.earned > 0 && (
+                <span className="tabular-nums text-[var(--success)]">
+                  Diperoleh: +{lastSalePoints.earned} poin member
+                </span>
+              )}
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-[var(--ink-muted)] inline-flex items-center gap-1.5">
               <Receipt className="h-4 w-4" aria-hidden="true" />

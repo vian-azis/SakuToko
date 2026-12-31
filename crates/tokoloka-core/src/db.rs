@@ -9,7 +9,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{AuthContext, StorageStats};
+use crate::models::{AuthContext, DbDiagnostics, DbTableCount, StorageStats};
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "001_init", include_str!("../migrations/001_init.sql")),
@@ -22,6 +22,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         3,
         "003_wifi_and_extensions",
         include_str!("../migrations/003_wifi_and_extensions.sql"),
+    ),
+    (
+        4,
+        "004_rnd_phase2",
+        include_str!("../migrations/004_rnd_phase2.sql"),
     ),
 ];
 
@@ -454,6 +459,124 @@ pub fn record_stock_movement(
 /// Membulatkan kuantitas ke 4 angka desimal untuk mencegah derau floating-point (0.30000000004).
 pub fn round_qty(q: f64) -> f64 {
     (q * 10_000.0).round() / 10_000.0
+}
+
+/// Menjalankan optimasi database lengkap (`PRAGMA optimize`, `ANALYZE`,
+/// `wal_checkpoint(TRUNCATE)`, `VACUUM`, `integrity_check`) serta diagnostik kesehatan.
+pub fn optimize_database(db: &Database) -> AppResult<DbDiagnostics> {
+    let wal_path = db.data_dir().join("tokoloka.db-wal");
+    let is_file_db = db.db_path().file_name().is_some_and(|n| n != ":memory:");
+    let size_before_bytes = if is_file_db {
+        file_len_or_zero(db.db_path()) + file_len_or_zero(&wal_path)
+    } else {
+        0
+    };
+
+    let (
+        journal_mode,
+        schema_version,
+        integrity_status,
+        freelist_before,
+        freelist_after,
+        page_size,
+        page_count,
+        index_count,
+        table_counts,
+    ) = db.with_conn(|conn| {
+        let freelist_before: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        let schema_version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        conn.execute_batch("PRAGMA optimize; ANALYZE;")?;
+        if is_file_db {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        conn.execute_batch("VACUUM;")?;
+        if is_file_db {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+
+        let integrity_status: String =
+            conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+        let freelist_after: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size;", [], |r| r.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+        let index_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        const KEY_TABLES: &[&str] = &[
+            "store_profile",
+            "users",
+            "categories",
+            "suppliers",
+            "customers",
+            "products",
+            "product_bundles",
+            "sales",
+            "sale_items",
+            "purchases",
+            "stock_movements",
+            "stock_opnames",
+            "point_transactions",
+            "cash_entries",
+            "debt_payments",
+            "audit_logs",
+            "paired_devices",
+        ];
+        let mut counts = Vec::with_capacity(KEY_TABLES.len());
+        for table in KEY_TABLES {
+            let rows: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or(0);
+            counts.push(DbTableCount {
+                table: (*table).to_string(),
+                rows,
+            });
+        }
+
+        Ok((
+            journal_mode,
+            schema_version,
+            integrity_status,
+            freelist_before,
+            freelist_after,
+            page_size,
+            page_count,
+            index_count,
+            counts,
+        ))
+    })?;
+
+    let size_after_bytes = if is_file_db {
+        file_len_or_zero(db.db_path()) + file_len_or_zero(&wal_path)
+    } else {
+        (page_size.max(0) as u64) * (page_count.max(0) as u64)
+    };
+
+    Ok(DbDiagnostics {
+        db_path: db.db_path().to_string_lossy().to_string(),
+        journal_mode,
+        schema_version,
+        integrity_status,
+        size_before_bytes,
+        size_after_bytes,
+        freelist_before,
+        freelist_after,
+        page_size,
+        page_count,
+        index_count,
+        table_counts,
+        optimized_at: now_iso(),
+    })
 }
 
 fn file_len_or_zero(path: &Path) -> u64 {

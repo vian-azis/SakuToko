@@ -10,14 +10,16 @@ Dibangun dengan **Tauri v2 + Rust + SQLite (WAL & FTS5) + React 19** — berjala
 ## ✨ Fitur Unggulan
 
 - **⚡ Super Ringan & 100% Offline** — Database SQLite tertanam langsung dengan mode WAL & index FTS5. Cepat bahkan di laptop kasir RAM 4 GB dan aman saat mati lampu.
-- **🛒 Kasir POS Cepat (Keyboard + Touchscreen)** — Pencarian instan, keranjang multi-satuan (Pcs / Lusin / Dus / Kg / Liter), **harga grosir bertingkat otomatis**, diskon item & nota, pajak, tahan/parkir nota (`F4` / `F6`), split payment (Tunai + Transfer + QRIS + Kasbon), hitung kembalian otomatis, retur & void ber-PIN Supervisor.
+- **🛒 Kasir POS Cepat (Keyboard + Touchscreen)** — Pencarian instan (termasuk **pencarian tahan salah ketik / fuzzy fallback**), keranjang multi-satuan (Pcs / Lusin / Dus / Kg / Liter), **produk paket/bundle (BOM sederhana)** dengan potong stok komponen otomatis, **harga grosir bertingkat**, **poin member (loyalty)**, diskon item & nota, pajak, tahan/parkir nota (`F4` / `F6`), split payment (Tunai + Transfer + QRIS + Kasbon), retur & void ber-PIN Supervisor.
+- **📺 Layar Pembeli (Customer Display)** — Tampilkan keranjang, total besar, dan ucapan terima kasih/kembalian secara langsung di **monitor kedua** (`BroadcastChannel`) maupun **tablet/HP via WiFi lokal** dengan token *read-only*!
 - **📱 HP Jadi Scanner Barcode Nirkabel (WiFi Lokal)** — Pindai QR Code dari komputer kasir untuk menyambungkan HP lewat WiFi toko *tanpa internet & tanpa install aplikasi*. Mendukung 4 izin: **Scanner Kasir**, **Cek Stok**, **Stock Opname**, dan **Kasir Mini**.
-- **📊 Import & Export Excel Ramah Orang Awam** — Unduh template `.xlsx` siap pakai (berwarna + lembar Panduan), unggah `.xlsx/.xls/.csv`, cek preview & validasi error otomatis baris per baris sebelum disimpan. Ekspor laporan lengkap lengkap dengan rumus `SUM`.
+- **📊 Import & Export Excel + Saran Restock PO Otomatis** — Unduh template `.xlsx` siap pakai (berwarna + lembar Panduan), unggah `.xlsx/.xls/.csv`, cek preview & validasi error baris per baris. Dapatkan **Saran Restock PO otomatis** per suplier lengkap dengan ekspor **Draft PO `.xlsx`**!
+- **💬 Kirim Struk & Tagih Kasbon via WhatsApp** — Format teks struk belanja dan pengingat kasbon ramah Indonesia siap dikirim sekali klik melalui `wa.me/62...`.
 - **🖼️ Foto Produk Otomatis Hemat Ruang (WebP)** — Gambar JPEG/PNG/BMP hingga 10 MB otomatis diperkecil (600×600 & thumbnail 240×240) dan dikompresi ke WebP dengan deduplikasi SHA-256.
-- **🧾 Printer Thermal & Faktur Grosir** — Dukungan HTML Print & perintah mentah **ESC/POS** untuk printer 58mm/80mm (termasuk pulsa buka laci kasir), faktur A4 bertanda tangan dengan *terbilang* Rupiah, serta cetak stiker **label barcode** (EAN-13 / Code128 SVG).
+- **🧾 Printer Thermal & Faktur Grosir** — Dukungan HTML Print & perintah mentah **ESC/POS** untuk printer 58mm/80mm (termasuk **halaman tes thermal**, **pulsa buka laci kasir**, dan QR payload struk `TOKO|INV|TGL|TOT`), faktur A4 bertanda tangan dengan *terbilang* Rupiah, serta cetak stiker **label barcode** (EAN-13 / Code128 SVG).
 - **💰 Stok, Pembelian, Kasbon & Laba Rugi Nyata** — Metode HPP rata-rata bergerak (*Average*) atau harga terakhir (*Last*), kartu stok (*ledger*) yang tidak bisa dihapus diam-diam, Stock Opname, kasbon pelanggan dengan batas kredit, hutang suplier, buku kas operasional, shift kasir + selisih kas, dan laporan Laba Rugi bersih.
 - **🔒 Aman & Siap Audit** — Login password & PIN kasir di-hash dengan **Argon2id**, kontrol akses peran (**OWNER / MANAGER / CASHIER**), pairing WiFi 6-digit sekali pakai (HMAC, kedaluwarsa 5 menit, token acak 256-bit di-hash SHA-256), serta `audit_logs` permanen.
-- **💾 Backup & Restore Satu Klik** — Backup panas aman (`VACUUM INTO`) dikemas dalam `.zip` berisi database, foto produk, dan `manifest.json` ber-checksum SHA-256. Otomatis memverifikasi integritas dan membuat *safety snapshot* sebelum restore.
+- **💾 Backup Health, Optimasi Database & Restore Satu Klik** — Indikator kesehatan backup 24 jam, **Diagnostik & Optimalkan Database** (`PRAGMA optimize`, `ANALYZE`, `wal_checkpoint(TRUNCATE)`, `VACUUM`, `integrity_check`), dan backup panas `.zip` ber-checksum SHA-256 lengkap dengan *safety snapshot* sebelum restore.
 
 ---
 
@@ -25,7 +27,7 @@ Dibangun dengan **Tauri v2 + Rust + SQLite (WAL & FTS5) + React 19** — berjala
 
 | Aspek | TokoLoka (Tauri v2 + Rust) | Aplikasi POS Electron Umumnya |
 | :--- | :--- | :--- |
-| **Ukuran Installer** | ~8–15 MB | ~100–250 MB |
+| **Ukuran Installer** | **~6,2 MB** (NSIS) / **~5,6 MB** (Portable ZIP)* | ~100–250 MB |
 | **Pemakaian RAM (Idle/Kasir)** | ~30–60 MB | ~250–600 MB |
 | **Engine Antarmuka** | WebView2 bawaan Windows | Chromium terbundel ulang |
 | **Database** | SQLite WAL + FTS5 tertanam | Sering butuh MySQL/XAMPP atau SQLite + Node |
@@ -33,7 +35,7 @@ Dibangun dengan **Tauri v2 + Rust + SQLite (WAL & FTS5) + React 19** — berjala
 | **Kebutuhan PC Kasir** | Lancar di Windows 10/11 RAM 4 GB | Disarankan RAM 8 GB+ |
 | **Mode Portable Flashdisk** | Ya (`portable.flag`) | Jarang / ukuran besar |
 
-*(Catatan: angka pasti dapat sedikit bervariasi tergantung versi WebView2 dan jumlah produk/riwayat.)*
+*(\*Diukur langsung dari build GitHub Actions Windows x64 v1.0: `TokoLoka_Setup_x64.exe` = 6.447.605 B / 6,15 MB dan `TokoLoka_Portable_x64.zip` = 5.829.336 B / 5,56 MB.)*
 
 ---
 
@@ -152,6 +154,7 @@ Workflow otomatis GitHub Actions tersedia di `.github/workflows/ci.yml` dan `.gi
 - [Panduan Pengguna Non-Teknis](docs/PANDUAN_PENGGUNA.md) — langkah demi langkah untuk pemilik toko & kasir.
 - [Arsitektur & Keamanan](docs/ARSITEKTUR.md) — diagram sistem, dual-transport Tauri/HTTP+WS, model keamanan & RBAC.
 - [Indexing & Performa SQLite](docs/INDEXING_DAN_PERFORMA.md) — PRAGMA WAL, FTS5, composite/partial index, serta hasil nyata `EXPLAIN QUERY PLAN` & benchmark 25.000 SKU.
+- [Handoff & Roadmap](docs/HANDOFF_NEXT_STEPS.md) — status terkini, perintah verifikasi, TODO prioritas & risiko untuk kontributor berikutnya.
 
 ---
 
@@ -164,9 +167,11 @@ Workflow otomatis GitHub Actions tersedia di `.github/workflows/ci.yml` dan `.gi
 - [x] Printer ESC/POS 58mm/80mm, faktur A4, label barcode SVG
 - [x] Companion WiFi lokal (QR pairing + WebSocket real-time)
 - [x] Mode Portable Flashdisk & backup `.zip` ber-checksum SHA-256
+- [x] Mode tampilan pelanggan (*Customer Display* layar kedua & tablet WiFi *read-only*)
+- [x] Paket/Bundle produk (BOM sederhana), Poin Member (loyalty), & pencarian tahan typo (*fuzzy fallback*)
+- [x] Saran Restock PO otomatis (+ ekspor Draft PO `.xlsx`), struk & tagih kasbon WhatsApp, tes thermal/laci kasir, serta indikator kesehatan backup & optimasi DB
 - [ ] Sinkronisasi multi-cabang opsional (LAN / cloud terenkripsi E2EE)
 - [ ] Penandatanganan kode Windows resmi (SignPath / sertifikat EV)
-- [ ] Mode tampilan pelanggan (*Customer Display* layar kedua)
 - [ ] Integrasi timbangan digital RS-232/USB serial untuk toko curah
 
 ---
