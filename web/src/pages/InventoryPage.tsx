@@ -765,7 +765,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
           ...(canManage
             ? [{ id: 'purchases' as const, label: 'Pembelian / Restock', icon: <Truck className="h-4 w-4" /> }]
             : []),
-          { id: 'ledger', label: 'Kartu Stok / Ledger', icon: <ScrollText className="h-4 w-4" /> },
+          { id: 'ledger', label: 'Kartu Stok', icon: <ScrollText className="h-4 w-4" /> },
           { id: 'opname', label: 'Stock Opname', icon: <ClipboardCheck className="h-4 w-4" /> },
           { id: 'cash', label: 'Buku Kas Operasional', icon: <Banknote className="h-4 w-4" /> },
         ]}

@@ -145,7 +145,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
   const [lowStockOnly, setLowStockOnly] = useState(false);
   const [expiringOnly, setExpiringOnly] = useState(false);
   const [includeInactive, setIncludeInactive] = useState(false);
-  const [sortBy, setSortBy] = useState('name');
+  const [sortBy, setSortBy] = useState('newest');
   const [page, setPage] = useState(1);
   const pageSize = 20;
 
@@ -619,11 +619,13 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value)}
             >
+              <option value="newest">Urutkan: Terbaru Ditambahkan</option>
+              <option value="updated_desc">Urutkan: Terbaru Diubah</option>
               <option value="name">Urutkan: Nama A–Z</option>
               <option value="stock_asc">Urutkan: Stok Terendah</option>
               <option value="price_desc">Urutkan: Harga Tertinggi</option>
               <option value="price_asc">Urutkan: Harga Terendah</option>
-              <option value="updated_desc">Urutkan: Terbaru Diubah</option>
+              <option value="oldest">Urutkan: Terlama</option>
             </Select>
           </div>
         </div>
@@ -803,7 +805,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                       {canSeeCost && (
                         <td className="text-right text-xs tabular-nums whitespace-nowrap">
                           {isBundle ? (
-                            <span className="text-[var(--ink-subtle)]">BOM</span>
+                            <span className="text-[var(--ink-subtle)]">Paket</span>
                           ) : (
                             <span
                               className={cn(
@@ -1217,7 +1219,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                         setForm((f) => ({ ...f, is_bundle: next }));
                       }}
                     />
-                    Paket / Bundle (BOM)
+                    Paket / Bundle
                   </label>
                 </div>
               </div>

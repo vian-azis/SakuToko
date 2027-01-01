@@ -324,14 +324,19 @@ pub fn list_products(
         };
 
         let order_sql = match filter.sort_by.as_deref().unwrap_or("") {
+            "name" | "name_asc" => "ORDER BY p.name ASC",
+            "newest" | "created_desc" => "ORDER BY p.created_at DESC, p.rowid DESC",
+            "oldest" | "created_asc" => "ORDER BY p.created_at ASC, p.rowid ASC",
             "stock_asc" => "ORDER BY p.stock_qty ASC, p.name ASC",
             "stock_desc" => "ORDER BY p.stock_qty DESC, p.name ASC",
             "price_asc" => "ORDER BY p.sell_price ASC, p.name ASC",
             "price_desc" => "ORDER BY p.sell_price DESC, p.name ASC",
-            "updated_desc" => "ORDER BY p.updated_at DESC",
-            "expiry_asc" => "ORDER BY (p.expired_date IS NULL OR p.expired_date = '') ASC, p.expired_date ASC",
-            _ if join_fts => "ORDER BY bm25(products_fts), p.name ASC",
-            _ => "ORDER BY p.name ASC",
+            "updated_desc" => "ORDER BY p.updated_at DESC, p.rowid DESC",
+            "expiry_asc" => {
+                "ORDER BY (p.expired_date IS NULL OR p.expired_date = '') ASC, p.expired_date ASC"
+            }
+            _ if join_fts => "ORDER BY bm25(products_fts), p.created_at DESC, p.name ASC",
+            _ => "ORDER BY p.created_at DESC, p.rowid DESC",
         };
 
         let count_sql = format!("SELECT COUNT(*) {from_sql} {where_sql}");

@@ -191,6 +191,113 @@ function clearCodeFromUrl(): void {
   }
 }
 
+async function resizeImageFileForBarcode(
+  file: File,
+  maxDim: number,
+  cropCenterRatio?: number,
+): Promise<File> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Gagal memuat foto'));
+      el.src = url;
+    });
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    if (!natW || !natH) return file;
+
+    const srcW = cropCenterRatio ? Math.round(natW * cropCenterRatio) : natW;
+    const srcH = cropCenterRatio ? Math.round(natH * cropCenterRatio) : natH;
+    const srcX = Math.round((natW - srcW) / 2);
+    const srcY = Math.round((natH - srcH) / 2);
+
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = dstW;
+    canvas.height = dstH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, dstW, dstH);
+    ctx.drawImage(img, srcX, srcY, srcW, srcH, 0, 0, dstW, dstH);
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92),
+    );
+    if (!blob) return file;
+    return new File([blob], 'barcode-capture.jpg', { type: 'image/jpeg' });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function decodeBarcodeFromPhoto(file: File): Promise<string> {
+  // 1. Try native BarcodeDetector first if browser supports it
+  const DetectorCtor = (
+    window as unknown as { BarcodeDetector?: BarcodeDetectorConstructor }
+  ).BarcodeDetector;
+  if (DetectorCtor && typeof createImageBitmap === 'function') {
+    try {
+      const detector = new DetectorCtor({
+        formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
+      });
+      const bmp = await createImageBitmap(file);
+      try {
+        const results = await detector.detect(bmp);
+        const val = results[0]?.rawValue?.trim();
+        if (val) return val;
+      } finally {
+        bmp.close?.();
+      }
+    } catch {
+      // Fall through to canvas + html5-qrcode
+    }
+  }
+
+  // 2. Prepare clean hidden host element for html5-qrcode scanFile
+  const { Html5Qrcode } = await import('html5-qrcode');
+  const tempId = 'tl-photo-decoder-tmp';
+  let el = document.getElementById(tempId);
+  if (!el) {
+    el = document.createElement('div');
+    el.id = tempId;
+    el.style.display = 'none';
+    document.body.appendChild(el);
+  }
+
+  // Try resized full frame (prevents iPhone 12MP OOM/failures), then center crop, then raw original
+  const attempts: Array<() => Promise<File>> = [
+    () => resizeImageFileForBarcode(file, 1400),
+    () => resizeImageFileForBarcode(file, 1100, 0.7),
+    async () => file,
+  ];
+
+  for (const makeCandidate of attempts) {
+    const scanner = new Html5Qrcode(tempId);
+    try {
+      const candidate = await makeCandidate();
+      const decoded = await scanner.scanFile(candidate, false);
+      if (decoded?.trim()) {
+        return decoded.trim();
+      }
+    } catch {
+      // Try next candidate
+    } finally {
+      try {
+        scanner.clear();
+      } catch {
+        // Ignore clear error
+      }
+    }
+  }
+  throw new Error('Barcode tidak terdeteksi');
+}
+
 interface ScannerWidgetProps {
   onDetected: (barcode: string) => void;
   paused?: boolean;
@@ -202,12 +309,21 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const html5ScannerRef = useRef<{ stop: () => Promise<void>; clear: () => void } | null>(null);
-  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
 
-  const hasMediaDevices =
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isIOS =
     typeof navigator !== 'undefined' &&
-    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
+    (/iPhone|iPad|iPod/i.test(ua) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+  const isAndroid = /Android/i.test(ua);
+  const canLiveCamera =
+    typeof window !== 'undefined' &&
+    Boolean(
+      window.isSecureContext &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.getUserMedia === 'function',
+    );
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -272,8 +388,12 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
 
   const startCamera = async () => {
     setCameraError(null);
-    if (!hasMediaDevices) {
-      setCameraError('Browser memblokir kamera live pada koneksi HTTP lokal. Gunakan Foto Barcode atau Input Manual di bawah.');
+    if (!canLiveCamera) {
+      setCameraError(
+        isIOS
+          ? 'Di iPhone lewat WiFi lokal, gunakan tombol Buka Kamera untuk memotret barcode.'
+          : 'Browser membatasi kamera live di alamat HTTP lokal. Gunakan tombol Buka Kamera di bawah.',
+      );
       return;
     }
 
@@ -291,6 +411,9 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
           audio: false,
         });
         streamRef.current = stream;
+        setEngineLabel('Kamera Native');
+        setCameraActive(true);
+        await new Promise((r) => requestAnimationFrame(r));
         const video = videoRef.current;
         if (video) {
           video.srcObject = stream;
@@ -305,8 +428,6 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
         const detector = new DetectorCtor({
           formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
         });
-        setEngineLabel('BarcodeDetector Native');
-        setCameraActive(true);
 
         let busy = false;
         const scanLoop = () => {
@@ -340,10 +461,11 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
     try {
       const { Html5Qrcode } = await import('html5-qrcode');
       const regionId = 'tl-html5-qrcode-region';
+      setEngineLabel('Kamera Live');
+      setCameraActive(true);
+      await new Promise((r) => requestAnimationFrame(r));
       const qr = new Html5Qrcode(regionId);
       html5ScannerRef.current = qr;
-      setEngineLabel('html5-qrcode');
-      setCameraActive(true);
       await qr.start(
         { facingMode: 'environment' },
         { fps: 10, qrbox: { width: 240, height: 140 } },
@@ -355,7 +477,7 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
     } catch (err) {
       await stopCamera();
       const message = err instanceof Error ? err.message : 'Izin kamera ditolak atau tidak tersedia.';
-      setCameraError(`Kamera fallback gagal: ${message}`);
+      setCameraError(`Kamera live gagal dibuka: ${message}. Gunakan tombol Buka Kamera di bawah.`);
     }
   };
 
@@ -371,34 +493,31 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
     }
   };
 
-  const handlePhotoCapture = async (file: File | null | undefined) => {
+  const handlePhotoCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
     if (!file) return;
     setPhotoBusy(true);
+    setCameraError(null);
     try {
-      const { Html5Qrcode } = await import('html5-qrcode');
-      const tempId = 'tl-photo-decoder-tmp';
-      let el = document.getElementById(tempId);
-      if (!el) {
-        el = document.createElement('div');
-        el.id = tempId;
-        el.style.display = 'none';
-        document.body.appendChild(el);
-      }
-      const scanner = new Html5Qrcode(tempId);
-      const decoded = await scanner.scanFile(file, false);
-      scanner.clear();
+      const decoded = await decodeBarcodeFromPhoto(file);
       emitBarcode(decoded);
-      addToast({ title: 'Barcode terbaca dari foto!', description: decoded, tone: 'success', durationMs: 2500 });
+      addToast({
+        title: 'Barcode terbaca',
+        description: decoded,
+        tone: 'success',
+        durationMs: 2500,
+      });
     } catch {
       playBeep('error');
       addToast({
-        title: 'Barcode tidak terdeteksi di foto',
-        description: 'Pastikan barcode fokus, cukup cahaya, dan tidak terpotong.',
+        title: 'Barcode belum terbaca',
+        description: 'Coba foto lebih dekat, fokus pada garis barcode, dan cukup cahaya.',
         tone: 'warning',
       });
     } finally {
       setPhotoBusy(false);
-      if (photoInputRef.current) photoInputRef.current.value = '';
+      input.value = '';
     }
   };
 
@@ -413,66 +532,63 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
 
   return (
     <div className="space-y-3">
-      {/* Camera Viewport */}
-      <div className="relative overflow-hidden rounded-2xl border border-[var(--border)] bg-[#071412] text-white">
-        <video
-          ref={videoRef}
-          muted
-          playsInline
-          className={`h-56 w-full object-cover ${cameraActive && engineLabel === 'BarcodeDetector Native' ? 'block' : 'hidden'}`}
-        />
-        <div
-          id="tl-html5-qrcode-region"
-          className={`w-full ${cameraActive && engineLabel === 'html5-qrcode' ? 'block min-h-[224px]' : 'hidden'}`}
-        />
-        <div id="tl-photo-decoder-tmp" className="hidden" />
+      {/* Live Camera Viewport: only rendered when live stream is supported (never shows dead black box on iOS HTTP) */}
+      {canLiveCamera && (
+        <div className="relative overflow-hidden rounded-2xl border border-[var(--border)] bg-[#071412] text-white">
+          <video
+            ref={videoRef}
+            autoPlay
+            muted
+            playsInline
+            className={`h-52 w-full object-cover ${cameraActive && engineLabel === 'Kamera Native' ? 'block' : 'hidden'}`}
+          />
+          <div
+            id="tl-html5-qrcode-region"
+            className={`w-full ${cameraActive && engineLabel === 'Kamera Live' ? 'block min-h-[210px]' : 'hidden'}`}
+          />
 
-        {cameraActive && engineLabel === 'BarcodeDetector Native' && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            <div className="h-28 w-64 rounded-xl border-2 border-teal-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]">
-              <div className="mt-14 h-0.5 w-full bg-teal-400/80 animate-pulse" />
+          {cameraActive && engineLabel === 'Kamera Native' && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <div className="h-28 w-64 rounded-xl border-2 border-teal-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]">
+                <div className="mt-14 h-0.5 w-full bg-teal-400/80 animate-pulse" />
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {!cameraActive && (
-          <div className="flex min-h-[176px] flex-col items-center justify-center gap-3 p-5 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-500/20 text-teal-300">
-              {hasMediaDevices ? <Camera className="h-6 w-6" /> : <CameraOff className="h-6 w-6" />}
-            </div>
-            {hasMediaDevices ? (
+          {!cameraActive && (
+            <div className="flex min-h-[144px] flex-col items-center justify-center gap-2.5 p-4 text-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-teal-500/20 text-teal-300">
+                <Camera className="h-5 w-5" />
+              </div>
               <p className="text-xs text-slate-300 max-w-xs">
-                Tekan <strong>Aktifkan Kamera</strong> untuk scan barcode.
+                Tekan <strong>Kamera Live</strong> atau <strong>Foto Barcode</strong> untuk scan.
               </p>
-            ) : (
-              <p className="text-xs text-amber-200 max-w-xs leading-relaxed">
-                Kamera langsung tidak aktif di browser ini. Gunakan <strong>Foto Barcode</strong> atau{' '}
-                <strong>Input Manual</strong> di bawah.
-              </p>
-            )}
-          </div>
-        )}
-
-        {cameraActive && (
-          <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
-            <span className="rounded-full bg-black/60 px-2.5 py-1 text-[10px] font-semibold text-teal-200 backdrop-blur-xs">
-              ● Live • {engineLabel}
-            </span>
-            <div className="flex items-center gap-1.5">
-              {torchSupported && (
-                <button
-                  type="button"
-                  onClick={() => void toggleTorch()}
-                  aria-label={torchOn ? 'Matikan senter' : 'Nyalakan senter'}
-                  className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-xs cursor-pointer"
-                >
-                  {torchOn ? <FlashlightOff className="h-4.5 w-4.5" /> : <Flashlight className="h-4.5 w-4.5" />}
-                </button>
-              )}
             </div>
-          </div>
-        )}
-      </div>
+          )}
+
+          {cameraActive && (
+            <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
+              <span className="rounded-full bg-black/60 px-2.5 py-1 text-[10px] font-semibold text-teal-200 backdrop-blur-xs">
+                ● Live · {engineLabel}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {torchSupported && (
+                  <button
+                    type="button"
+                    onClick={() => void toggleTorch()}
+                    aria-label={torchOn ? 'Matikan senter' : 'Nyalakan senter'}
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-xs cursor-pointer"
+                  >
+                    {torchOn ? <FlashlightOff className="h-4.5 w-4.5" /> : <Flashlight className="h-4.5 w-4.5" />}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div id="tl-photo-decoder-tmp" className="hidden" />
 
       {cameraError && (
         <div className="rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--ink)] flex items-start gap-2">
@@ -481,50 +597,85 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
         </div>
       )}
 
-      {/* Primary Camera & Photo Buttons */}
-      <div className="grid grid-cols-2 gap-2.5">
-        {cameraActive ? (
-          <Button
-            variant="danger"
-            size="lg"
-            className="min-h-12"
-            leftIcon={<CameraOff className="h-5 w-5" aria-hidden="true" />}
-            onClick={() => void stopCamera()}
-          >
-            Stop Kamera
-          </Button>
-        ) : (
-          <Button
-            variant="primary"
-            size="lg"
-            className="min-h-12"
-            disabled={!hasMediaDevices}
-            leftIcon={<Camera className="h-5 w-5" aria-hidden="true" />}
-            onClick={() => void startCamera()}
-          >
-            Kamera Live
-          </Button>
-        )}
+      {/* Primary Camera & Photo Buttons (Native <label> ensures iOS Safari triggers camera popup reliably!) */}
+      {canLiveCamera ? (
+        <div className="grid grid-cols-2 gap-2.5">
+          {cameraActive ? (
+            <Button
+              variant="danger"
+              size="lg"
+              className="min-h-12"
+              leftIcon={<CameraOff className="h-5 w-5" aria-hidden="true" />}
+              onClick={() => void stopCamera()}
+            >
+              Stop Kamera
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="lg"
+              className="min-h-12"
+              leftIcon={<Camera className="h-5 w-5" aria-hidden="true" />}
+              onClick={() => void startCamera()}
+            >
+              Kamera Live
+            </Button>
+          )}
 
-        <input
-          ref={photoInputRef}
-          type="file"
-          accept="image/*"
-          capture="environment"
-          className="sr-only"
-          onChange={(e) => void handlePhotoCapture(e.target.files?.[0])}
-        />
-        <Button
-          variant="outline"
-          size="lg"
-          className="min-h-12"
-          loading={photoBusy}
-          leftIcon={<ImageUp className="h-5 w-5" aria-hidden="true" />}
-          onClick={() => photoInputRef.current?.click()}
-        >
-          Foto Barcode
-        </Button>
-      </div>
+          <label
+            className={`inline-flex items-center justify-center gap-2 min-h-12 px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] text-sm font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer transition-colors ${photoBusy ? 'opacity-60 pointer-events-none' : ''}`}
+          >
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="sr-only"
+              disabled={photoBusy}
+              onChange={(e) => void handlePhotoCapture(e)}
+            />
+            <ImageUp className="h-5 w-5 shrink-0" aria-hidden="true" />
+            <span>{photoBusy ? 'Membaca...' : 'Foto Barcode'}</span>
+          </label>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="grid grid-cols-3 gap-2">
+            <label
+              className={`col-span-2 inline-flex items-center justify-center gap-2 min-h-12 px-4 rounded-xl bg-[var(--brand)] text-[var(--brand-ink)] text-sm font-bold hover:bg-[var(--brand-hover)] cursor-pointer transition-colors shadow-xs ${photoBusy ? 'opacity-60 pointer-events-none' : ''}`}
+            >
+              <input
+                type="file"
+                accept="image/*"
+                capture="environment"
+                className="sr-only"
+                disabled={photoBusy}
+                onChange={(e) => void handlePhotoCapture(e)}
+              />
+              <Camera className="h-5 w-5 shrink-0" aria-hidden="true" />
+              <span>{photoBusy ? 'Membaca barcode...' : 'Buka Kamera'}</span>
+            </label>
+
+            <label
+              className={`inline-flex items-center justify-center gap-1.5 min-h-12 px-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] text-xs font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer transition-colors ${photoBusy ? 'opacity-60 pointer-events-none' : ''}`}
+            >
+              <input
+                type="file"
+                accept="image/*"
+                className="sr-only"
+                disabled={photoBusy}
+                onChange={(e) => void handlePhotoCapture(e)}
+              />
+              <ImageUp className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Galeri</span>
+            </label>
+          </div>
+          <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed px-0.5">
+            {isIOS
+              ? 'Tekan Buka Kamera untuk memotret barcode pakai kamera iPhone, lalu pilih Gunakan Foto.'
+              : 'Tekan Buka Kamera untuk foto barcode, atau ketik SKU/barcode di bawah.'}
+          </p>
+        </div>
+      )}
 
       {/* Manual Barcode Input */}
       <form onSubmit={handleManualSubmit} className="flex gap-2">
@@ -542,8 +693,8 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
         </Button>
       </form>
 
-      {/* Expandable Chrome HTTP Flag Tip */}
-      {!hasMediaDevices && (
+      {/* Expandable Chrome HTTP Flag Tip (Android only; iPhone does not support chrome://flags) */}
+      {!canLiveCamera && isAndroid && (
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3 text-xs">
           <button
             type="button"
@@ -552,14 +703,14 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
           >
             <span className="inline-flex items-center gap-1.5">
               <Info className="h-4 w-4 text-[var(--info)] shrink-0" aria-hidden="true" />
-              Ingin kamera live aktif terus di Chrome Android?
+              Ingin kamera live terus menyala di Chrome Android?
             </span>
-            <span className="text-[var(--brand)]">{showFlagsTip ? 'Tutup' : 'Lihat Tips'}</span>
+            <span className="text-[var(--brand)]">{showFlagsTip ? 'Tutup' : 'Lihat Cara'}</span>
           </button>
           {showFlagsTip && (
             <div className="mt-2.5 space-y-2 border-t border-[var(--border)] pt-2.5 text-[var(--ink-muted)] leading-relaxed">
               <p>1. Buka tab baru di Chrome, kunjungi: <code className="rounded bg-[var(--surface)] px-1 py-0.5 text-[var(--ink)] [overflow-wrap:anywhere]">chrome://flags/#unsafely-treat-insecure-origin-as-secure</code></p>
-              <p>2. Tambahkan alamat di bawah, pilih <strong>Enabled</strong>, lalu klik <strong>Relaunch</strong>.</p>
+              <p>2. Tambahkan alamat di bawah, pilih <strong>Enabled</strong>, lalu tekan <strong>Relaunch</strong>.</p>
               <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--surface)] border border-[var(--border)] px-2.5 py-1.5">
                 <code className="font-mono text-[11px] text-[var(--brand)] [overflow-wrap:anywhere]">{originUrl}</code>
                 <button
@@ -684,7 +835,7 @@ export default function MobileCompanionPage() {
     }
   }, [cart]);
 
-  // Load store profile, customers, and loyalty settings after pairing
+  // Load store profile, customers, loyalty settings, and newest products after pairing
   useEffect(() => {
     if (!deviceToken) return;
     api.store
@@ -699,6 +850,10 @@ export default function MobileCompanionPage() {
       api.store
         .getLoyaltySettings(true)
         .then(setLoyaltyCfg)
+        .catch(() => undefined);
+      api.products
+        .list({ sort_by: 'newest', page_size: 12 }, true)
+        .then((res) => setPosResults(res.items))
         .catch(() => undefined);
     }
   }, [deviceToken, canPos, mobileStaffUser?.id]);
@@ -1093,9 +1248,11 @@ export default function MobileCompanionPage() {
 
   const handlePosSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!posQuery.trim()) return;
     try {
-      const res = await api.products.list({ search: posQuery.trim(), page_size: 12 }, true);
+      const res = await api.products.list(
+        { search: posQuery.trim() || undefined, sort_by: 'newest', page_size: 16 },
+        true,
+      );
       setPosResults(res.items);
     } catch {
       addToast({ title: 'Gagal mencari produk', tone: 'error' });
@@ -1300,7 +1457,7 @@ export default function MobileCompanionPage() {
               className="min-h-12"
             />
             <Input
-              label="Kode Pairing 6 Digit"
+              label="Kode Sambung 6 Digit"
               inputMode="numeric"
               maxLength={6}
               value={pairingCode}

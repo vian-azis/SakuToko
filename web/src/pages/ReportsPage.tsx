@@ -108,7 +108,7 @@ const TAB_TITLES: Record<ReportTab, string> = {
   profit_loss: 'Laporan Laba Rugi Bersih',
   sales: 'Laporan Penjualan',
   purchases: 'Laporan Pembelian & Restock',
-  inventory: 'Valuasi Stok & Produk Slow-Moving',
+  inventory: 'Nilai Stok & Barang Kurang Laku',
   shifts: 'Audit Shift Kasir',
   debts: 'Laporan Hutang & Piutang',
 };
@@ -432,7 +432,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
             },
             { id: 'sales', label: 'Penjualan', icon: <Receipt className="h-4 w-4" aria-hidden="true" /> },
             { id: 'purchases', label: 'Pembelian', icon: <ShoppingBag className="h-4 w-4" aria-hidden="true" /> },
-            { id: 'inventory', label: 'Valuasi Stok & Slow-Moving', icon: <Layers className="h-4 w-4" aria-hidden="true" /> },
+            { id: 'inventory', label: 'Nilai Stok & Kurang Laku', icon: <Layers className="h-4 w-4" aria-hidden="true" /> },
             { id: 'shifts', label: 'Shift Kasir', icon: <Clock className="h-4 w-4" aria-hidden="true" /> },
             { id: 'debts', label: 'Hutang & Piutang', icon: <Users className="h-4 w-4" aria-hidden="true" /> },
           ]}
@@ -494,7 +494,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
               {/* Waterfall Card */}
               <Card className="xl:col-span-2">
                 <CardHeader
-                  title="Perhitungan Laba Rugi (Waterfall)"
+                  title="Rincian Laba Rugi"
                   subtitle={`${formatDateIndo(profitLoss.period_from)} – ${formatDateIndo(profitLoss.period_to)}`}
                 />
                 <dl className="divide-y divide-[var(--border)] text-sm">
@@ -870,7 +870,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
 
           <Card>
             <CardHeader
-              title="Produk Slow-Moving (Kurang Bergerak)"
+              title="Barang Kurang Laku"
               subtitle="Barang dengan stok mengendap dan jarang terjual, pertimbangkan promo atau paket bundling"
               action={
                 onNavigate && (
@@ -884,7 +884,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
               <EmptyState
                 icon={<Layers className="h-6 w-6" />}
                 title="Perputaran stok sangat baik!"
-                description="Belum ada produk slow-moving yang terdeteksi."
+                description="Belum ada barang kurang laku yang terdeteksi."
               />
             ) : (
               <TableContainer caption="Tabel produk slow moving">

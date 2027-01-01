@@ -42,8 +42,8 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
   const [ownerPassword, setOwnerPassword] = useState('');
   const [ownerPin, setOwnerPin] = useState('');
 
-  // Step 3: Quick start mode
-  const [startMode, setStartMode] = useState<StartMode>('demo');
+  // Step 3: Quick start mode (default to empty store, NOT demo data)
+  const [startMode, setStartMode] = useState<StartMode>('manual');
 
   const canProceedStep1 = storeName.trim().length >= 2;
   const canProceedStep2 =
@@ -303,61 +303,94 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                   </p>
                 </div>
 
-                <div className="grid gap-3 pt-1" role="radiogroup" aria-label="Pilih data awal">
-                  {[
-                    {
-                      id: 'demo' as const,
-                      title: 'Data Contoh',
-                      desc: 'Isi contoh barang, kategori, dan transaksi untuk mencoba.',
-                      icon: Sparkles,
-                    },
-                    {
-                      id: 'excel' as const,
-                      title: 'Import Excel / CSV',
-                      desc: 'Unggah daftar barang dari file Excel.',
-                      icon: FileSpreadsheet,
-                    },
-                    {
-                      id: 'manual' as const,
-                      title: 'Mulai Kosong',
-                      desc: 'Input barang satu per satu atau lewat barcode.',
-                      icon: Store,
-                    },
-                  ].map((opt) => {
-                    const Icon = opt.icon;
-                    const active = startMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => setStartMode(opt.id)}
-                        className={`flex items-start gap-3.5 rounded-2xl border p-4 text-left transition-all cursor-pointer ${
-                          active
-                            ? 'border-[var(--brand)] bg-[var(--brand-soft)] shadow-xs'
-                            : 'border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-muted)]/60'
-                        }`}
-                      >
-                        <div
-                          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                <div className="space-y-4 pt-1" role="radiogroup" aria-label="Pilih data awal">
+                  <div className="grid gap-3">
+                    {[
+                      {
+                        id: 'manual' as const,
+                        title: 'Mulai Kosong',
+                        desc: 'Langsung mulai dengan data toko Anda sendiri.',
+                        icon: Store,
+                      },
+                      {
+                        id: 'excel' as const,
+                        title: 'Import Excel / CSV',
+                        desc: 'Unggah daftar barang yang sudah Anda punya dari Excel.',
+                        icon: FileSpreadsheet,
+                      },
+                    ].map((opt) => {
+                      const Icon = opt.icon;
+                      const active = startMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => setStartMode(opt.id)}
+                          className={`flex items-start gap-3.5 rounded-2xl border p-4 text-left transition-all cursor-pointer ${
                             active
-                              ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
-                              : 'bg-[var(--surface-muted)] text-[var(--ink-muted)]'
+                              ? 'border-[var(--brand)] bg-[var(--brand-soft)] shadow-xs'
+                              : 'border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-muted)]/60'
                           }`}
-                          aria-hidden="true"
                         >
-                          <Icon className="h-5 w-5" />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <span className="text-sm font-bold text-[var(--ink)]">{opt.title}</span>
-                          <p className="mt-0.5 text-xs text-[var(--ink-muted)] leading-relaxed">
-                            {opt.desc}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
+                          <div
+                            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                              active
+                                ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
+                                : 'bg-[var(--surface-muted)] text-[var(--ink-muted)]'
+                            }`}
+                            aria-hidden="true"
+                          >
+                            <Icon className="h-5 w-5" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <span className="text-sm font-bold text-[var(--ink)]">{opt.title}</span>
+                            <p className="mt-0.5 text-xs text-[var(--ink-muted)] leading-relaxed">
+                              {opt.desc}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <hr className="border-t border-[var(--border)]" />
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={startMode === 'demo'}
+                      onClick={() => setStartMode('demo')}
+                      className={`flex w-full items-start gap-3.5 rounded-2xl border p-4 text-left transition-all cursor-pointer ${
+                        startMode === 'demo'
+                          ? 'border-[var(--brand)] bg-[var(--brand-soft)] shadow-xs'
+                          : 'border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/40 hover:bg-[var(--surface-muted)]'
+                      }`}
+                    >
+                      <div
+                        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                          startMode === 'demo'
+                            ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
+                            : 'bg-[var(--surface)] text-[var(--ink-muted)]'
+                        }`}
+                        aria-hidden="true"
+                      >
+                        <Sparkles className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <span className="text-sm font-bold text-[var(--ink)]">
+                          Muat Data Contoh (Untuk Coba-Coba)
+                        </span>
+                        <p className="mt-0.5 text-xs text-[var(--ink-muted)] leading-relaxed">
+                          Mengisi contoh barang dan transaksi sementara. Untuk membersihkan data
+                          contoh dan mulai dari nol lagi, uninstall aplikasi lalu centang opsi
+                          bersihkan data (atau hapus isi folder penyimpanan data).
+                        </p>
+                      </div>
+                    </button>
+                  </div>
                 </div>
 
                 {error && (

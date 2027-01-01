@@ -32,21 +32,27 @@ import type { NavRoute, WifiServerStatus } from '../../types';
 interface NavItem {
   id: NavRoute;
   label: string;
+  group: 'Utama' | 'Barang & Stok' | 'Laporan';
   icon: React.ComponentType<{ className?: string }>;
   roles?: ('OWNER' | 'MANAGER' | 'CASHIER')[];
-  badge?: string;
 }
 
+const NAV_GROUPS: readonly ('Utama' | 'Barang & Stok' | 'Laporan')[] = [
+  'Utama',
+  'Barang & Stok',
+  'Laporan',
+];
+
 const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Ringkasan Toko', icon: LayoutDashboard },
-  { id: 'pos', label: 'Kasir POS', icon: ShoppingCart },
-  { id: 'products', label: 'Daftar Barang', icon: Package },
-  { id: 'categories', label: 'Kategori & Relasi', icon: FolderKanban },
-  { id: 'inventory', label: 'Stok & Pembelian', icon: Warehouse },
-  { id: 'excel', label: 'Import/Export Excel', icon: FileSpreadsheet, roles: ['OWNER', 'MANAGER'] },
-  { id: 'reports', label: 'Laporan Analitik', icon: BarChart3, roles: ['OWNER', 'MANAGER'] },
-  { id: 'wifi', label: 'HP & QR WiFi', icon: Smartphone, roles: ['OWNER', 'MANAGER'] },
-  { id: 'settings', label: 'Pengaturan', icon: Settings, roles: ['OWNER', 'MANAGER'] },
+  { id: 'dashboard', label: 'Ringkasan Toko', group: 'Utama', icon: LayoutDashboard },
+  { id: 'pos', label: 'Kasir', group: 'Utama', icon: ShoppingCart },
+  { id: 'wifi', label: 'Kasir HP (WiFi)', group: 'Utama', icon: Smartphone, roles: ['OWNER', 'MANAGER'] },
+  { id: 'products', label: 'Daftar Barang', group: 'Barang & Stok', icon: Package },
+  { id: 'inventory', label: 'Stok & Pembelian', group: 'Barang & Stok', icon: Warehouse },
+  { id: 'categories', label: 'Pelanggan & Suplier', group: 'Barang & Stok', icon: FolderKanban },
+  { id: 'excel', label: 'Import / Export Excel', group: 'Barang & Stok', icon: FileSpreadsheet, roles: ['OWNER', 'MANAGER'] },
+  { id: 'reports', label: 'Laporan Usaha', group: 'Laporan', icon: BarChart3, roles: ['OWNER', 'MANAGER'] },
+  { id: 'settings', label: 'Pengaturan', group: 'Laporan', icon: Settings, roles: ['OWNER', 'MANAGER'] },
 ];
 
 export interface AppShellProps {
@@ -72,6 +78,7 @@ export function AppShell({
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const wsConnected = useAppStore((s) => s.wsConnected);
+  const posCartCount = useAppStore((s) => s.posDraft.cart.length);
   const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
   const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
   const startupNotice = useAppStore((s) => s.startupNotice);
@@ -121,54 +128,81 @@ export function AppShell({
   };
 
   const renderNavLinks = (collapsed: boolean) => (
-    <ul className="flex flex-col gap-1 px-2.5 py-2" role="list">
-      {visibleNav.map((item) => {
-        const Icon = item.icon;
-        const active = route === item.id;
+    <div className="flex flex-col gap-3 px-2.5 py-2">
+      {NAV_GROUPS.map((groupName) => {
+        const groupItems = visibleNav.filter((i) => i.group === groupName);
+        if (groupItems.length === 0) return null;
         return (
-          <li key={item.id}>
-            <button
-              type="button"
-              onClick={() => handleSelectNav(item.id)}
-              aria-current={active ? 'page' : undefined}
-              title={collapsed ? item.label : undefined}
-              className={cn(
-                'group flex w-full items-center gap-3 min-h-10.5 rounded-xl px-3 text-sm font-semibold transition-colors cursor-pointer',
-                active
-                  ? 'bg-[var(--brand)] text-[var(--brand-ink)] shadow-xs'
-                  : 'text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]',
-                collapsed && 'justify-center px-0',
-              )}
-            >
-              <Icon className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
-              {!collapsed && <span className="truncate">{item.label}</span>}
-              {!collapsed && item.id === 'pos' && heldOrdersCount > 0 && (
-                <span
-                  className={cn(
-                    'ml-auto rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums shrink-0',
-                    active
-                      ? 'bg-white/20 text-[var(--brand-ink)]'
-                      : 'bg-[var(--brand-soft)] text-[var(--brand)]',
-                  )}
-                  title="Keranjang parkir / pesanan masuk dari HP"
-                >
-                  {heldOrdersCount}
-                </span>
-              )}
-              {!collapsed && item.id === 'wifi' && wifiStatus?.running && (
-                <span
-                  className={cn(
-                    'ml-auto h-2 w-2 rounded-full shrink-0',
-                    active ? 'bg-white' : 'bg-[var(--success)]',
-                  )}
-                  aria-label="Server WiFi aktif"
-                />
-              )}
-            </button>
-          </li>
+          <div key={groupName}>
+            {!collapsed && (
+              <div className="px-3 pb-1 text-[11px] font-bold tracking-wide text-[var(--ink-subtle)]">
+                {groupName}
+              </div>
+            )}
+            <ul className="flex flex-col gap-1" role="list">
+              {groupItems.map((item) => {
+                const Icon = item.icon;
+                const active = route === item.id;
+                const posBadgeCount =
+                  item.id === 'pos'
+                    ? posCartCount > 0 && route !== 'pos'
+                      ? posCartCount
+                      : heldOrdersCount
+                    : 0;
+                const posBadgeTitle =
+                  posCartCount > 0 && route !== 'pos'
+                    ? `${posCartCount} jenis barang tersimpan di keranjang kasir`
+                    : 'Pesanan parkir / kiriman dari HP';
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectNav(item.id)}
+                      aria-current={active ? 'page' : undefined}
+                      title={collapsed ? item.label : undefined}
+                      className={cn(
+                        'group flex w-full items-center gap-3 min-h-10.5 rounded-xl px-3 text-sm font-semibold transition-colors cursor-pointer',
+                        active
+                          ? 'bg-[var(--brand)] text-[var(--brand-ink)] shadow-xs'
+                          : 'text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]',
+                        collapsed && 'justify-center px-0',
+                      )}
+                    >
+                      <Icon className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+                      {!collapsed && <span className="truncate">{item.label}</span>}
+                      {!collapsed && item.id === 'pos' && posBadgeCount > 0 && (
+                        <span
+                          className={cn(
+                            'ml-auto rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums shrink-0',
+                            active
+                              ? 'bg-white/20 text-[var(--brand-ink)]'
+                              : posCartCount > 0 && route !== 'pos'
+                                ? 'bg-[var(--warning-soft)] text-[var(--warning)]'
+                                : 'bg-[var(--brand-soft)] text-[var(--brand)]',
+                          )}
+                          title={posBadgeTitle}
+                        >
+                          {posBadgeCount}
+                        </span>
+                      )}
+                      {!collapsed && item.id === 'wifi' && wifiStatus?.running && (
+                        <span
+                          className={cn(
+                            'ml-auto h-2 w-2 rounded-full shrink-0',
+                            active ? 'bg-white' : 'bg-[var(--success)]',
+                          )}
+                          aria-label="Server WiFi aktif"
+                        />
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         );
       })}
-    </ul>
+    </div>
   );
 
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === route)?.label ?? 'Dashboard';
@@ -243,7 +277,7 @@ export function AppShell({
                     className="h-2 w-2 rounded-full shrink-0 bg-[var(--success)]"
                     aria-hidden="true"
                   />
-                  <span>Offline</span>
+                  <span>{wsConnected ? 'Terhubung WiFi' : 'Data lokal siap'}</span>
                 </div>
               </div>
             </div>
@@ -342,13 +376,25 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {/* Active Cart Resume Pill when browsing another page */}
+            {posCartCount > 0 && route !== 'pos' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('pos')}
+                className="inline-flex items-center gap-1.5 min-h-9 rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 text-xs font-bold text-[var(--warning)] hover:opacity-90 transition-opacity cursor-pointer"
+                title="Keranjang belanja Anda masih tersimpan. Klik untuk lanjut ke Kasir."
+              >
+                <ShoppingCart className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="tabular-nums">Keranjang ({posCartCount})</span>
+              </button>
+            )}
             {/* Live Parked / Mobile Orders Pill */}
             {heldOrdersCount > 0 && (
               <button
                 type="button"
                 onClick={() => onNavigate('pos')}
                 className="inline-flex items-center gap-1.5 min-h-9 rounded-full border border-[var(--brand)]/40 bg-[var(--brand-soft)] px-3 text-xs font-bold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[var(--brand-ink)] transition-colors cursor-pointer"
-                title="Klik untuk membuka pesanan masuk dari HP / nota parkir di Kasir POS"
+                title="Klik untuk membuka pesanan masuk dari HP atau nota ditahan"
               >
                 <ShoppingCart className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="tabular-nums">{heldOrdersCount} Pesanan Parkir</span>
@@ -381,7 +427,7 @@ export function AppShell({
                     ? 'border-[var(--brand)]/35 bg-[var(--brand-soft)] text-[var(--brand)]'
                     : 'border-[var(--border)] bg-[var(--surface-muted)] text-[var(--ink-muted)]',
                 )}
-                title="Status server WiFi Lokal untuk HP Scanner"
+                title="Sambungkan HP petugas lewat WiFi toko"
               >
                 {wifiStatus?.running ? (
                   <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
@@ -390,26 +436,11 @@ export function AppShell({
                 )}
                 <span className="hidden xl:inline">
                   {wifiStatus?.running
-                    ? `WiFi Aktif${(wifiStatus.connected_ws_clients ?? 0) > 0 ? ` (${wifiStatus.connected_ws_clients})` : ''}`
-                    : 'WiFi Off'}
+                    ? `WiFi Aktif${(wifiStatus.connected_ws_clients ?? 0) > 0 ? ` (${wifiStatus.connected_ws_clients} HP)` : ''}`
+                    : 'WiFi Mati'}
                 </span>
               </button>
             )}
-
-            {/* Realtime status dot */}
-            <span
-              className="hidden xl:inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--ink-muted)]"
-              title={wsConnected ? 'Tersambung' : 'Mode offline'}
-            >
-              <span
-                className={cn(
-                  'h-2 w-2 rounded-full',
-                  wsConnected ? 'bg-[var(--success)]' : 'bg-[var(--brand)]',
-                )}
-                aria-hidden="true"
-              />
-              {wsConnected ? 'Live' : 'Offline'}
-            </span>
 
             {/* Customer Display button */}
             <button

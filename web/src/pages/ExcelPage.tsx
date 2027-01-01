@@ -145,7 +145,7 @@ const EXPORTS: ExportMeta[] = [
   },
   {
     kind: 'stock_ledger',
-    title: 'Kartu Stok (Ledger)',
+    title: 'Kartu Stok',
     description: 'Mutasi keluar-masuk stok: sebelum, perubahan, sesudah, referensi dokumen.',
     usesDateRange: true,
     filePrefix: 'Kartu_Stok',
@@ -962,7 +962,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
                             Import Data Selesai!
                           </h3>
                           <p className="text-sm text-[var(--ink-muted)]">
-                            Database telah diperbarui secara atomik dan tercatat di Audit Log.
+                            Data berhasil disimpan dan tercatat di riwayat aktivitas.
                           </p>
                         </div>
                       </div>

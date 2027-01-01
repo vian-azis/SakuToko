@@ -58,7 +58,7 @@ import {
   publishCustomerDisplay,
   type CustomerDisplaySnapshot,
 } from '../lib/display';
-import { useAppStore } from '../lib/store';
+import { useAppStore, type PosCartLine } from '../lib/store';
 import { cn } from '../lib/cn';
 import {
   Badge,
@@ -82,7 +82,6 @@ import type {
   DiscountType,
   NavRoute,
   PaymentMethod,
-  PriceTier,
   Product,
   ProductDetail,
   ProductUnit,
@@ -91,26 +90,7 @@ import type {
   SaleDetail,
 } from '../types';
 
-interface CartLine {
-  key: string;
-  productId: string;
-  sku: string;
-  name: string;
-  baseUnit: string;
-  baseSellPrice: number;
-  stockQty: number;
-  thumbUrl: string | null;
-  unitName: string;
-  conversionFactor: number;
-  unitBasePrice: number;
-  units: ProductUnit[];
-  priceTiers: PriceTier[];
-  qty: number;
-  discountAmount: number;
-  notes: string;
-  showNote: boolean;
-  isBundle?: boolean;
-}
+type CartLine = PosCartLine;
 
 interface PaymentDraft {
   id: string;
@@ -234,7 +214,7 @@ function buildShiftZReportHtml(shift: CashierShift, storeName: string): string {
 </head>
 <body>
   <h1>${esc(storeName)}</h1>
-  <div class="sub">LAPORAN TUTUP SHIFT (Z-REPORT)</div>
+  <div class="sub">LAPORAN TUTUP SHIFT</div>
   <div class="sep"></div>
   <div class="row"><span>Kasir</span><span>${esc(shift.user_name)}</span></div>
   <div class="row"><span>Buka</span><span>${esc(formatDateTimeIndo(shift.opened_at))}</span></div>
@@ -250,7 +230,7 @@ function buildShiftZReportHtml(shift: CashierShift, storeName: string): string {
   <div class="row"><span>Kas Keluar Lain</span><span>-${formatRupiah(shift.total_cash_out)}</span></div>
   <div class="sep"></div>
   <div class="row"><span>Modal Awal</span><span>${formatRupiah(shift.opening_cash)}</span></div>
-  <div class="row bold"><span>Ekspektasi Kas</span><span>${formatRupiah(expected)}</span></div>
+  <div class="row bold"><span>Kas Seharusnya</span><span>${formatRupiah(expected)}</span></div>
   <div class="row bold"><span>Uang Fisik</span><span>${formatRupiah(closing)}</span></div>
   <div class="row bold"><span>Selisih Kas</span><span>${esc(diffText)}</span></div>
   ${shift.notes ? `<div class="sep"></div><div>Catatan: ${esc(shift.notes)}</div>` : ''}
@@ -269,24 +249,74 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const addToast = useAppStore((s) => s.addToast);
   const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
   const wsConnected = useAppStore((s) => s.wsConnected);
+  const posDraft = useAppStore((s) => s.posDraft);
+  const setPosDraft = useAppStore((s) => s.setPosDraft);
+  const resetPosDraft = useAppStore((s) => s.resetPosDraft);
 
   // Catalog & filter state
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [categoryId, setCategoryId] = useState('');
+  const [posSortBy, setPosSortBy] = useState('newest');
   const [page, setPage] = useState(1);
   const [mobilePane, setMobilePane] = useState<'catalog' | 'cart'>('catalog');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const detailCacheRef = useRef<Map<string, ProductDetail>>(new Map());
 
-  // Cart state
-  const [cart, setCart] = useState<CartLine[]>([]);
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
-  const [cartDiscountType, setCartDiscountType] = useState<DiscountType>('AMOUNT');
-  const [cartDiscountValue, setCartDiscountValue] = useState<number>(0);
-  const [applyTax, setApplyTax] = useState<boolean>(Boolean(store?.tax_enabled));
-  const [activeHoldId, setActiveHoldId] = useState<string | null>(null);
-  const [cartNotes, setCartNotes] = useState('');
+  // Persistent cart state (backed by Zustand + sessionStorage so switching menus never loses items)
+  const cart = posDraft.cart;
+  const selectedCustomerId = posDraft.selectedCustomerId;
+  const cartDiscountType = posDraft.cartDiscountType;
+  const cartDiscountValue = posDraft.cartDiscountValue;
+  const applyTax = posDraft.applyTax ?? Boolean(store?.tax_enabled);
+  const activeHoldId = posDraft.activeHoldId;
+  const cartNotes = posDraft.cartNotes;
+
+  const setCart = useCallback(
+    (updater: CartLine[] | ((prev: CartLine[]) => CartLine[])) => {
+      setPosDraft((prev) => ({
+        ...prev,
+        cart: typeof updater === 'function' ? updater(prev.cart) : updater,
+      }));
+    },
+    [setPosDraft],
+  );
+  const setSelectedCustomerId = useCallback(
+    (val: string) => setPosDraft({ selectedCustomerId: val }),
+    [setPosDraft],
+  );
+  const setCartDiscountType = useCallback(
+    (val: DiscountType | ((prev: DiscountType) => DiscountType)) =>
+      setPosDraft((prev) => ({
+        ...prev,
+        cartDiscountType: typeof val === 'function' ? val(prev.cartDiscountType) : val,
+      })),
+    [setPosDraft],
+  );
+  const setCartDiscountValue = useCallback(
+    (val: number | ((prev: number) => number)) =>
+      setPosDraft((prev) => ({
+        ...prev,
+        cartDiscountValue: typeof val === 'function' ? val(prev.cartDiscountValue) : val,
+      })),
+    [setPosDraft],
+  );
+  const setApplyTax = useCallback(
+    (val: boolean | ((prev: boolean) => boolean)) =>
+      setPosDraft((prev) => {
+        const cur = prev.applyTax ?? Boolean(store?.tax_enabled);
+        return { ...prev, applyTax: typeof val === 'function' ? val(cur) : val };
+      }),
+    [setPosDraft, store?.tax_enabled],
+  );
+  const setActiveHoldId = useCallback(
+    (val: string | null) => setPosDraft({ activeHoldId: val }),
+    [setPosDraft],
+  );
+  const setCartNotes = useCallback(
+    (val: string) => setPosDraft({ cartNotes: val }),
+    [setPosDraft],
+  );
 
   // Modal states
   const [openShiftModal, setOpenShiftModal] = useState(false);
@@ -355,13 +385,12 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const [clearCartConfirm, setClearCartConfirm] = useState(false);
   const [scanFlash, setScanFlash] = useState<string | null>(null);
 
-  // Sync store defaults
+  // Sync store receipt paper width (only set tax default if user has not toggled it in current draft)
   useEffect(() => {
     if (store) {
-      setApplyTax(store.tax_enabled);
       setReceiptPaper(store.receipt_paper_width === '58mm' ? '58mm' : '80mm');
     }
-  }, [store?.tax_enabled, store?.receipt_paper_width]);
+  }, [store?.receipt_paper_width]);
 
   // Debounce search
   useEffect(() => {
@@ -392,12 +421,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
   // Fetch products
   const productsQuery = useQuery({
-    queryKey: ['pos-products', debouncedSearch, categoryId, page],
+    queryKey: ['pos-products', debouncedSearch, categoryId, posSortBy, page],
     queryFn: () =>
       api.products.list({
         search: debouncedSearch || undefined,
         category_id: categoryId || undefined,
         include_inactive: false,
+        sort_by: posSortBy,
         page,
         page_size: 24,
       }),
@@ -893,13 +923,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   };
 
   const resetCart = () => {
-    setCart([]);
-    setSelectedCustomerId('');
-    setCartDiscountType('AMOUNT');
-    setCartDiscountValue(0);
-    setApplyTax(Boolean(store?.tax_enabled));
-    setActiveHoldId(null);
-    setCartNotes('');
+    resetPosDraft(Boolean(store?.tax_enabled));
   };
 
   // Search Enter triggers barcode lookup or adds single match
@@ -1420,7 +1444,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         const blob = await api.printer.getEscposBytes(receiptSaleId);
         downloadBlob(blob, `struk-${receiptInvoiceNo || receiptSaleId}.bin`);
         addToast({
-          title: 'File raw ESC/POS diunduh',
+          title: 'File struk printer thermal diunduh',
           description: 'Untuk cetak USB langsung tanpa download, jalankan lewat aplikasi desktop SakuToko.',
           tone: 'info',
         });
@@ -1636,6 +1660,21 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   wrapperClassName="flex-1"
                   className="min-h-11 text-sm"
                 />
+                <Select
+                  aria-label="Urutkan barang di kasir"
+                  value={posSortBy}
+                  onChange={(e) => {
+                    setPosSortBy(e.target.value);
+                    setPage(1);
+                  }}
+                  wrapperClassName="w-36 shrink-0"
+                  className="min-h-11 text-xs"
+                >
+                  <option value="newest">Terbaru</option>
+                  <option value="name">Nama A-Z</option>
+                  <option value="stock_desc">Stok Banyak</option>
+                  <option value="price_asc">Harga Murah</option>
+                </Select>
                 <Button type="submit" variant="secondary" className="min-h-11 shrink-0">
                   Scan / Cari
                 </Button>
@@ -2617,7 +2656,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   )
                 }
               >
-                Cetak Z-Report
+                Cetak Laporan Shift
               </Button>
             </>
           ) : (

@@ -1,6 +1,46 @@
 import { create } from 'zustand';
-import type { CashierShift, ColorThemeId, PairedDevice, StoreProfile, User } from '../types';
+import type {
+  CashierShift,
+  ColorThemeId,
+  DiscountType,
+  PairedDevice,
+  PriceTier,
+  ProductUnit,
+  StoreProfile,
+  User,
+} from '../types';
 import type { ToastMessage, ToastTone } from '../components/ui/Feedback';
+
+export interface PosCartLine {
+  key: string;
+  productId: string;
+  sku: string;
+  name: string;
+  baseUnit: string;
+  baseSellPrice: number;
+  stockQty: number;
+  thumbUrl: string | null;
+  unitName: string;
+  conversionFactor: number;
+  unitBasePrice: number;
+  units: ProductUnit[];
+  priceTiers: PriceTier[];
+  qty: number;
+  discountAmount: number;
+  notes: string;
+  showNote: boolean;
+  isBundle?: boolean;
+}
+
+export interface PosDraftState {
+  cart: PosCartLine[];
+  selectedCustomerId: string;
+  cartDiscountType: DiscountType;
+  cartDiscountValue: number;
+  applyTax: boolean | null;
+  activeHoldId: string | null;
+  cartNotes: string;
+}
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 
@@ -10,6 +50,7 @@ const COLOR_THEME_KEY = 'sakutoko-color-theme';
 const SIDEBAR_KEY = 'sakutoko-sidebar-collapsed';
 const DEVICE_KEY = 'sakutoko-device-token';
 const MOBILE_STAFF_KEY = 'sakutoko-mobile-staff';
+const POS_DRAFT_KEY = 'sakutoko-pos-draft-v1';
 
 const LEGACY_KEYS: Record<string, string> = {
   [SESSION_KEY]: 'tokoloka-session',
@@ -124,6 +165,55 @@ function loadInitialDevice(): { deviceToken: string | null; deviceInfo: PairedDe
   return { deviceToken: null, deviceInfo: null };
 }
 
+function emptyPosDraft(): PosDraftState {
+  return {
+    cart: [],
+    selectedCustomerId: '',
+    cartDiscountType: 'AMOUNT',
+    cartDiscountValue: 0,
+    applyTax: null,
+    activeHoldId: null,
+    cartNotes: '',
+  };
+}
+
+function loadInitialPosDraft(): PosDraftState {
+  const raw = readStorage(typeof window !== 'undefined' ? window.sessionStorage : undefined, POS_DRAFT_KEY);
+  if (!raw) return emptyPosDraft();
+  try {
+    const parsed = JSON.parse(raw) as Partial<PosDraftState>;
+    if (Array.isArray(parsed?.cart)) {
+      return {
+        cart: parsed.cart,
+        selectedCustomerId: typeof parsed.selectedCustomerId === 'string' ? parsed.selectedCustomerId : '',
+        cartDiscountType: parsed.cartDiscountType === 'PERCENT' ? 'PERCENT' : 'AMOUNT',
+        cartDiscountValue: typeof parsed.cartDiscountValue === 'number' ? parsed.cartDiscountValue : 0,
+        applyTax: typeof parsed.applyTax === 'boolean' ? parsed.applyTax : null,
+        activeHoldId: typeof parsed.activeHoldId === 'string' ? parsed.activeHoldId : null,
+        cartNotes: typeof parsed.cartNotes === 'string' ? parsed.cartNotes : '',
+      };
+    }
+  } catch {
+    // Ignore malformed draft
+  }
+  return emptyPosDraft();
+}
+
+function persistPosDraft(draft: PosDraftState): void {
+  if (typeof window === 'undefined') return;
+  if (
+    draft.cart.length === 0 &&
+    !draft.selectedCustomerId &&
+    draft.cartDiscountValue === 0 &&
+    !draft.activeHoldId &&
+    !draft.cartNotes
+  ) {
+    writeStorage(window.sessionStorage, POS_DRAFT_KEY, null);
+  } else {
+    writeStorage(window.sessionStorage, POS_DRAFT_KEY, JSON.stringify(draft));
+  }
+}
+
 export interface ToastInput {
   title: string;
   description?: string;
@@ -149,6 +239,7 @@ interface AppState {
   startupNotice: string | null;
   wsConnected: boolean;
   shortcutsOpen: boolean;
+  posDraft: PosDraftState;
 
   setSession: (token: string, user: User, remember?: boolean) => void;
   clearSession: () => void;
@@ -169,6 +260,8 @@ interface AppState {
   setStartupNotice: (notice: string | null) => void;
   setWsConnected: (connected: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
+  setPosDraft: (updater: Partial<PosDraftState> | ((prev: PosDraftState) => PosDraftState)) => void;
+  resetPosDraft: (defaultApplyTax?: boolean) => void;
 }
 
 const initialSession = loadInitialSession();
@@ -176,6 +269,7 @@ const initialTheme = loadInitialTheme();
 const initialColorTheme = loadInitialColorTheme();
 const initialDevice = loadInitialDevice();
 const initialMobileStaff = loadInitialMobileStaff();
+const initialPosDraft = loadInitialPosDraft();
 const initialCollapsed =
   readStorage(typeof window !== 'undefined' ? window.localStorage : undefined, SIDEBAR_KEY) === 'true';
 
@@ -197,6 +291,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   startupNotice: null,
   wsConnected: false,
   shortcutsOpen: false,
+  posDraft: initialPosDraft,
 
   setSession: (token, user, remember = true) => {
     const payload = JSON.stringify({ token, user });
@@ -314,4 +409,20 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setWsConnected: (wsConnected) => set({ wsConnected }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+  setPosDraft: (updater) =>
+    set((state) => {
+      const next =
+        typeof updater === 'function' ? updater(state.posDraft) : { ...state.posDraft, ...updater };
+      persistPosDraft(next);
+      return { posDraft: next };
+    }),
+  resetPosDraft: (defaultApplyTax) =>
+    set(() => {
+      const next: PosDraftState = {
+        ...emptyPosDraft(),
+        applyTax: typeof defaultApplyTax === 'boolean' ? defaultApplyTax : null,
+      };
+      persistPosDraft(next);
+      return { posDraft: next };
+    }),
 }));

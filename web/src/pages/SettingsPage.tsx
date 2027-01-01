@@ -77,7 +77,7 @@ const RBAC_MATRIX = [
   { feature: 'Kelola Produk, Harga Grosir & Multi-Satuan', owner: true, manager: true, cashier: false },
   { feature: 'Pembelian Restock, Stock Opname & Mutasi Kas', owner: true, manager: true, cashier: false },
   { feature: 'Import / Export Excel', owner: true, manager: true, cashier: false },
-  { feature: 'Kelola Pengguna, Audit Log & Backup/Restore', owner: true, manager: false, cashier: false },
+  { feature: 'Kelola Pengguna, Riwayat Aktivitas & Backup', owner: true, manager: false, cashier: false },
 ];
 
 export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
@@ -204,7 +204,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       setAuditLogs(res.items);
       setAuditTotal(res.total);
     } catch (err) {
-      addToast({ title: 'Gagal memuat audit log', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({ title: 'Gagal memuat riwayat aktivitas', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
     } finally {
       setAuditLoading(false);
     }
@@ -319,7 +319,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       const saved = Math.max(0, diag.size_before_bytes - diag.size_after_bytes);
       addToast({
         title: 'Optimasi database selesai!',
-        description: `Integritas: ${diag.integrity_status}${saved > 0 ? ` • Hemat ${formatBytes(saved)}` : ''}`,
+        description: `Status: ${diag.integrity_status}${saved > 0 ? ` • Hemat ${formatBytes(saved)}` : ''}`,
         tone: diag.integrity_status.toLowerCase() === 'ok' ? 'success' : 'warning',
       });
       void loadBackups();
@@ -573,8 +573,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     try {
       await api.backups.restore(restoreTarget.file_name);
       addToast({
-        title: 'Restore berhasil dilakukan!',
-        description: 'Snapshot keamanan otomatis telah dibuat sebelum pemulihan. Data toko kini mengikuti backup terpilih.',
+        title: 'Pemulihan berhasil',
+        description: 'Cadangan pengaman sudah disimpan otomatis. Data toko sekarang mengikuti file backup yang dipilih.',
         tone: 'success',
       });
       setRestoreTarget(null);
@@ -596,8 +596,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     try {
       const res = await api.products.cleanupMedia();
       addToast({
-        title: 'Pembersihan media selesai',
-        description: `${res.deleted} file gambar yatim dihapus.`,
+        title: 'Pembersihan foto selesai',
+        description: `${res.deleted} foto tidak terpakai berhasil dihapus.`,
         tone: 'success',
       });
       void loadBackups();
@@ -632,7 +632,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           { id: 'profile', label: 'Profil Toko', icon: <Store className="h-4 w-4" aria-hidden="true" /> },
           { id: 'printer', label: 'Struk & Printer', icon: <Printer className="h-4 w-4" aria-hidden="true" /> },
           { id: 'users', label: 'Pengguna & Hak Akses', icon: <Users className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
-          { id: 'audit', label: 'Audit Log', icon: <History className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
+          { id: 'audit', label: 'Riwayat Aktivitas', icon: <History className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
           { id: 'backup', label: 'Backup & Restore', icon: <Database className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
         ]}
       />
@@ -887,7 +887,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 onChange={(e) => setForm({ ...form, printer_mode: e.target.value })}
                 options={[
                   { value: 'browser', label: 'Browser Print / PDF' },
-                  { value: 'escpos', label: 'Raw ESC/POS (Thermal)' },
+                  { value: 'escpos', label: 'Cetak Langsung Thermal (USB)' },
                 ]}
               />
               <Input
@@ -1237,8 +1237,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       {tab === 'audit' && (
         <Card className="space-y-4">
           <CardHeader
-            title="Audit Log Aktivitas (Tidak Dapat Diubah)"
-            subtitle="Merekam otomatis void, retur, penyesuaian stok, ubah harga, login, dan backup"
+            title="Riwayat Aktivitas Toko"
+            subtitle="Merekam otomatis pembatalan nota, retur, ubah stok, ubah harga, masuk akun, dan backup"
           />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Input
@@ -1391,7 +1391,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               <StatCard
                 label="Database"
                 value={formatBytes(storageStats.db_bytes)}
-                sublabel={`WAL: ${formatBytes(storageStats.wal_bytes)}`}
+                sublabel={`Sementara: ${formatBytes(storageStats.wal_bytes)}`}
                 icon={<Database className="h-5 w-5" />}
                 tone="brand"
               />
@@ -1448,7 +1448,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   leftIcon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
                   onClick={() => void handleCleanupMedia()}
                 >
-                  Bersihkan Foto Yatim
+                  Hapus Foto Tidak Terpakai
                 </Button>
               </div>
             </Card>
@@ -1474,7 +1474,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 </div>
               </label>
               <Input
-                label="Jumlah Backup Otomatis yang Disimpan (Retensi)"
+                label="Jumlah File Backup Disimpan"
                 type="number"
                 min={3}
                 max={90}
@@ -1494,8 +1494,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
           <Card className="space-y-4">
             <CardHeader
-              title="Optimalkan Database"
-              subtitle="Rapikan file data agar aplikasi tetap cepat"
+              title="Rapikan Penyimpanan Data"
+              subtitle="Cek kesehatan data dan rapikan ukuran penyimpanan"
               action={
                 <Button
                   variant="outline"
@@ -1503,7 +1503,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   leftIcon={<Wrench className="h-4 w-4" aria-hidden="true" />}
                   onClick={() => void handleOptimizeDb()}
                 >
-                  Optimalkan &amp; Cek Kesehatan
+                  Rapikan &amp; Cek Data
                 </Button>
               }
             />
@@ -1511,11 +1511,10 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={dbDiag.integrity_status.toLowerCase() === 'ok' ? 'success' : 'danger'} dot>
-                    Integritas: {dbDiag.integrity_status.toUpperCase()}
+                    Status Data: {dbDiag.integrity_status.toLowerCase() === 'ok' ? 'Sehat' : dbDiag.integrity_status}
                   </Badge>
-                  <Badge tone="brand">Mode: {dbDiag.journal_mode.toUpperCase()}</Badge>
-                  <Badge tone="info">Schema v{dbDiag.schema_version}</Badge>
-                  <Badge tone="neutral">{formatNumber(dbDiag.index_count)} indeks aktif</Badge>
+                  <Badge tone="info">Versi data {dbDiag.schema_version}</Badge>
+                  <Badge tone="neutral">{formatNumber(dbDiag.index_count)} pencarian cepat</Badge>
                   <span className="text-xs text-[var(--ink-subtle)] ml-auto">
                     Dicek: {formatDateTimeIndo(dbDiag.optimized_at)}
                   </span>
@@ -1525,25 +1524,25 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   <StatCard
                     label="Ukuran Sebelum"
                     value={formatBytes(dbDiag.size_before_bytes)}
-                    sublabel={`Freelist: ${formatNumber(dbDiag.freelist_before)} hal`}
+                    sublabel={`Ruang kosong: ${formatNumber(dbDiag.freelist_before)} bagian`}
                     tone="neutral"
                   />
                   <StatCard
                     label="Ukuran Sesudah"
                     value={formatBytes(dbDiag.size_after_bytes)}
-                    sublabel={`Freelist: ${formatNumber(dbDiag.freelist_after)} hal`}
+                    sublabel={`Ruang kosong: ${formatNumber(dbDiag.freelist_after)} bagian`}
                     tone="success"
                   />
                   <StatCard
                     label="Ruang Dihemat"
                     value={formatBytes(Math.max(0, dbDiag.size_before_bytes - dbDiag.size_after_bytes))}
-                    sublabel={`${formatNumber(dbDiag.page_count)} hal × ${formatBytes(dbDiag.page_size)}`}
+                    sublabel={`${formatNumber(dbDiag.page_count)} bagian data`}
                     tone="brand"
                   />
                   <StatCard
-                    label="Total Indeks"
+                    label="Pencarian Cepat"
                     value={formatNumber(dbDiag.index_count)}
-                    sublabel="FTS5 + Composite + Partial"
+                    sublabel="Aktif"
                     tone="info"
                   />
                 </div>
@@ -1569,7 +1568,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </div>
             ) : (
               <p className="text-xs text-[var(--ink-muted)]">
-                Belum ada diagnostik dijalankan pada sesi ini. Klik <strong>Optimalkan &amp; Cek Kesehatan</strong> untuk membersihkan ruang kosong database dan memverifikasi integritas tabel.
+                Klik <strong>Rapikan &amp; Cek Data</strong> untuk mengecek kondisi data dan merapikan ukuran penyimpanan.
               </p>
             )}
           </Card>
@@ -1577,7 +1576,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           <Card>
             <CardHeader
               title="Daftar File Backup"
-              subtitle="Selalu verifikasi integritas atau unduh salinan ke Flashdisk secara berkala"
+              subtitle="Simpan salinan ke flashdisk secara berkala"
               action={
                 <Button
                   variant="ghost"
@@ -1780,7 +1779,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       <Dialog
         open={Boolean(verifyResult)}
         onClose={() => setVerifyResult(null)}
-        title="Hasil Verifikasi Integritas Backup"
+        title="Hasil Cek File Backup"
         description={verifyResult?.fileName}
         size="md"
       >
@@ -1791,7 +1790,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               <div>
                 <p className="font-bold text-[var(--ink)]">File Backup Sehat &amp; Utuh!</p>
                 <p className="text-xs text-[var(--ink-muted)]">
-                  Versi {verifyResult.manifest.app_version} • Schema v{verifyResult.manifest.schema_version} •{' '}
+                  Versi {verifyResult.manifest.app_version} •{' '}
                   {formatDateTimeIndo(verifyResult.manifest.created_at)}
                 </p>
               </div>
@@ -1830,8 +1829,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         <div className="flex items-start gap-2.5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--ink)]">
           <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
           <p>
-            <strong>Jaminan Restore Aman:</strong> SakuToko akan otomatis membuat <em>safety snapshot</em>{' '}
-            (<code>before_restore_*.zip</code>) dari kondisi data saat ini sebelum memulihkan backup, jadi Anda tidak akan pernah kehilangan data!
+            <strong>Cadangan Pengaman:</strong> Sebelum memulihkan data, SakuToko otomatis menyimpan salinan data saat ini (<code>before_restore_*.zip</code>) agar data tetap aman.
           </p>
         </div>
       </ConfirmDialog>

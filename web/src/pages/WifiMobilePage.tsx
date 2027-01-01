@@ -497,7 +497,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
               leftIcon={<QrCode className="h-5 w-5" aria-hidden="true" />}
               onClick={() => void handleGenerateQr()}
             >
-              Buat QR Pairing HP
+              Buat QR Sambung HP
             </Button>
             <Button
               variant={status?.running ? 'outline' : 'success'}
@@ -635,7 +635,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
         <Card className="xl:col-span-2">
           <CardHeader
             title="Buat QR Code Berdasarkan Hak Akses"
-            subtitle="Pilih peran yang diizinkan untuk HP yang akan dipairing"
+            subtitle="Pilih izin untuk HP yang akan disambungkan"
           />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {PRESETS.map((preset) => (
@@ -688,8 +688,8 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
           {activeDevices.length === 0 ? (
             <EmptyState
               icon={<Smartphone className="h-6 w-6" />}
-              title="Belum ada HP yang dipairing"
-              description="Klik 'Buat QR Pairing HP' lalu scan kode QR menggunakan kamera HP yang terhubung di WiFi yang sama."
+              title="Belum ada HP tersambung"
+              description="Klik 'Buat QR Sambung HP' lalu scan kode QR pakai kamera HP di WiFi yang sama."
               action={
                 <Button
                   variant="primary"
@@ -933,7 +933,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
         open={qrDialogOpen}
         onClose={() => setQrDialogOpen(false)}
         title="Scan QR Code dengan HP Anda"
-        description={`Preset aktif: ${activePreset.title} • Kode berlaku 5 menit & sekali pakai`}
+        description={`Izin aktif: ${activePreset.title} • Kode berlaku 5 menit & sekali pakai`}
         size="md"
         footer={
           <>
@@ -954,7 +954,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Select
-              label="Preset Hak Akses"
+              label="Izin Akses HP"
               value={presetId}
               onChange={(e) => void handleGenerateQr(e.target.value)}
               options={PRESETS.map((p) => ({ value: p.id, label: p.title }))}
@@ -999,7 +999,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 text-center">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-subtle)]">
-                  Kode Pairing 6 Digit
+                  Kode Sambung 6 Digit
                 </p>
                 <p className="mt-1 font-mono text-3xl font-extrabold tracking-[0.22em] text-[var(--brand)] tabular-nums">
                   {pairing.pairing_code}
@@ -1017,7 +1017,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 flex flex-col justify-between">
                 <div>
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-subtle)]">
-                    URL Pairing Langsung
+                    Link Langsung (Buka di HP)
                   </p>
                   <a
                     href={activePairingUrl}
@@ -1050,7 +1050,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
         onClose={() => setRevokeTarget(null)}
         onConfirm={() => void handleRevoke()}
         title="Cabut Akses Perangkat?"
-        description={`Perangkat "${revokeTarget?.device_name ?? ''}" akan langsung diputus dan tidak dapat melakukan scan atau transaksi lagi hingga dipairing ulang.`}
+        description={`Perangkat "${revokeTarget?.device_name ?? ''}" akan langsung diputus dan tidak dapat dipakai lagi hingga disambungkan ulang.`}
         confirmLabel="Ya, Cabut Akses"
         tone="danger"
         loading={revoking}
