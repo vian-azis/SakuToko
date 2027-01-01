@@ -125,6 +125,8 @@ export function App() {
 
   const standaloneMode = mobileMode || displayMode;
   const [verifiedToken, setVerifiedToken] = useState<string | null>(null);
+  const [sessionVerifyError, setSessionVerifyError] = useState<string | null>(null);
+  const [sessionRetryTick, setSessionRetryTick] = useState(0);
 
   // Onboarding status (skip on mobile companion / customer display modes)
   const onboardingQuery = useQuery({
@@ -150,6 +152,7 @@ export function App() {
     if (standaloneMode || !onboardingData || onboardingCompleted) return;
     if (token || user) {
       setVerifiedToken(null);
+      setSessionVerifyError(null);
       clearSession();
     }
   }, [standaloneMode, onboardingData, onboardingCompleted, token, user, clearSession]);
@@ -159,23 +162,31 @@ export function App() {
     if (standaloneMode || !onboardingCompleted || !token) return;
     if (verifiedToken === token) return;
     let active = true;
+    setSessionVerifyError(null);
     api.auth
       .me()
       .then((freshUser) => {
         if (!active) return;
         useAppStore.getState().setSession(token, freshUser, true);
         setVerifiedToken(token);
+        setSessionVerifyError(null);
       })
       .catch((err) => {
-        if (active && err?.status === 401) {
+        if (!active) return;
+        if (err?.status === 401) {
           setVerifiedToken(null);
+          setSessionVerifyError(null);
           clearSession();
+        } else {
+          setSessionVerifyError(
+            err instanceof Error ? err.message : 'Gagal memverifikasi sesi login.',
+          );
         }
       });
     return () => {
       active = false;
     };
-  }, [standaloneMode, onboardingCompleted, token, verifiedToken, clearSession]);
+  }, [standaloneMode, onboardingCompleted, token, verifiedToken, sessionRetryTick, clearSession]);
 
   const canFetchProtected = !standaloneMode && onboardingCompleted && isAuthenticated && sessionVerified;
 
@@ -269,6 +280,7 @@ export function App() {
       // Clear local session even if server unreachable
     }
     setVerifiedToken(null);
+    setSessionVerifyError(null);
     clearSession();
     queryClient.clear();
   };
@@ -374,12 +386,58 @@ export function App() {
           onSuccess={() => {
             const freshToken = useAppStore.getState().token;
             if (freshToken) setVerifiedToken(freshToken);
+            setSessionVerifyError(null);
             queryClient.invalidateQueries({ queryKey: ['store-profile'] });
             queryClient.invalidateQueries({ queryKey: ['active-shift'] });
           }}
         />
         <ToastViewport toasts={toasts} onDismiss={dismissToast} />
       </>
+    );
+  }
+
+  if (!sessionVerified) {
+    if (sessionVerifyError) {
+      return (
+        <div className="min-h-dvh flex items-center justify-center bg-[var(--bg)] p-4">
+          <Card padding="lg" className="max-w-md w-full text-center space-y-4">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--warning-soft)] text-[var(--warning)]">
+              <WifiOff className="h-7 w-7" aria-hidden="true" />
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold text-[var(--ink)]">
+                Gagal memverifikasi sesi
+              </h1>
+              <p className="mt-1 text-sm text-[var(--ink-muted)]">{sessionVerifyError}</p>
+            </div>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button
+                onClick={() => setSessionRetryTick((t) => t + 1)}
+                leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+              >
+                Coba Lagi
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setVerifiedToken(null);
+                  setSessionVerifyError(null);
+                  clearSession();
+                  queryClient.clear();
+                }}
+              >
+                Masuk Ulang
+              </Button>
+            </div>
+          </Card>
+        </div>
+      );
+    }
+    return (
+      <div className="min-h-dvh flex flex-col items-center justify-center gap-4 bg-[var(--bg)] p-6">
+        <BrandLogo size={52} />
+        <Spinner size="md" label="Memverifikasi sesi..." />
+      </div>
     );
   }
 

@@ -118,7 +118,13 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
         : err && typeof err === 'object' && 'message' in err
           ? String((err as { message: unknown }).message)
           : 'Terjadi kesalahan pada aplikasi desktop.';
-    throw new ApiError(msg, 500);
+    const lower = msg.toLowerCase();
+    const isUnauth =
+      lower.includes('sesi belum masuk') ||
+      lower.includes('sesi tidak valid') ||
+      lower.includes('silakan login terlebih dahulu') ||
+      lower.includes('silakan masuk kembali');
+    throw new ApiError(msg, isUnauth ? 401 : 500, isUnauth ? 'UNAUTHORIZED' : undefined);
   }
 }
 

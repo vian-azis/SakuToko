@@ -115,7 +115,7 @@ export default function CustomerDisplayPage() {
         }
       }
     },
-    { tokenOverride: urlToken },
+    { enabled: Boolean(urlToken), tokenOverride: urlToken },
   );
 
   // Track fullscreen status
