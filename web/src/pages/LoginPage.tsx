@@ -3,7 +3,6 @@ import {
   FileSpreadsheet,
   KeyRound,
   Lock,
-  ShieldCheck,
   Smartphone,
   User as UserIcon,
   WifiOff,
@@ -79,31 +78,26 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
 
   return (
     <div className="min-h-dvh bg-[var(--bg)] grid lg:grid-cols-12">
-      {/* Left showcase column (adapts cleanly to active soft color theme, zero hardcoded gradients) */}
+      {/* Left showcase column */}
       <div className="hidden lg:flex lg:col-span-5 xl:col-span-6 relative overflow-hidden bg-[var(--brand)] text-[var(--brand-ink)] p-10 xl:p-14 flex-col justify-between">
         <div className="relative z-10 flex items-center gap-3">
           <BrandLogo size={42} />
           <div>
             <div className="text-xl font-extrabold tracking-tight">TokoLoka</div>
-            <div className="text-xs opacity-85">Kasir POS &amp; Manajemen Toko Offline</div>
+            <div className="text-xs opacity-85">Kasir &amp; Stok Toko</div>
           </div>
         </div>
 
-        <div className="relative z-10 max-w-lg space-y-6">
+        <div className="relative z-10 max-w-md space-y-6">
           <h2 className="text-3xl xl:text-4xl font-extrabold leading-tight tracking-tight">
-            Kasir cepat, stok akurat, 100% tersimpan aman di komputer lokal Anda.
+            Kasir dan stok dalam satu komputer.
           </h2>
-          <p className="text-sm xl:text-base opacity-90 leading-relaxed">
-            Tanpa biaya langganan bulanan dan tetap berjalan mulus saat internet mati. Dirancang
-            untuk toko kelontong, sembako, pertanian, bangunan, apotek, dan UMKM Indonesia.
-          </p>
 
-          <ul className="grid gap-3 pt-2 text-sm opacity-95">
+          <ul className="grid gap-3 text-sm opacity-95">
             {[
-              { icon: WifiOff, text: 'Berjalan 100% offline dengan SQLite WAL tahan listrik padam' },
-              { icon: Smartphone, text: 'Sambungkan HP lewat QR untuk kasir keliling & scanner barcode' },
-              { icon: FileSpreadsheet, text: 'Import & export Excel rapi lengkap dengan validasi otomatis' },
-              { icon: ShieldCheck, text: 'Enkripsi Argon2id, PIN petugas, audit log & backup ZIP' },
+              { icon: WifiOff, text: 'Jalan tanpa internet' },
+              { icon: Smartphone, text: 'HP bisa jadi kasir & scanner lewat QR' },
+              { icon: FileSpreadsheet, text: 'Import & export Excel' },
             ].map((item) => {
               const Icon = item.icon;
               return (
@@ -119,7 +113,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
         </div>
 
         <div className="relative z-10 text-xs opacity-75">
-          TokoLoka v1.0 | Data tersimpan aman di komputer Anda
+          TokoLoka
         </div>
       </div>
 
@@ -127,7 +121,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
       <div className="lg:col-span-7 xl:col-span-6 flex flex-col">
         <div className="flex items-center justify-between p-4 sm:px-8">
           <div className="lg:hidden">
-            <BrandLogo size={34} showText subtitle="POS Retail Offline" />
+            <BrandLogo size={34} showText subtitle="Kasir Toko" />
           </div>
           <div className="ml-auto">
             <ThemeToggle variant="icon" />
@@ -138,14 +132,11 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
           <div className="w-full max-w-md space-y-5">
             <div className="text-center lg:text-left">
               <p className="text-xs font-bold uppercase tracking-wider text-[var(--brand)]">
-                {storeName || 'TokoLoka POS'}
+                {storeName || 'TokoLoka'}
               </p>
               <h1 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[var(--ink)] tracking-tight">
-                Masuk ke Kasir
+                Masuk
               </h1>
-              <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                Gunakan akun Anda atau ketuk PIN cepat kasir untuk mulai shift.
-              </p>
             </div>
 
             <Card padding="lg" className="shadow-[var(--shadow-sm)]">
@@ -160,12 +151,12 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
                 tabs={[
                   {
                     id: 'password',
-                    label: 'Username & Sandi',
+                    label: 'Akun',
                     icon: <UserIcon className="h-4 w-4" aria-hidden="true" />,
                   },
                   {
                     id: 'pin',
-                    label: 'PIN Cepat Kasir',
+                    label: 'PIN',
                     icon: <KeyRound className="h-4 w-4" aria-hidden="true" />,
                   },
                 ]}
@@ -179,7 +170,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
                     required
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="Contoh: admin"
+                    placeholder="admin"
                     autoComplete="username"
                     autoFocus
                     leftAddon={<UserIcon className="h-4 w-4" aria-hidden="true" />}
@@ -190,7 +181,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Masukkan kata sandi"
+                    placeholder="Kata sandi"
                     autoComplete="current-password"
                     leftAddon={<Lock className="h-4 w-4" aria-hidden="true" />}
                   />
@@ -205,7 +196,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
                   )}
 
                   <Button type="submit" size="lg" loading={loading} className="w-full">
-                    Masuk Sekarang
+                    Masuk
                   </Button>
                 </form>
               ) : (
@@ -218,7 +209,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
                     }}
                     onSubmit={handlePinSubmit}
                     disabled={loading}
-                    label="Ketuk 4–6 Digit PIN Kasir"
+                    label="Masukkan PIN"
                     error={error ?? undefined}
                   />
                 </div>

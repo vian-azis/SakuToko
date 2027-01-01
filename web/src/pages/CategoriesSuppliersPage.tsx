@@ -543,7 +543,7 @@ export default function CategoriesSuppliersPage({
             Kategori, Suplier & Pelanggan
           </h1>
           <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-            Atur struktur kategori barang, data distributor beserta hutang dagang, dan buku kasbon pelanggan.
+            Kelola kategori barang, suplier, dan pelanggan.
           </p>
         </div>
         {onNavigate && (
@@ -1391,7 +1391,7 @@ export default function CategoriesSuppliersPage({
       <Dialog
         open={Boolean(historyParty)}
         onClose={() => setHistoryParty(null)}
-        title={`Riwayat — ${historyParty?.name ?? ''}`}
+        title={`Riwayat: ${historyParty?.name ?? ''}`}
         description={
           historyParty
             ? `Sisa saldo: ${formatRupiah(historyParty.totalDebt)}${
@@ -1555,11 +1555,11 @@ export default function CategoriesSuppliersPage({
       <Dialog
         open={Boolean(waReminder)}
         onClose={() => setWaReminder(null)}
-        title={`Pengingat Kasbon — ${waReminder?.customerName ?? ''}`}
+        title={`Pengingat Kasbon: ${waReminder?.customerName ?? ''}`}
         description={
           waReminder?.phone
             ? `Tujuan WhatsApp: ${waReminder.phone}`
-            : 'Nomor HP pelanggan belum diisi — Anda tetap bisa menyalin atau memilih kontak di WhatsApp.'
+            : 'Nomor HP belum diisi. Anda bisa menyalin teks atau pilih kontak di WhatsApp.'
         }
         size="md"
         footer={

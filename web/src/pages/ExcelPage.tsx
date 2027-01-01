@@ -431,7 +431,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
             Import &amp; Export Excel
           </h1>
           <p className="mt-1 text-sm text-[var(--ink-muted)]">
-            Pindahkan ribuan data toko dari Excel dalam hitungan detik dengan validasi otomatis ramah pemula.
+            Unggah atau unduh data barang, stok, dan laporan dalam format Excel.
           </p>
         </div>
       </div>

@@ -442,12 +442,12 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
             </div>
             {hasMediaDevices ? (
               <p className="text-xs text-slate-300 max-w-xs">
-                Tekan <strong>Aktifkan Kamera</strong> untuk memindai barcode produk secara langsung.
+                Tekan <strong>Aktifkan Kamera</strong> untuk scan barcode.
               </p>
             ) : (
               <p className="text-xs text-amber-200 max-w-xs leading-relaxed">
-                Kamera live diblokir browser pada alamat <strong>HTTP LAN</strong>. Tenang — gunakan tombol{' '}
-                <strong>Foto Barcode</strong> atau <strong>Input Manual</strong> di bawah!
+                Kamera langsung tidak aktif di browser ini. Gunakan <strong>Foto Barcode</strong> atau{' '}
+                <strong>Input Manual</strong> di bawah.
               </p>
             )}
           </div>
@@ -1285,9 +1285,9 @@ export default function MobileCompanionPage() {
         <div className="w-full max-w-sm space-y-5">
           <div className="flex flex-col items-center text-center gap-2">
             <BrandLogo size={56} />
-            <h1 className="text-2xl font-extrabold text-[var(--ink)]">Hubungkan HP ke Kasir</h1>
+            <h1 className="text-2xl font-extrabold text-[var(--ink)]">Hubungkan HP</h1>
             <p className="text-sm text-[var(--ink-muted)]">
-              Masukkan 6 digit kode pairing yang tampil di komputer TokoLoka Anda.
+              Masukkan 6 digit kode dari layar komputer.
             </p>
           </div>
 
@@ -1331,7 +1331,7 @@ export default function MobileCompanionPage() {
 
           <p className="text-center text-xs text-[var(--ink-subtle)] flex items-center justify-center gap-1.5">
             <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
-            Tanpa internet, hanya lewat jaringan WiFi lokal toko.
+            Terhubung lewat WiFi lokal.
           </p>
         </div>
       </div>
@@ -1367,7 +1367,7 @@ export default function MobileCompanionPage() {
             <span
               className={`h-2 w-2 rounded-full shrink-0 ${wsConnected ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}`}
             />
-            <span>{wsConnected ? 'Terhubung Laptop' : 'Menyambung...'}</span>
+            <span>{wsConnected ? 'Terhubung' : 'Menyambung...'}</span>
             <span>·</span>
             <span className="truncate">{deviceInfo?.device_name || 'Perangkat WiFi'}</span>
           </p>
@@ -1639,7 +1639,7 @@ export default function MobileCompanionPage() {
                 <Select
                   value={selectedOpnameId}
                   onChange={(e) => setSelectedOpnameId(e.target.value)}
-                  options={opnames.map((o) => ({ value: o.id, label: `${o.opname_no} — ${o.title}` }))}
+                  options={opnames.map((o) => ({ value: o.id, label: `${o.opname_no} (${o.title})` }))}
                 />
               )}
             </Card>
@@ -2084,7 +2084,7 @@ export default function MobileCompanionPage() {
                         leftIcon={<Send className="h-4.5 w-4.5" aria-hidden="true" />}
                         onClick={() => void handleMobileHoldToDesktop()}
                       >
-                        Kirim ke Kasir Utama (Parkir)
+                        Kirim ke Kasir
                       </Button>
                       <Button
                         variant="success"
@@ -2095,7 +2095,7 @@ export default function MobileCompanionPage() {
                         leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
                         onClick={() => void handleMobileCheckout()}
                       >
-                        Bayar Sekarang ({paymentMethodLabel(payMethod)})
+                        Bayar ({paymentMethodLabel(payMethod)})
                       </Button>
                     </div>
                   </div>
@@ -2246,8 +2246,8 @@ export default function MobileCompanionPage() {
       <Dialog
         open={pinDialogOpen}
         onClose={() => setPinDialogOpen(false)}
-        title="Masuk / Ganti Petugas (PIN)"
-        description="Setiap petugas cukup ketuk PIN 4-6 digit agar nota & shift tercatat atas nama masing-masing."
+        title="Ganti Petugas"
+        description="Masukkan PIN 4-6 digit."
         size="sm"
       >
         <div className="space-y-4">
@@ -2276,12 +2276,12 @@ export default function MobileCompanionPage() {
         </div>
       </Dialog>
 
-      {/* Store QRIS Display Modal for Walk-around Shopper Payment */}
+      {/* Store QRIS Display Modal */}
       <Dialog
         open={qrisModalOpen}
         onClose={() => setQrisModalOpen(false)}
-        title="Tunjukkan QRIS ke Pembeli"
-        description={`Total tagihan: ${formatRupiah(cartTotal)}`}
+        title="QRIS Pembayaran"
+        description={`Total: ${formatRupiah(cartTotal)}`}
         size="sm"
       >
         <div className="flex flex-col items-center text-center space-y-4 py-2">
@@ -2296,14 +2296,14 @@ export default function MobileCompanionPage() {
             />
           ) : (
             <p className="text-xs text-[var(--ink-muted)]">
-              Kode QRIS belum diatur di Pengaturan &gt; Struk &amp; Printer (kolom Teks QR Struk).
+              Atur kode QRIS dulu di Pengaturan &gt; Struk &amp; Printer.
             </p>
           )}
           <p className="text-xs text-[var(--ink-muted)]">
-            {activeStore?.name || 'TokoLoka'}: minta pembeli scan lalu cek bukti bayar sebelum klik Bayar Sekarang.
+            Minta pembeli scan, lalu klik Bayar setelah pembayaran masuk.
           </p>
           <Button className="w-full min-h-11" onClick={() => setQrisModalOpen(false)}>
-            Tutup &amp; Lanjut Konfirmasi Bayar
+            Tutup
           </Button>
         </div>
       </Dialog>

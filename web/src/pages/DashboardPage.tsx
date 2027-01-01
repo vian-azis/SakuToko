@@ -136,8 +136,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             Halo, {user?.full_name || user?.username}
           </h2>
           <p className="text-sm text-[var(--ink-muted)] mt-0.5">
-            Ringkasan toko <strong>{store?.name || 'Anda'}</strong>:{' '}
-            {formatDateIndo(range.date_from)}
+            {store?.name || 'TokoLoka'} · {formatDateIndo(range.date_from)}
             {range.date_from !== range.date_to ? ` s.d. ${formatDateIndo(range.date_to)}` : ''}
           </p>
         </div>
@@ -175,33 +174,33 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
         </div>
       </div>
 
-      {/* Quick Action Bar for Non-IT Everyday Tasks */}
+      {/* Quick Action Bar */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         {[
           {
-            label: 'Transaksi Kasir',
-            desc: 'Scan & bayar cepat (F8)',
+            label: 'Kasir',
+            desc: 'Transaksi baru (F8)',
             icon: ShoppingCart,
             route: 'pos' as NavRoute,
             show: true,
           },
           {
             label: 'Tambah Barang',
-            desc: 'Harga, foto & stok awal',
+            desc: 'Harga & stok',
             icon: PackagePlus,
             route: 'products' as NavRoute,
             show: true,
           },
           {
             label: 'Import Excel',
-            desc: 'Upload daftar barang .xlsx',
+            desc: 'Upload .xlsx / .csv',
             icon: FileSpreadsheet,
             route: 'excel' as NavRoute,
             show: canSeeProfit,
           },
           {
-            label: 'Sambung HP (QR)',
-            desc: 'HP jadi kasir & scanner',
+            label: 'Sambung HP',
+            desc: 'Scan QR WiFi',
             icon: Smartphone,
             route: 'wifi' as NavRoute,
             show: canSeeProfit,
@@ -413,12 +412,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             <Card className="xl:col-span-5 flex flex-col justify-between space-y-4">
               <div className="space-y-3">
                 <CardHeader
-                  title="Perlu Diurus Sekarang"
-                  subtitle={
-                    urgentCount > 0
-                      ? `${urgentCount} hal prioritas agar operasional lancar`
-                      : 'Semua kondisi toko terkendali hari ini'
-                  }
+                  title="Perlu Diurus"
                   action={
                     <Badge tone={urgentCount > 0 ? 'warning' : 'success'}>
                       {urgentCount > 0 ? `${urgentCount} Prioritas` : 'Aman'}
@@ -430,9 +424,9 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                   <div className="rounded-xl border border-[var(--success)]/30 bg-[var(--success-soft)] p-4 flex items-start gap-3">
                     <CheckCircle2 className="h-5 w-5 text-[var(--success)] shrink-0 mt-0.5" aria-hidden="true" />
                     <div className="text-xs leading-relaxed">
-                      <div className="font-bold text-[var(--success)]">Semua Terkendali</div>
+                      <div className="font-bold text-[var(--success)]">Semua Aman</div>
                       <p className="text-[var(--ink-muted)] mt-0.5">
-                        Tidak ada stok menipis, tidak ada pesanan parkir tertunda, dan tidak ada tagihan jatuh tempo.
+                        Stok aman, tidak ada nota parkir atau tagihan jatuh tempo.
                       </p>
                     </div>
                   </div>
@@ -583,8 +577,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             {/* Payment Method Breakdown */}
             <Card className="lg:col-span-4">
               <CardHeader
-                title="Komposisi Metode Bayar"
-                subtitle="Uang tunai di laci vs QRIS, Transfer & Kasbon"
+                title="Metode Bayar"
                 action={<Wallet className="h-4 w-4 text-[var(--ink-subtle)]" aria-hidden="true" />}
               />
               {paymentBreakdown.length === 0 ? (
@@ -622,8 +615,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             {/* Cashier & Mobile Staff Performance */}
             <Card className="lg:col-span-4">
               <CardHeader
-                title="Performa Kasir &amp; Petugas HP"
-                subtitle="Kontribusi transaksi per petugas pada periode ini"
+                title="Performa Petugas"
                 action={<Users className="h-4 w-4 text-[var(--ink-subtle)]" aria-hidden="true" />}
               />
               {cashierPerf.length === 0 ? (
@@ -653,8 +645,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             {/* Peak Hours Distribution */}
             <Card className="lg:col-span-4">
               <CardHeader
-                title="Jam Ramai Transaksi"
-                subtitle="Distribusi jumlah nota per jam untuk atur shift"
+                title="Jam Ramai"
+                subtitle="Nota per jam"
                 action={<Clock className="h-4 w-4 text-[var(--ink-subtle)]" aria-hidden="true" />}
               />
               {hourlyData.length === 0 ? (
@@ -703,8 +695,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
           <div className="grid xl:grid-cols-12 gap-5">
             <Card className="xl:col-span-5">
               <CardHeader
-                title="Top 10 Barang Terlaris"
-                subtitle="Diurutkan berdasarkan nilai penjualan periode ini"
+                title="Barang Terlaris"
                 action={<Package className="h-4 w-4 text-[var(--ink-subtle)]" aria-hidden="true" />}
               />
               {data.top_products.length === 0 ? (
@@ -744,8 +735,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
 
             <Card className="xl:col-span-7">
               <CardHeader
-                title="Peringatan Stok Menipis &amp; Habis"
-                subtitle="Segera lakukan restock agar tidak kehabisan saat pembeli mencari"
+                title="Stok Menipis"
                 action={
                   <div className="flex items-center gap-2">
                     <Badge tone={data.low_stock_alerts.length > 0 ? 'warning' : 'success'}>
@@ -822,8 +812,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
           <div className="grid lg:grid-cols-2 gap-5">
             <Card>
               <CardHeader
-                title="Mendekati Kedaluwarsa"
-                subtitle="Barang yang perlu diprioritaskan terjual dalam 30 hari"
+                title="Dekat Kedaluwarsa"
+                subtitle="30 hari ke depan"
                 action={
                   <Badge tone={data.expiry_alerts.length > 0 ? 'danger' : 'success'}>
                     <CalendarClock className="h-3 w-3" aria-hidden="true" />
@@ -863,8 +853,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
 
             <Card>
               <CardHeader
-                title="Tagihan Kasbon &amp; Hutang Suplier"
-                subtitle="Urutan jatuh tempo terdekat"
+                title="Kasbon &amp; Hutang"
+                subtitle="Jatuh tempo terdekat"
                 action={
                   <Badge tone={data.due_debts.length > 0 ? 'warning' : 'neutral'}>
                     <CreditCard className="h-3 w-3" aria-hidden="true" />
@@ -918,8 +908,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
           {canSeeProfit && data.slow_moving.length > 0 && (
             <Card>
               <CardHeader
-                title="Barang Lambat Terjual (Lebih dari 30 Hari)"
-                subtitle="Pertimbangkan paket bundel atau promo agar perputaran modal tetap sehat"
+                title="Barang Jarang Laku"
+                subtitle="Tidak terjual lebih dari 30 hari"
                 action={<Badge tone="neutral">{data.slow_moving.length} item</Badge>}
               />
               <TableContainer caption="Barang lambat terjual" maxHeightClass="max-h-60">

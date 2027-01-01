@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   Database,
   FileSpreadsheet,
-  ShieldCheck,
   Sparkles,
   Store,
   UserCheck,
@@ -76,11 +75,11 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
       }
 
       addToast({
-        title: 'TokoLoka siap digunakan!',
+        title: 'Setup selesai',
         description:
           startMode === 'demo'
-            ? 'Data contoh toko Indonesia berhasil dimuat.'
-            : 'Profil toko dan akun pemilik berhasil disimpan.',
+            ? 'Data contoh berhasil dimuat.'
+            : 'Profil toko dan akun pemilik tersimpan.',
         tone: 'success',
       });
 
@@ -97,13 +96,13 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
   const steps = [
     { num: 1, title: 'Profil Toko', icon: Store },
     { num: 2, title: 'Akun Pemilik', icon: UserCheck },
-    { num: 3, title: 'Mulai Cepat', icon: Sparkles },
+    { num: 3, title: 'Data Awal', icon: Sparkles },
   ] as const;
 
   return (
     <div className="min-h-dvh bg-[var(--bg)] flex flex-col">
       <header className="flex items-center justify-between px-4 sm:px-8 h-16 border-b border-[var(--border)] bg-[var(--surface)]">
-        <BrandLogo size={34} showText subtitle="Setup Pertama — Kurang dari 60 Detik" />
+        <BrandLogo size={34} showText subtitle="Setup" />
         <ThemeToggle variant="icon" />
       </header>
 
@@ -154,10 +153,10 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
               <div className="space-y-4">
                 <div>
                   <h1 className="text-xl sm:text-2xl font-extrabold text-[var(--ink)] tracking-tight">
-                    Selamat datang di TokoLoka
+                    Profil Toko
                   </h1>
                   <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                    Mari kenali toko Anda. Informasi ini akan muncul di struk kasir dan laporan.
+                    Ditampilkan di struk dan laporan.
                   </p>
                 </div>
 
@@ -167,29 +166,29 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     required
                     value={storeName}
                     onChange={(e) => setStoreName(e.target.value)}
-                    placeholder="Contoh: Toko Jaya Makmur"
+                    placeholder="Toko Jaya Makmur"
                     autoFocus
                   />
                   <Input
-                    label="Slogan / Tagline"
+                    label="Slogan (Opsional)"
                     value={tagline}
                     onChange={(e) => setTagline(e.target.value)}
-                    placeholder="Contoh: Murah, Lengkap & Terpercaya"
+                    placeholder="Murah & Lengkap"
                   />
                 </div>
                 <Input
-                  label="Nomor Telepon / WhatsApp Toko"
+                  label="No. Telepon / WA"
                   type="tel"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  placeholder="Contoh: 0812-3456-7890"
+                  placeholder="0812-3456-7890"
                 />
                 <Textarea
-                  label="Alamat Toko"
+                  label="Alamat"
                   rows={2}
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  placeholder="Contoh: Jl. Pasar Baru No. 12, Kec. Sukamaju"
+                  placeholder="Jl. Pasar Baru No. 12"
                 />
 
                 {dataDir && (
@@ -197,7 +196,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     <Database className="h-4 w-4 text-[var(--brand)] shrink-0 mt-0.5" aria-hidden="true" />
                     <div className="min-w-0">
                       <span className="font-semibold text-[var(--ink)]">
-                        {portableMode ? 'Mode Portable Aktif:' : 'Penyimpanan Lokal Aman:'}
+                        {portableMode ? 'Penyimpanan Portable:' : 'Penyimpanan:'}
                       </span>{' '}
                       <span className="font-mono break-all">{dataDir}</span>
                     </div>
@@ -210,7 +209,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     onClick={() => setStep(2)}
                     rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
                   >
-                    Lanjut ke Akun Pemilik
+                    Lanjut
                   </Button>
                 </div>
               </div>
@@ -220,26 +219,26 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
               <div className="space-y-4">
                 <div>
                   <h1 className="text-xl sm:text-2xl font-extrabold text-[var(--ink)] tracking-tight">
-                    Buat Akun Pemilik Toko
+                    Akun Pemilik
                   </h1>
                   <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                    Akun ini memiliki akses penuh ke laporan laba rugi, pengaturan, dan backup data.
+                    Akses penuh ke kasir, laporan, dan pengaturan.
                   </p>
                 </div>
 
                 <div className="grid sm:grid-cols-2 gap-4 pt-1">
                   <Input
-                    label="Nama Lengkap Pemilik"
+                    label="Nama Pemilik"
                     required
                     value={ownerName}
                     onChange={(e) => setOwnerName(e.target.value)}
-                    placeholder="Contoh: Budi Santoso"
+                    placeholder="Budi Santoso"
                     autoFocus
                   />
                   <Input
-                    label="Username Login"
+                    label="Username"
                     required
-                    hint="Huruf kecil tanpa spasi (min. 3 karakter)"
+                    hint="Min. 3 huruf, tanpa spasi"
                     value={ownerUsername}
                     onChange={(e) => setOwnerUsername(e.target.value.replace(/\s/g, '').toLowerCase())}
                     placeholder="admin"
@@ -251,35 +250,27 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     label="Kata Sandi"
                     type="password"
                     required
-                    hint="Minimal 6 karakter"
+                    hint="Min. 6 karakter"
                     value={ownerPassword}
                     onChange={(e) => setOwnerPassword(e.target.value)}
-                    placeholder="Buat kata sandi aman"
+                    placeholder="Masukkan kata sandi"
                     autoComplete="new-password"
                   />
                   <Input
-                    label="PIN Cepat & Otorisasi (Opsional)"
+                    label="PIN (Opsional)"
                     type="password"
                     inputMode="numeric"
                     maxLength={6}
-                    hint="4–6 digit angka untuk login cepat / void"
+                    hint="4-6 digit untuk masuk cepat"
                     value={ownerPin}
                     onChange={(e) => setOwnerPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="Contoh: 123456"
+                    placeholder="123456"
                     error={
                       ownerPin.length > 0 && ownerPin.length < 4
                         ? 'PIN harus 4 sampai 6 digit angka.'
                         : undefined
                     }
                   />
-                </div>
-
-                <div className="flex items-center gap-2 rounded-xl bg-[var(--brand-soft)] px-3.5 py-2.5 text-xs text-[var(--brand)]">
-                  <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>
-                    Kata sandi & PIN dienkripsi secara lokal dengan <strong>Argon2id</strong> — tidak
-                    pernah dikirim ke internet.
-                  </span>
                 </div>
 
                 <div className="flex items-center justify-between pt-2">
@@ -295,7 +286,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     onClick={() => setStep(3)}
                     rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
                   >
-                    Lanjut Pilih Cara Mulai
+                    Lanjut
                   </Button>
                 </div>
               </div>
@@ -305,32 +296,31 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
               <div className="space-y-4">
                 <div>
                   <h1 className="text-xl sm:text-2xl font-extrabold text-[var(--ink)] tracking-tight">
-                    Bagaimana Anda ingin mulai?
+                    Data Awal
                   </h1>
                   <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                    Pilih opsi paling nyaman. Anda tetap bisa mengubah atau mengimpor Excel kapan saja.
+                    Bisa diubah atau import Excel kapan saja nanti.
                   </p>
                 </div>
 
-                <div className="grid gap-3 pt-1" role="radiogroup" aria-label="Pilih cara memulai">
+                <div className="grid gap-3 pt-1" role="radiogroup" aria-label="Pilih data awal">
                   {[
                     {
                       id: 'demo' as const,
-                      title: 'Muat Data Contoh Toko (Direkomendasikan untuk mencoba)',
-                      desc: 'Langsung terisi contoh produk sembako/pertanian Indonesia, kategori, suplier, pelanggan, dan beberapa riwayat transaksi agar semua fitur langsung terlihat.',
+                      title: 'Data Contoh',
+                      desc: 'Isi contoh barang, kategori, dan transaksi untuk mencoba.',
                       icon: Sparkles,
-                      badge: 'Tercepat',
                     },
                     {
                       id: 'excel' as const,
-                      title: 'Import Data dari Excel / CSV',
-                      desc: 'Cocok jika Anda sudah punya daftar barang dari toko lama atau ingin menggunakan template Excel TokoLoka.',
+                      title: 'Import Excel / CSV',
+                      desc: 'Unggah daftar barang dari file Excel.',
                       icon: FileSpreadsheet,
                     },
                     {
                       id: 'manual' as const,
-                      title: 'Mulai Bersih & Input Manual',
-                      desc: 'Database kosong tanpa data contoh. Langsung tambah produk pertama Anda satu per satu atau lewat scanner barcode.',
+                      title: 'Mulai Kosong',
+                      desc: 'Input barang satu per satu atau lewat barcode.',
                       icon: Store,
                     },
                   ].map((opt) => {
@@ -360,15 +350,8 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                           <Icon className="h-5 w-5" />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-bold text-[var(--ink)]">{opt.title}</span>
-                            {opt.badge && (
-                              <span className="rounded-full bg-[var(--brand)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand-ink)]">
-                                {opt.badge}
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)] leading-relaxed">
+                          <span className="text-sm font-bold text-[var(--ink)]">{opt.title}</span>
+                          <p className="mt-0.5 text-xs text-[var(--ink-muted)] leading-relaxed">
                             {opt.desc}
                           </p>
                         </div>
@@ -401,7 +384,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     onClick={handleFinish}
                     rightIcon={<CheckCircle2 className="h-4.5 w-4.5" aria-hidden="true" />}
                   >
-                    Selesai & Buka TokoLoka
+                    Selesai
                   </Button>
                 </div>
               </div>

@@ -393,8 +393,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       setLogoUploadStats(res);
       setForm((prev) => ({ ...prev, logo_path: res.relative_path }));
       addToast({
-        title: 'Logo berhasil dikompresi WebP',
-        description: `Hemat ${res.saved_percent.toFixed(0)}% (${formatBytes(res.original_bytes)} → ${formatBytes(res.compressed_bytes)})`,
+        title: 'Logo tersimpan',
+        description: `Ukuran diperkecil ${res.saved_percent.toFixed(0)}%.`,
         tone: 'success',
       });
     } catch (err) {
@@ -555,7 +555,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     try {
       const manifest = await api.backups.verify(fileName);
       setVerifyResult({ fileName, manifest });
-      addToast({ title: 'Integritas backup valid!', description: 'Semua checksum SHA-256 & database lolos pemeriksaan.', tone: 'success' });
+      addToast({ title: 'Backup valid', description: 'Semua file backup lengkap dan utuh.', tone: 'success' });
     } catch (err) {
       addToast({
         title: 'Verifikasi backup gagal!',
@@ -617,10 +617,10 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       <div>
         <h1 className="text-2xl font-extrabold tracking-tight text-[var(--ink)] flex items-center gap-2.5">
           <Settings className="h-7 w-7 text-[var(--brand)]" aria-hidden="true" />
-          Pengaturan &amp; Keamanan
+          Pengaturan
         </h1>
         <p className="mt-1 text-sm text-[var(--ink-muted)]">
-          Atur identitas toko, tampilan struk thermal, akun kasir, audit log, dan cadangan database aman.
+          Profil toko, tema, printer, akun pengguna, dan backup data.
         </p>
       </div>
 
@@ -643,8 +643,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           <div className="space-y-5">
           <Card>
             <CardHeader
-              title="Tampilan &amp; Warna Tema Aplikasi"
-              subtitle="Pilih warna lembut yang nyaman di mata untuk shift panjang (tersinkron ke semua halaman)"
+              title="Tampilan &amp; Tema"
               action={<ThemeToggle variant="segmented" />}
             />
             <ColorThemePicker variant="cards" />
@@ -652,13 +651,13 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
           <Card>
             <CardHeader
-              title="Identitas & Profil Toko"
-              subtitle="Ditampilkan pada halaman login, struk thermal, dan invoice grosir A4"
+              title="Profil Toko"
+              subtitle="Ditampilkan pada struk dan faktur"
             />
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
               {/* Logo Upload */}
               <div className="space-y-3">
-                <p className="text-sm font-medium text-[var(--ink)]">Logo Toko (Otomatis WebP)</p>
+                <p className="text-sm font-medium text-[var(--ink)]">Logo Toko</p>
                 <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/50 p-6 text-center gap-3">
                   {logoUrl ? (
                     <img
@@ -694,7 +693,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                     </Badge>
                   )}
                   <p className="text-[11px] text-[var(--ink-subtle)]">
-                    Otomatis diperkecil &amp; dikonversi ke WebP ringan.
+                    Ukuran logo otomatis diperkecil.
                   </p>
                 </div>
               </div>
@@ -742,8 +741,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   value={form.hpp_method ?? 'AVERAGE'}
                   onChange={(e) => setForm({ ...form, hpp_method: e.target.value as HppMethod })}
                   options={[
-                    { value: 'AVERAGE', label: 'Rata-rata Bergerak (Moving Average — Disarankan)' },
-                    { value: 'LAST', label: 'Harga Beli Terakhir (Last Purchase)' },
+                    { value: 'AVERAGE', label: 'Rata-rata Bergerak (Disarankan)' },
+                    { value: 'LAST', label: 'Harga Beli Terakhir' },
                   ]}
                 />
                 <div className="grid grid-cols-2 gap-2.5">
@@ -1208,8 +1207,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
           <Card>
             <CardHeader
-              title="Matriks Hak Akses (RBAC)"
-              subtitle="Pembatasan akses otomatis berlaku di tampilan maupun di server database"
+              title="Hak Akses per Peran"
             />
             <TableContainer caption="Matriks hak akses berdasarkan peran">
               <thead>
@@ -1224,9 +1222,9 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 {RBAC_MATRIX.map((row) => (
                   <tr key={row.feature}>
                     <td className="font-medium text-[var(--ink)]">{row.feature}</td>
-                    <td className="text-center">{row.owner ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">—</Badge>}</td>
-                    <td className="text-center">{row.manager ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">—</Badge>}</td>
-                    <td className="text-center">{row.cashier ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">—</Badge>}</td>
+                    <td className="text-center">{row.owner ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">-</Badge>}</td>
+                    <td className="text-center">{row.manager ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">-</Badge>}</td>
+                    <td className="text-center">{row.cashier ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">-</Badge>}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1363,9 +1361,9 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   <p className="text-sm font-bold text-[var(--ink)]">
                     {backupHealth.needs_backup
                       ? backupHealth.total_backups === 0
-                        ? 'Belum ada cadangan database — buat backup pertama Anda sekarang!'
-                        : `Sudah lebih dari 24 jam belum backup! (${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : '-'})`
-                      : `Kesehatan Backup Aman — Cadangan terakhir ${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : 'baru saja'}`}
+                        ? 'Belum ada backup. Buat cadangan pertama sekarang.'
+                        : `Backup terakhir lebih dari 24 jam lalu (${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : '-'})`
+                      : `Backup aman, terakhir ${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : 'baru saja'}`}
                   </p>
                   <p className="text-xs text-[var(--ink-muted)] mt-0.5">
                     {backupHealth.latest_file_name
@@ -1398,7 +1396,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 tone="brand"
               />
               <StatCard
-                label="Media WebP"
+                label="Foto & Logo"
                 value={formatBytes(storageStats.media_bytes)}
                 sublabel={`${formatNumber(storageStats.media_files)} file`}
                 icon={<HardDrive className="h-5 w-5" />}
@@ -1412,8 +1410,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 tone="success"
               />
               <StatCard
-                label="Mode Simpan"
-                value={storageStats.portable_mode ? 'Portable' : 'AppData'}
+                label="Penyimpanan"
+                value={storageStats.portable_mode ? 'Portable' : 'Lokal'}
                 sublabel={storageStats.data_dir}
                 icon={<HardDrive className="h-5 w-5" />}
                 tone="warning"
@@ -1425,8 +1423,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             {/* Manual 1-Click Backup */}
             <Card className="space-y-4">
               <CardHeader
-                title="Backup Sekarang (.zip + SHA-256)"
-                subtitle="Menyalin database SQLite secara aman (live VACUUM INTO) + semua foto WebP + manifest checksum"
+                title="Backup Data (.zip)"
+                subtitle="Salin database dan foto ke file cadangan"
               />
               <Input
                 label="Catatan Backup (Opsional)"
@@ -1496,8 +1494,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
           <Card className="space-y-4">
             <CardHeader
-              title="Diagnostik & Optimalkan Database"
-              subtitle="Jalankan PRAGMA optimize, ANALYZE, WAL checkpoint, VACUUM & integrity_check agar SQLite tetap cepat dan ramping"
+              title="Optimalkan Database"
+              subtitle="Rapikan file data agar aplikasi tetap cepat"
               action={
                 <Button
                   variant="outline"
@@ -1812,7 +1810,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </div>
             </div>
             <p className="text-xs text-[var(--ink-muted)]">
-              Total {Object.keys(verifyResult.manifest.files).length} file berhasil diverifikasi checksum SHA-256.
+              Total {Object.keys(verifyResult.manifest.files).length} file terverifikasi utuh.
             </p>
           </div>
         )}

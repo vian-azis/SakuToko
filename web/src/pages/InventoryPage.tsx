@@ -289,7 +289,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       '',
       ...group.items.map(
         (it, i) =>
-          `${i + 1}. ${it.name} (${it.sku}) — *${formatNumber(it.suggested_qty)} ${it.base_unit}*`,
+          `${i + 1}. ${it.name} (${it.sku}): *${formatNumber(it.suggested_qty)} ${it.base_unit}*`,
       ),
       '',
       `Estimasi total: ${formatRupiah(group.total_estimated_cost)}`,
@@ -746,7 +746,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
             Stok, Pembelian & Kas Operasional
           </h1>
           <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-            Catat barang masuk dari suplier, telusuri kartu stok, lakukan stock opname cepat, dan kelola biaya toko harian.
+            Pembelian suplier, kartu stok, stock opname, dan kas harian.
           </p>
         </div>
         {onNavigate && (
@@ -1795,7 +1795,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
               <option value="">-- Pilih Produk --</option>
               {lookupProducts.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} ({p.sku}) — Stok {formatNumber(p.stock_qty)} {p.base_unit}
+                  {p.name} ({p.sku}) | Stok {formatNumber(p.stock_qty)} {p.base_unit}
                 </option>
               ))}
             </Select>

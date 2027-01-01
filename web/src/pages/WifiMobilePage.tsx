@@ -475,20 +475,18 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
           <div className="max-w-2xl space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone={status?.running ? 'success' : 'neutral'} dot>
-                {status?.running ? 'Server WiFi Lokal Aktif' : 'Server Nonaktif'}
+                {status?.running ? 'Server Aktif' : 'Server Mati'}
               </Badge>
               <Badge tone={wsConnected ? 'brand' : 'warning'} dot>
-                {wsConnected ? 'Realtime WebSocket Terhubung' : 'Menunggu WebSocket'}
+                {wsConnected ? 'Tersambung' : 'Menunggu'}
               </Badge>
             </div>
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[var(--ink)] flex items-center gap-2.5">
               <Wifi className="h-7 w-7 text-[var(--brand)] shrink-0" aria-hidden="true" />
-              WiFi Companion &amp; Scanner HP
+              HP &amp; QR WiFi
             </h1>
             <p className="text-sm sm:text-base text-[var(--ink-muted)] leading-relaxed">
-              Ubah HP Anda jadi <strong>Scanner Barcode Nirkabel</strong>, Alat <strong>Cek Stok</strong>,{' '}
-              <strong>Stock Opname</strong>, dan <strong>Kasir Keliling</strong> lewat WiFi Lokal:{' '}
-              <span className="font-semibold text-[var(--brand)]">Tanpa Internet &amp; Tanpa Install Aplikasi.</span>
+              Scan QR dari HP di WiFi yang sama untuk kasir keliling, scanner barcode, cek stok, atau stock opname.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -531,9 +529,9 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
           icon={<Smartphone className="h-5 w-5" />}
         />
         <StatCard
-          label="Koneksi Live"
+          label="Koneksi Aktif"
           value={status?.connected_ws_clients ?? 0}
-          sublabel="WebSocket aktif"
+          sublabel="HP tersambung"
           tone="info"
           icon={<Laptop className="h-5 w-5" />}
         />
@@ -592,7 +590,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
           </div>
           <p className="text-[11px] text-[var(--ink-subtle)] flex items-start gap-1.5 leading-relaxed">
             <Shield className="h-3.5 w-3.5 text-[var(--brand)] shrink-0 mt-0.5" aria-hidden="true" />
-            Keamanan berlapis: kode pairing 6 digit hanya berlaku 5 menit &amp; sekali pakai. Token HP disimpan ter-hash SHA-256.
+            Kode QR berlaku 5 menit dan hanya 1 kali pakai.
           </p>
 
           {diagnostics && (
@@ -674,8 +672,8 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
         <Card className="xl:col-span-2">
           <CardHeader
-            title="Daftar Perangkat Terhubung"
-            subtitle="Cabut akses kapan saja — koneksi WebSocket HP akan langsung diputus"
+            title="Perangkat Terhubung"
+            subtitle="Cabut akses kapan saja jika HP tidak dipakai"
             action={
               <Button
                 variant="ghost"
@@ -992,7 +990,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
                   Berlaku selama <strong className="font-mono text-teal-700">{mins}:{secs}</strong>
                 </>
               ) : (
-                <span className="font-semibold text-rose-600">Kode kedaluwarsa — klik Buat Kode Baru</span>
+                <span className="font-semibold text-rose-600">Kode kedaluwarsa, klik Buat Kode Baru</span>
               )}
             </p>
           </div>

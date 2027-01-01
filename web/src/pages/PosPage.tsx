@@ -565,7 +565,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         setTimeout(() => setScanFlash((cur) => (cur ? null : cur)), 2400);
         addToast({
           title: `Discan dari ${source}`,
-          description: `${detail.name}${matchedUnit ? ` — ${matchedUnit.unit_name}` : ''} ditambahkan ke keranjang.`,
+          description: `${detail.name}${matchedUnit ? ` (${matchedUnit.unit_name})` : ''} masuk keranjang.`,
           tone: 'success',
           durationMs: 2600,
         });
@@ -613,7 +613,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         playBeep('error');
         const msg =
           err instanceof ApiError ? err.message : `Barcode "${code}" tidak ditemukan di katalog.`;
-        addToast({ title: 'Barcode tidak ditemukan', description: `${code} — ${msg}`, tone: 'warning' });
+        addToast({ title: 'Barcode tidak ditemukan', description: `${code}: ${msg}`, tone: 'warning' });
       }
     },
     [addDetailToCart, addToast],
@@ -1514,7 +1514,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               className="inline-flex items-center gap-2 rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3.5 py-1.5 text-xs font-bold text-[var(--warning)] hover:opacity-90 cursor-pointer transition-opacity"
             >
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Shift Belum Dibuka — Klik untuk Buka Shift</span>
+              <span>Shift Belum Dibuka, Klik untuk Buka</span>
             </button>
           )}
 
@@ -1685,7 +1685,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               <div className="flex items-center gap-2 rounded-xl border border-[var(--info)]/35 bg-[var(--info-soft)] px-3 py-2 text-xs text-[var(--info)]">
                 <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>
-                  Tidak ada kecocokan persis — menampilkan hasil mirip untuk{' '}
+                  Menampilkan hasil mirip untuk{' '}
                   <strong>&ldquo;{debouncedSearch}&rdquo;</strong>.
                 </span>
               </div>
@@ -2753,7 +2753,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             label="Label / Nama Pembeli (opsional)"
             value={holdLabel}
             onChange={(e) => setHoldLabel(e.target.value)}
-            placeholder="Contoh: Ibu Ani — tunggu ambil uang"
+            placeholder="Contoh: Ibu Ani, tunggu ambil uang"
             autoFocus
           />
           <Input
@@ -2840,7 +2840,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
         title="Riwayat Transaksi Hari Ini"
-        description={`Tanggal: ${todayIso} — cetak ulang, void, atau retur barang.`}
+        description={`Tanggal ${todayIso}: cetak ulang, void, atau retur.`}
         size="xl"
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -3016,7 +3016,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         open={Boolean(voidTarget)}
         onClose={() => setVoidTarget(null)}
         title="Batalkan Transaksi (Void)"
-        description={`Nota ${voidTarget?.sale.invoice_no ?? ''} — memerlukan otorisasi PIN Pemilik / Manajer.`}
+        description={`Nota ${voidTarget?.sale.invoice_no ?? ''}: butuh PIN Pemilik/Manajer.`}
         size="sm"
         footer={
           <>
@@ -3052,7 +3052,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         open={Boolean(returnTarget)}
         onClose={() => setReturnTarget(null)}
         title="Retur Barang Penjualan"
-        description={`Nota ${returnTarget?.sale.invoice_no ?? ''} — pilih item yang diretur & otorisasi PIN.`}
+        description={`Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih item retur dan PIN.`}
         size="lg"
         footer={
           <>

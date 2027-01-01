@@ -362,8 +362,8 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
         thumb_path: res.thumb_path,
       }));
       addToast({
-        title: 'Foto dikompresi ke WebP!',
-        description: `Hemat ${Math.round(res.saved_percent)}% (${formatBytes(res.original_bytes)} → ${formatBytes(res.compressed_bytes)})`,
+        title: 'Foto disimpan',
+        description: `Hemat ${Math.round(res.saved_percent)}% (${formatBytes(res.original_bytes)} -> ${formatBytes(res.compressed_bytes)})`,
         tone: 'success',
       });
     } catch (err) {
@@ -553,7 +553,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
         <div>
           <h1 className="text-xl font-extrabold text-[var(--ink)] tracking-tight">Katalog Produk</h1>
           <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-            Kelola barang, foto WebP hemat penyimpanan, multi-satuan, harga grosir, dan cetak label barcode.
+            Kelola barang, stok, harga grosir, dan label barcode.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -690,7 +690,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
           <div className="flex items-center gap-2 border-b border-[var(--info)]/30 bg-[var(--info-soft)] px-4 py-2 text-xs text-[var(--info)]">
             <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>
-              Tidak ada kecocokan persis — menampilkan hasil mirip untuk{' '}
+              Menampilkan hasil mirip untuk{' '}
               <strong>&ldquo;{debouncedSearch}&rdquo;</strong>.
             </span>
           </div>
@@ -918,8 +918,8 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       <Dialog
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editingId ? 'Edit Produk' : 'Tambah Produk Baru'}
-        description="Lengkapi informasi produk, foto WebP, multi-satuan, serta harga grosir bertingkat."
+        title={editingId ? 'Edit Barang' : 'Tambah Barang'}
+        description="Atur nama, harga, stok, foto, dan satuan."
         size="xl"
         closedBy={saving ? 'none' : 'closerequest'}
         footer={
@@ -951,7 +951,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
               onChange={setModalTab}
               tabs={[
                 { id: 'info', label: 'Info Utama', icon: <Tag className="h-4 w-4" /> },
-                { id: 'media', label: 'Foto WebP', icon: <ImagePlus className="h-4 w-4" /> },
+                { id: 'media', label: 'Foto', icon: <ImagePlus className="h-4 w-4" /> },
                 {
                   id: 'units',
                   label: 'Multi-Satuan',
@@ -1248,9 +1248,9 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                   ) : (
                     <div className="text-center space-y-2">
                       <ImagePlus className="h-10 w-10 mx-auto text-[var(--ink-subtle)]" aria-hidden="true" />
-                      <p className="text-sm font-semibold text-[var(--ink)]">Belum ada foto produk</p>
+                      <p className="text-sm font-semibold text-[var(--ink)]">Belum ada foto</p>
                       <p className="text-xs text-[var(--ink-muted)]">
-                        Otomatis dikompresi & di-resize menjadi WebP super ringan!
+                        Ukuran foto otomatis diperkecil.
                       </p>
                     </div>
                   )}
@@ -1271,10 +1271,10 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                     leftIcon={<Upload className="h-5 w-5" />}
                     onClick={() => fileInputRef.current?.click()}
                   >
-                    Pilih & Unggah Foto (JPG / PNG / WebP)
+                    Unggah Foto
                   </Button>
                   <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                    Sistem akan otomatis memvalidasi format file (maks 10 MB), memperkecil ukuran maksimal 600×600 px (plus thumbnail 240×240 px), menyimpannya sebagai WebP hemat ruang, dan menghindari duplikasi foto yang sama lewat hash SHA-256.
+                    Format JPG/PNG (maks. 10 MB). Foto otomatis dikompresi agar hemat penyimpanan.
                   </p>
 
                   {mediaStats && (

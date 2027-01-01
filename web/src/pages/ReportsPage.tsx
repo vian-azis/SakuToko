@@ -339,7 +339,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
             Laporan &amp; Analitik
           </h1>
           <p className="mt-1 text-sm text-[var(--ink-muted)]">
-            Pantau laba rugi bersih, omzet, valuasi stok, selisih kas shift, serta umur hutang dan piutang.
+            Laba rugi, penjualan, nilai stok, shift kasir, dan kasbon.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

@@ -22,8 +22,7 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
     <Dialog
       open={open}
       onClose={onClose}
-      title="Pintasan Keyboard TokoLoka"
-      description="Operasikan kasir lebih cepat tanpa menyentuh mouse"
+      title="Pintasan Keyboard"
       size="sm"
     >
       <div className="flex flex-col divide-y divide-[var(--border)]">
@@ -37,10 +36,6 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
           </div>
         ))}
       </div>
-      <p className="mt-4 rounded-xl bg-[var(--brand-soft)] px-3.5 py-2.5 text-xs text-[var(--brand)] leading-relaxed">
-        <strong>Tips Scanner USB/Bluetooth:</strong> Anda bisa langsung menembak barcode kapan saja
-        di halaman Kasir POS meskipun kursor tidak berada di kolom pencarian.
-      </p>
     </Dialog>
   );
 }

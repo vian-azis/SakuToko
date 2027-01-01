@@ -192,7 +192,7 @@ export function AppShell({
           <BrandLogo
             size={34}
             showText={!sidebarCollapsed}
-            subtitle={store?.name || 'Retail POS Offline'}
+            subtitle={store?.name || 'Kasir Toko'}
           />
           {!sidebarCollapsed && (
             <button
@@ -243,7 +243,7 @@ export function AppShell({
                     className="h-2 w-2 rounded-full shrink-0 bg-[var(--success)]"
                     aria-hidden="true"
                   />
-                  <span>100% Offline Siap</span>
+                  <span>Offline</span>
                 </div>
               </div>
             </div>
@@ -364,10 +364,10 @@ export function AppShell({
                   ? 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]'
                   : 'border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]',
               )}
-              title="Kelola shift kasir di halaman Kasir POS"
+              title="Shift kasir"
             >
               <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{activeShift ? 'Shift Aktif' : 'Shift Belum Buka'}</span>
+              <span>{activeShift ? 'Shift Aktif' : 'Buka Shift'}</span>
             </button>
 
             {/* WiFi LAN status pill */}
@@ -396,10 +396,10 @@ export function AppShell({
               </button>
             )}
 
-            {/* Realtime WS dot */}
+            {/* Realtime status dot */}
             <span
               className="hidden xl:inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--ink-muted)]"
-              title={wsConnected ? 'Koneksi realtime aktif' : 'Mode offline lokal siap digunakan'}
+              title={wsConnected ? 'Tersambung' : 'Mode offline'}
             >
               <span
                 className={cn(
@@ -408,7 +408,7 @@ export function AppShell({
                 )}
                 aria-hidden="true"
               />
-              {wsConnected ? 'Live' : 'Offline Siap'}
+              {wsConnected ? 'Live' : 'Offline'}
             </span>
 
             {/* Customer Display button */}
