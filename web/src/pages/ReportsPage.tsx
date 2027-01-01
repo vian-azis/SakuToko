@@ -616,8 +616,8 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                             }}
                           />
                           <Legend />
-                          <Bar dataKey="revenue" name="Omzet" fill="#0d9488" radius={[4, 4, 0, 0]} />
-                          <Bar dataKey="gross_profit" name="Laba Kotor" fill="#16a34a" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="revenue" name="Omzet" fill="var(--brand)" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="gross_profit" name="Laba Kotor" fill="var(--success)" radius={[4, 4, 0, 0]} />
                         </BarChart>
                       </ResponsiveContainer>
                     </div>
@@ -871,7 +871,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           <Card>
             <CardHeader
               title="Produk Slow-Moving (Kurang Bergerak)"
-              subtitle="Barang dengan stok mengendap dan jarang terjual — pertimbangkan promo atau bundling"
+              subtitle="Barang dengan stok mengendap dan jarang terjual, pertimbangkan promo atau paket bundling"
               action={
                 onNavigate && (
                   <Button variant="outline" size="sm" onClick={() => onNavigate('products')}>

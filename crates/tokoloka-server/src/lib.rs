@@ -18,7 +18,7 @@ use tokoloka_core::db::Database;
 use tokoloka_core::error::{AppError, AppResult};
 use tokoloka_core::models::{AuthContext, PairedDevice, UserRole};
 
-pub use state::{detect_lan_ips, AppState, PairingCodeResponse, WifiServerStatus};
+pub use state::{detect_lan_ips, AppState, PairingCodeResponse, RemotePrintHook, WifiServerStatus};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -75,6 +75,40 @@ impl WifiServerManager {
 
     pub async fn start(&self, port: u16) -> AppResult<WifiServerStatus> {
         self.start_with_host("0.0.0.0", port).await
+    }
+
+    /// Mencoba port utama lalu otomatis mencari port kosong berikutnya bila port utama sedang dipakai.
+    pub async fn start_auto_port(
+        &self,
+        host: &str,
+        preferred_port: u16,
+        max_attempts: u16,
+    ) -> AppResult<WifiServerStatus> {
+        let attempts = max_attempts.max(1);
+        let mut last_err = None;
+        for offset in 0..attempts {
+            let candidate = preferred_port.saturating_add(offset);
+            if candidate == 0 {
+                continue;
+            }
+            match self.start_with_host(host, candidate).await {
+                Ok(status) => return Ok(status),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            AppError::Io(format!(
+                "Tidak ditemukan port kosong mulai dari {preferred_port}"
+            ))
+        }))
+    }
+
+    pub fn set_remote_print_hook(&self, hook: RemotePrintHook) {
+        self.state.set_remote_print_hook(hook);
+    }
+
+    pub fn set_startup_notice(&self, notice: Option<String>) {
+        self.state.set_startup_notice(notice);
     }
 
     pub async fn start_with_host(&self, host: &str, port: u16) -> AppResult<WifiServerStatus> {

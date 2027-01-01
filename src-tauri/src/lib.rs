@@ -17,6 +17,7 @@ pub struct DesktopState {
     pub db: Database,
     pub wifi: WifiServerManager,
     pub current_actor: Arc<RwLock<Option<AuthContext>>>,
+    pub startup_notice: Option<String>,
 }
 
 impl DesktopState {
@@ -48,6 +49,7 @@ fn err_str(e: AppError) -> String {
 #[tauri::command]
 fn health_check(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
     let ob = auth::onboarding_status(&state.db).map_err(err_str)?;
+    let rt = state.wifi.state().runtime_info();
     Ok(serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -55,6 +57,10 @@ fn health_check(state: State<'_, DesktopState>) -> Result<serde_json::Value, Str
         "initialized": ob.onboarding_completed,
         "portable_mode": ob.portable_mode,
         "data_dir": ob.data_dir,
+        "server_running": rt.running,
+        "port": rt.port,
+        "remote_print_available": state.wifi.state().has_remote_print_hook(),
+        "startup_notice": state.startup_notice,
     }))
 }
 
@@ -501,6 +507,7 @@ fn get_sale_detail(state: State<'_, DesktopState>, id: String) -> Result<SaleDet
 #[tauri::command]
 fn checkout(state: State<'_, DesktopState>, req: CheckoutRequest) -> Result<SaleDetail, String> {
     let actor = state.require_actor()?;
+    let had_hold = req.hold_sale_id.is_some();
     let detail = sales::checkout(&state.db, &actor, &req).map_err(err_str)?;
     state.wifi.state().broadcast_event(
         "sale_created",
@@ -511,13 +518,32 @@ fn checkout(state: State<'_, DesktopState>, req: CheckoutRequest) -> Result<Sale
             "user_name": actor.full_name,
         }),
     );
+    if had_hold {
+        state.wifi.state().broadcast_event(
+            "held_sales_updated",
+            serde_json::json!({ "action": "resumed_checkout", "sale_id": detail.sale.id }),
+        );
+    }
     Ok(detail)
 }
 
 #[tauri::command]
 fn hold_sale(state: State<'_, DesktopState>, req: HoldSaleRequest) -> Result<SaleDetail, String> {
     let actor = state.require_actor()?;
-    sales::hold_sale(&state.db, &actor, &req).map_err(err_str)
+    let detail = sales::hold_sale(&state.db, &actor, &req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "held_sales_updated",
+        serde_json::json!({
+            "action": "created",
+            "sale_id": detail.sale.id,
+            "invoice_no": detail.sale.invoice_no,
+            "customer_name": detail.sale.customer_name,
+            "user_name": actor.full_name,
+            "grand_total": detail.sale.grand_total,
+            "notes": detail.sale.notes,
+        }),
+    );
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -534,6 +560,10 @@ fn delete_held_sale(
 ) -> Result<serde_json::Value, String> {
     let actor = state.require_actor()?;
     sales::delete_held_sale(&state.db, &actor, &id).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "held_sales_updated",
+        serde_json::json!({ "action": "deleted", "sale_id": id }),
+    );
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -892,6 +922,40 @@ fn wifi_status(state: State<'_, DesktopState>) -> Result<WifiServerStatus, Strin
 }
 
 #[tauri::command]
+fn wifi_diagnostics(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    let st = state.wifi.status().map_err(err_str)?;
+    let store_profile = store::get_store_profile(&state.db).map_err(err_str)?;
+    let web_dist_ready = state
+        .wifi
+        .state()
+        .web_dist
+        .as_ref()
+        .map(|p| p.join("index.html").exists())
+        .unwrap_or(false);
+    let firewall_cmd = format!(
+        "New-NetFirewallRule -DisplayName 'TokoLoka WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
+        st.port
+    );
+    Ok(serde_json::json!({
+        "server_running": st.running,
+        "host": st.host,
+        "port": st.port,
+        "primary_ip": st.primary_ip,
+        "lan_ips": st.lan_ips,
+        "url": st.url,
+        "web_dist_ready": web_dist_ready,
+        "connected_ws_clients": st.connected_clients,
+        "active_devices": st.active_devices,
+        "remote_print_available": state.wifi.state().has_remote_print_hook(),
+        "printer_name": store_profile.printer_name,
+        "startup_notice": state.startup_notice,
+        "firewall_ps_command": firewall_cmd,
+        "is_loopback_only": st.primary_ip == "127.0.0.1",
+    }))
+}
+
+#[tauri::command]
 async fn wifi_start(
     state: State<'_, DesktopState>,
     port: Option<u16>,
@@ -1198,6 +1262,87 @@ fn resolve_bundled_web_dist() -> Option<PathBuf> {
         .find(|p| p.join("index.html").exists())
 }
 
+#[cfg(target_os = "windows")]
+mod single_instance {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub struct Guard(*mut c_void);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Menjamin hanya 1 jendela TokoLoka aktif per pengguna Windows.
+    /// Jika sudah berjalan, fokuskan jendela lama lalu kembalikan None.
+    pub fn acquire_or_focus_existing() -> Option<Guard> {
+        let name = to_wide("Local\\TokoLokaPosDesktopSingleInstance");
+        unsafe {
+            let handle = CreateMutexW(ptr::null(), 1, name.as_ptr());
+            if handle.is_null() {
+                return Some(Guard(ptr::null_mut()));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                for title in [
+                    "TokoLoka — Aplikasi Kasir & Manajemen Toko",
+                    "TokoLoka - Aplikasi Kasir & Manajemen Toko",
+                    "TokoLoka",
+                ] {
+                    let w = to_wide(title);
+                    let hwnd = FindWindowW(ptr::null(), w.as_ptr());
+                    if !hwnd.is_null() {
+                        ShowWindow(hwnd, SW_RESTORE);
+                        SetForegroundWindow(hwnd);
+                        break;
+                    }
+                }
+                return None;
+            }
+            Some(Guard(handle))
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod single_instance {
+    pub struct Guard;
+    pub fn acquire_or_focus_existing() -> Option<Guard> {
+        Some(Guard)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -1207,9 +1352,32 @@ pub fn run() {
         )
         .try_init();
 
-    // Database::open_default() otomatis mendeteksi `portable.flag` di samping `.exe` (Mode Portable ./data/)
-    // atau menggunakan %APPDATA%\TokoLoka\ pada instalasi standar Windows!
-    let db = Database::open_default().expect("Gagal membuka database TokoLoka");
+    let _single_instance_guard = match single_instance::acquire_or_focus_existing() {
+        Some(g) => g,
+        None => {
+            tracing::info!("TokoLoka sudah aktif di jendela lain; memfokuskan jendela lama.");
+            return;
+        }
+    };
+
+    // Database::open_resilient() otomatis menangani folder read-only, korup mati lampu,
+    // dan auto-restore backup terbaru agar aplikasi .exe selalu berhasil terbuka.
+    let (db, startup_notice) = match Database::open_resilient() {
+        Ok(outcome) => (outcome.db, outcome.notice),
+        Err(err) => {
+            tracing::error!(
+                "Gagal membuka DB permanen ({err}); beralih ke mode darurat sementara."
+            );
+            let fallback_db =
+                Database::open_in_memory().expect("Gagal menyiapkan database darurat di memori");
+            (
+                fallback_db,
+                Some(format!(
+                    "Folder penyimpanan tidak bisa diakses ({err}). TokoLoka dibuka dalam mode sementara agar Anda tetap dapat memeriksa atau memulihkan backup."
+                )),
+            )
+        }
+    };
 
     // Rotasi backup otomatis harian jika diaktifkan.
     if let Ok(profile) = store::get_store_profile(&db) {
@@ -1222,12 +1390,23 @@ pub fn run() {
     let wifi = WifiServerManager::new(db.clone(), resolve_bundled_web_dist(), "0.0.0.0", 8787)
         .expect("Gagal menyiapkan server WiFi lokal TokoLoka");
 
-    // Jalankan server HTTP/WS lokal di port 8787 secara otomatis agar upload media,
-    // Excel import/export, pratinjau cetak, dan scanner HP WiFi siap langsung di dalam `.exe`.
+    wifi.set_startup_notice(startup_notice.clone());
+    wifi.set_remote_print_hook(Arc::new(|printer_name, doc_name, bytes| {
+        let res = printer_win::send_raw_escpos(printer_name, doc_name, bytes)?;
+        serde_json::to_value(res).map_err(|e| e.to_string())
+    }));
+
+    // Jalankan server HTTP/WS lokal dengan auto-port fallback (8787..8801) agar
+    // bentrok port dengan aplikasi lain tidak pernah mematikan fitur HP WiFi / upload / cetak.
     let wifi_boot = wifi.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = wifi_boot.start(8787).await {
-            tracing::warn!("Server WiFi lokal tidak bisa langsung dibuka di port 8787: {err}");
+        match wifi_boot.start_auto_port("0.0.0.0", 8787, 15).await {
+            Ok(st) => {
+                tracing::info!("Server WiFi lokal TokoLoka aktif di {}", st.url);
+            }
+            Err(err) => {
+                tracing::warn!("Server WiFi lokal tidak bisa dibuka otomatis: {err}");
+            }
         }
     });
 
@@ -1235,6 +1414,7 @@ pub fn run() {
         db,
         wifi,
         current_actor: Arc::new(RwLock::new(None)),
+        startup_notice,
     };
 
     tauri::Builder::default()
@@ -1318,6 +1498,7 @@ pub fn run() {
             verify_backup,
             restore_backup,
             wifi_status,
+            wifi_diagnostics,
             wifi_start,
             wifi_stop,
             wifi_create_pairing,

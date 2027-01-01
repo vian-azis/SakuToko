@@ -53,6 +53,7 @@ import {
   Button,
   Card,
   CardHeader,
+  ColorThemePicker,
   ConfirmDialog,
   Dialog,
   EmptyState,
@@ -63,6 +64,7 @@ import {
   StatCard,
   TableContainer,
   Tabs,
+  ThemeToggle,
   Textarea,
 } from '../components/ui';
 
@@ -639,6 +641,15 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       {tab === 'profile' && (
         profileLoading ? <Skeleton className="h-64" /> : (
           <div className="space-y-5">
+          <Card>
+            <CardHeader
+              title="Tampilan &amp; Warna Tema Aplikasi"
+              subtitle="Pilih warna lembut yang nyaman di mata untuk shift panjang (tersinkron ke semua halaman)"
+              action={<ThemeToggle variant="segmented" />}
+            />
+            <ColorThemePicker variant="cards" />
+          </Card>
+
           <Card>
             <CardHeader
               title="Identitas & Profil Toko"

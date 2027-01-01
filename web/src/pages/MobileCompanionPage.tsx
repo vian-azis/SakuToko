@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
+  AlertTriangle,
+  BarChart3,
+  Calendar,
   Camera,
   CameraOff,
   CheckCircle2,
@@ -9,20 +13,25 @@ import {
   FlashlightOff,
   ImageUp,
   Info,
+  KeyRound,
   LogOut,
   MapPin,
+  MessageCircle,
   Minus,
   Package,
   Plus,
+  Printer,
+  QrCode,
+  Receipt,
   RefreshCw,
   ScanBarcode,
   Search,
+  Send,
   ShoppingCart,
   Smartphone,
   Trash2,
+  UserCheck,
   Wifi,
-  AlertTriangle,
-  Calendar,
 } from 'lucide-react';
 import { api, ApiError, resolveMediaUrl, useRealtimeEvents } from '../lib/api';
 import {
@@ -31,21 +40,41 @@ import {
   formatNumber,
   formatRupiah,
   formatTimeIndo,
+  paymentMethodLabel,
   permissionLabel,
   playBeep,
+  roleLabel,
+  toIsoDateInput,
 } from '../lib/format';
 import { useAppStore } from '../lib/store';
 import type {
+  Customer,
+  DashboardSummary,
+  LoyaltySettings,
   PaymentMethod,
   Product,
   ProductDetail,
   RealtimeEvent,
+  Sale,
   SaleDetail,
   StockOpname,
+  StoreProfile,
 } from '../types';
-import { Badge, BrandLogo, Button, Card, EmptyState, Input, Select, ThemeToggle } from '../components/ui';
+import {
+  Badge,
+  BrandLogo,
+  Button,
+  Card,
+  ColorThemePicker,
+  Dialog,
+  EmptyState,
+  Input,
+  PinPad,
+  Select,
+  ThemeToggle,
+} from '../components/ui';
 
-type MobileMode = 'scan' | 'stock' | 'opname' | 'pos';
+type MobileMode = 'scan' | 'stock' | 'opname' | 'pos' | 'history';
 
 interface NativeBarcodeResult {
   rawValue?: string;
@@ -78,7 +107,54 @@ interface RecentScan {
 
 interface MobileCartLine {
   product: Product;
+  units: ProductDetail['units'];
+  price_tiers: ProductDetail['price_tiers'];
+  unit_name: string;
+  conversion_factor: number;
+  unit_price: number;
+  tier_applied: string | null;
   qty: number;
+  discount_amount: number;
+}
+
+const MOBILE_CART_KEY = 'tokoloka-mobile-cart-v2';
+
+function computeMobileLinePrice(
+  product: Product,
+  units: ProductDetail['units'],
+  tiers: ProductDetail['price_tiers'],
+  unitName: string,
+  qty: number,
+): { unit_price: number; conversion_factor: number; tier_applied: string | null } {
+  const matchedUnit = units.find((u) => u.unit_name === unitName);
+  const factor = matchedUnit?.conversion_factor ?? 1;
+  let price = matchedUnit ? matchedUnit.sell_price : product.sell_price;
+  let tierApplied: string | null = null;
+
+  const baseQty = qty * factor;
+  const matchingTiers = tiers
+    .filter((t) => (!t.unit_name || t.unit_name === unitName) && baseQty >= t.min_qty)
+    .sort((a, b) => b.min_qty - a.min_qty);
+
+  if (matchingTiers.length > 0) {
+    const best = matchingTiers[0];
+    price = best.unit_name === unitName ? best.price : Math.round(best.price * factor);
+    tierApplied = best.label || `Grosir >= ${best.min_qty}`;
+  }
+
+  return { unit_price: price, conversion_factor: factor, tier_applied: tierApplied };
+}
+
+function loadSavedMobileCart(): MobileCartLine[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(MOBILE_CART_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as MobileCartLine[]) : [];
+  } catch {
+    return [];
+  }
 }
 
 function detectDeviceName(): string {
@@ -509,10 +585,13 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
 export default function MobileCompanionPage() {
   const deviceToken = useAppStore((s) => s.deviceToken);
   const deviceInfo = useAppStore((s) => s.deviceInfo);
+  const mobileStaffUser = useAppStore((s) => s.mobileStaffUser);
   const store = useAppStore((s) => s.store);
   const wsConnected = useAppStore((s) => s.wsConnected);
   const setDevicePairing = useAppStore((s) => s.setDevicePairing);
   const clearDevicePairing = useAppStore((s) => s.clearDevicePairing);
+  const setMobileStaff = useAppStore((s) => s.setMobileStaff);
+  const clearMobileStaff = useAppStore((s) => s.clearMobileStaff);
   const addToast = useAppStore((s) => s.addToast);
 
   // Pairing State
@@ -522,17 +601,30 @@ export default function MobileCompanionPage() {
   const [pairingError, setPairingError] = useState<string | null>(null);
   const autoAttemptedRef = useRef(false);
 
+  // Staff PIN Switcher
+  const [pinDialogOpen, setPinDialogOpen] = useState(false);
+  const [staffPinInput, setStaffPinInput] = useState('');
+  const [staffPinBusy, setStaffPinBusy] = useState(false);
+  const [staffPinError, setStaffPinError] = useState<string | null>(null);
+
+  // Store profile, customers & loyalty for mobile POS
+  const [remoteStore, setRemoteStore] = useState<StoreProfile | null>(null);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [loyaltyCfg, setLoyaltyCfg] = useState<LoyaltySettings | null>(null);
+
   const permissions = useMemo(() => deviceInfo?.permissions ?? [], [deviceInfo]);
   const canScan = permissions.includes('scanner_only') || permissions.includes('mobile_pos');
   const canViewStock = permissions.includes('stock_view') || permissions.includes('mobile_pos');
   const canOpname = permissions.includes('stock_opname');
   const canPos = permissions.includes('mobile_pos');
+  const isStaffOwnerOrManager =
+    mobileStaffUser?.role === 'OWNER' || mobileStaffUser?.role === 'MANAGER';
 
   const defaultMode: MobileMode = useMemo(() => {
+    if (canPos) return 'pos';
     if (canScan) return 'scan';
     if (canViewStock) return 'stock';
     if (canOpname) return 'opname';
-    if (canPos) return 'pos';
     return 'scan';
   }, [canScan, canViewStock, canOpname, canPos]);
 
@@ -560,14 +652,138 @@ export default function MobileCompanionPage() {
   const [opnameSaving, setOpnameSaving] = useState(false);
   const [opnameHistory, setOpnameHistory] = useState<{ name: string; qty: number; unit: string; ts: string }[]>([]);
 
-  // Mode 4: Kasir Mini
+  // Mode 4: Kasir Keliling Pro (persisted cart, multi-unit, customer, discount, QRIS, Hold, Remote Print, WA)
   const [posQuery, setPosQuery] = useState('');
   const [posResults, setPosResults] = useState<Product[]>([]);
-  const [cart, setCart] = useState<MobileCartLine[]>([]);
+  const [cart, setCart] = useState<MobileCartLine[]>(() => loadSavedMobileCart());
+  const [selectedCustomerId, setSelectedCustomerId] = useState('');
+  const [cartDiscountInput, setCartDiscountInput] = useState('');
+  const [redeemPointsInput, setRedeemPointsInput] = useState('');
+  const [buyerNote, setBuyerNote] = useState('');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('CASH');
   const [cashReceived, setCashReceived] = useState('');
   const [checkingOut, setCheckingOut] = useState(false);
+  const [holdingCart, setHoldingCart] = useState(false);
+  const [remotePrintingId, setRemotePrintingId] = useState<string | null>(null);
   const [lastReceipt, setLastReceipt] = useState<SaleDetail | null>(null);
+  const [qrisModalOpen, setQrisModalOpen] = useState(false);
+  const [qrisImgUrl, setQrisImgUrl] = useState('');
+
+  // Mode 5: Riwayat & Pantau Toko
+  const [todaySales, setTodaySales] = useState<Sale[]>([]);
+  const [heldList, setHeldList] = useState<Sale[]>([]);
+  const [ownerSummary, setOwnerSummary] = useState<DashboardSummary | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+
+  // Persist mobile cart locally so brief WiFi drops never lose active order
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MOBILE_CART_KEY, JSON.stringify(cart));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [cart]);
+
+  // Load store profile, customers, and loyalty settings after pairing
+  useEffect(() => {
+    if (!deviceToken) return;
+    api.store
+      .get(true)
+      .then(setRemoteStore)
+      .catch(() => undefined);
+    if (canPos) {
+      api.customers
+        .list('', false, true)
+        .then(setCustomers)
+        .catch(() => undefined);
+      api.store
+        .getLoyaltySettings(true)
+        .then(setLoyaltyCfg)
+        .catch(() => undefined);
+    }
+  }, [deviceToken, canPos, mobileStaffUser?.id]);
+
+  // Generate QRIS image when QRIS modal opens
+  const activeStore = remoteStore ?? store;
+  useEffect(() => {
+    const qrText = activeStore?.receipt_qr_text?.trim();
+    if (!qrisModalOpen || !qrText) {
+      setQrisImgUrl('');
+      return;
+    }
+    QRCode.toDataURL(qrText, { width: 280, margin: 2 })
+      .then(setQrisImgUrl)
+      .catch(() => setQrisImgUrl(''));
+  }, [qrisModalOpen, activeStore?.receipt_qr_text]);
+
+  // Load history + parked orders (+ owner summary if OWNER/MANAGER) when entering history tab
+  const loadMobileHistory = useCallback(async () => {
+    if (!deviceToken || !canPos) return;
+    setHistoryLoading(true);
+    const today = toIsoDateInput();
+    try {
+      const [salesRes, holdsRes, dashRes] = await Promise.all([
+        api.sales.list({ date_from: today, date_to: today, page_size: 25 }, true).catch(() => null),
+        api.sales.listHolds(true).catch(() => []),
+        isStaffOwnerOrManager
+          ? api.reports.dashboard({ date_from: today, date_to: today }, true).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (salesRes) {
+        setTodaySales(
+          salesRes.items.filter((s) => s.status !== 'HOLD' && s.status !== 'VOID'),
+        );
+      }
+      setHeldList(holdsRes);
+      setOwnerSummary(dashRes);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [deviceToken, canPos, isStaffOwnerOrManager]);
+
+  useEffect(() => {
+    if (mode === 'history') {
+      void loadMobileHistory();
+    }
+  }, [mode, loadMobileHistory]);
+
+  const handleStaffPinSubmit = async (pinValue: string) => {
+    if (pinValue.length < 4) return;
+    setStaffPinError(null);
+    setStaffPinBusy(true);
+    try {
+      const res = await api.mobile.staffPin(pinValue);
+      setMobileStaff(res.token, res.user);
+      setStaffPinInput('');
+      setPinDialogOpen(false);
+      playBeep('success');
+      addToast({
+        title: `Petugas aktif: ${res.user.full_name}`,
+        description: `Peran ${roleLabel(res.user.role)}. Seluruh transaksi & pesanan tercatat atas nama Anda.`,
+        tone: 'success',
+      });
+    } catch (err) {
+      setStaffPinInput('');
+      playBeep('error');
+      setStaffPinError(
+        err instanceof ApiError ? err.message : 'PIN petugas tidak cocok. Coba lagi.',
+      );
+    } finally {
+      setStaffPinBusy(false);
+    }
+  };
+
+  const handleStaffLogout = async () => {
+    try {
+      await api.mobile.staffLogout();
+    } catch {
+      // Clear local session regardless
+    }
+    clearMobileStaff();
+    setOwnerSummary(null);
+    setPinDialogOpen(false);
+    addToast({ title: 'Keluar dari sesi petugas PIN', tone: 'info' });
+  };
 
   const handleExchangePairing = useCallback(
     async (codeToUse: string) => {
@@ -772,72 +988,251 @@ export default function MobileCompanionPage() {
     }
   };
 
-  const addToCart = (product: Product) => {
+  const addProductDetailToCart = useCallback((detail: ProductDetail) => {
     setCart((prev) => {
-      const idx = prev.findIndex((l) => l.product.id === product.id);
+      const idx = prev.findIndex(
+        (l) => l.product.id === detail.id && l.unit_name === detail.base_unit,
+      );
       if (idx >= 0) {
+        const existing = prev[idx];
+        const nextQty = existing.qty + 1;
+        const pricing = computeMobileLinePrice(
+          existing.product,
+          existing.units,
+          existing.price_tiers,
+          existing.unit_name,
+          nextQty,
+        );
         const next = [...prev];
-        next[idx] = { ...next[idx], qty: next[idx].qty + 1 };
+        next[idx] = { ...existing, qty: nextQty, ...pricing };
         return next;
       }
-      return [...prev, { product, qty: 1 }];
+      const pricing = computeMobileLinePrice(
+        detail,
+        detail.units ?? [],
+        detail.price_tiers ?? [],
+        detail.base_unit,
+        1,
+      );
+      return [
+        ...prev,
+        {
+          product: detail,
+          units: detail.units ?? [],
+          price_tiers: detail.price_tiers ?? [],
+          unit_name: detail.base_unit,
+          ...pricing,
+          qty: 1,
+          discount_amount: 0,
+        },
+      ];
     });
     playBeep('click');
+  }, []);
+
+  const addToCart = useCallback(
+    async (product: Product) => {
+      try {
+        const detail = await api.products.get(product.id, true);
+        addProductDetailToCart(detail);
+      } catch {
+        addProductDetailToCart({ ...product, units: [], price_tiers: [] });
+      }
+    },
+    [addProductDetailToCart],
+  );
+
+  const updateCartLineQty = (productId: string, unitName: string, delta: number) => {
+    setCart((prev) =>
+      prev
+        .map((line) => {
+          if (line.product.id !== productId || line.unit_name !== unitName) return line;
+          const nextQty = line.qty + delta;
+          if (nextQty <= 0) return null;
+          const pricing = computeMobileLinePrice(
+            line.product,
+            line.units,
+            line.price_tiers,
+            line.unit_name,
+            nextQty,
+          );
+          return { ...line, qty: nextQty, ...pricing };
+        })
+        .filter((l): l is MobileCartLine => l !== null),
+    );
+  };
+
+  const changeCartLineUnit = (productId: string, oldUnit: string, newUnit: string) => {
+    setCart((prev) =>
+      prev.map((line) => {
+        if (line.product.id !== productId || line.unit_name !== oldUnit) return line;
+        const pricing = computeMobileLinePrice(
+          line.product,
+          line.units,
+          line.price_tiers,
+          newUnit,
+          line.qty,
+        );
+        return { ...line, unit_name: newUnit, ...pricing };
+      }),
+    );
   };
 
   const handlePosBarcode = useCallback(
     async (barcode: string) => {
       try {
         const res = await api.products.lookupBarcode(barcode, true);
-        addToCart(res.product);
+        addProductDetailToCart(res.product);
       } catch {
         playBeep('error');
         addToast({ title: 'Barcode tidak ditemukan', description: barcode, tone: 'warning' });
       }
     },
-    [addToast],
+    [addProductDetailToCart, addToast],
   );
 
   const handlePosSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!posQuery.trim()) return;
     try {
-      const res = await api.products.list({ search: posQuery.trim(), page_size: 12 });
+      const res = await api.products.list({ search: posQuery.trim(), page_size: 12 }, true);
       setPosResults(res.items);
     } catch {
       addToast({ title: 'Gagal mencari produk', tone: 'error' });
     }
   };
 
-  const cartTotal = useMemo(() => cart.reduce((s, l) => s + l.product.sell_price * l.qty, 0), [cart]);
+  const selectedCustomer = useMemo(
+    () => customers.find((c) => c.id === selectedCustomerId) ?? null,
+    [customers, selectedCustomerId],
+  );
+
+  const cartSubtotal = useMemo(
+    () =>
+      cart.reduce(
+        (s, l) => s + Math.max(0, l.unit_price * l.qty - (l.discount_amount || 0)),
+        0,
+      ),
+    [cart],
+  );
+  const cartDiscountNum = Math.min(
+    cartSubtotal,
+    Math.max(0, Number(cartDiscountInput.replace(/\D/g, '')) || 0),
+  );
+  const maxRedeemablePoints =
+    loyaltyCfg?.enabled && selectedCustomer ? selectedCustomer.points ?? 0 : 0;
+  const redeemPointsNum = Math.min(
+    maxRedeemablePoints,
+    Math.max(0, Number(redeemPointsInput.replace(/\D/g, '')) || 0),
+  );
+  const pointsDiscountRp =
+    loyaltyCfg?.enabled && redeemPointsNum > 0
+      ? Math.min(cartSubtotal - cartDiscountNum, redeemPointsNum * loyaltyCfg.point_value_rp)
+      : 0;
+  const cartTotal = Math.max(0, cartSubtotal - cartDiscountNum - pointsDiscountRp);
   const cashNum = Number(cashReceived.replace(/\D/g, '')) || 0;
   const changeAmount = payMethod === 'CASH' ? Math.max(0, cashNum - cartTotal) : 0;
 
+  const resetMobileCart = () => {
+    setCart([]);
+    setCashReceived('');
+    setCartDiscountInput('');
+    setRedeemPointsInput('');
+    setBuyerNote('');
+    setSelectedCustomerId('');
+    setPayMethod('CASH');
+  };
+
+  const handleMobileHoldToDesktop = async () => {
+    if (cart.length === 0) return;
+    setHoldingCart(true);
+    try {
+      const staffLabel = mobileStaffUser?.full_name || deviceInfo?.device_name || 'HP Petugas';
+      const label = buyerNote.trim()
+        ? `${staffLabel} | ${buyerNote.trim()}`
+        : `Dari ${staffLabel}`;
+      const res = await api.sales.hold(
+        {
+          customer_id: selectedCustomerId || null,
+          hold_label: label,
+          cart_discount_type: cartDiscountNum > 0 ? 'AMOUNT' : undefined,
+          cart_discount_value: cartDiscountNum,
+          notes: label,
+          items: cart.map((l) => ({
+            product_id: l.product.id,
+            unit_name: l.unit_name,
+            qty: l.qty,
+            discount_amount: l.discount_amount || 0,
+          })),
+        },
+        true,
+      );
+      resetMobileCart();
+      playBeep('success');
+      addToast({
+        title: 'Keranjang terkirim ke Kasir Utama!',
+        description: `${res.sale.invoice_no} siap dilanjutkan di komputer kasir.`,
+        tone: 'success',
+        durationMs: 5000,
+      });
+    } catch (err) {
+      playBeep('error');
+      addToast({
+        title: 'Gagal mengirim ke kasir',
+        description: err instanceof ApiError ? err.message : 'Periksa koneksi WiFi ke laptop.',
+        tone: 'error',
+      });
+    } finally {
+      setHoldingCart(false);
+    }
+  };
+
   const handleMobileCheckout = async () => {
     if (cart.length === 0) return;
+    if (payMethod === 'DEBT' && !selectedCustomerId) {
+      addToast({
+        title: 'Pilih pelanggan dulu untuk Kasbon',
+        tone: 'warning',
+      });
+      return;
+    }
     if (payMethod === 'CASH' && cashNum > 0 && cashNum < cartTotal) {
       addToast({ title: 'Uang diterima kurang dari total', tone: 'warning' });
       return;
     }
     setCheckingOut(true);
     try {
-      const paidAmount = payMethod === 'CASH' ? (cashNum >= cartTotal ? cashNum : cartTotal) : cartTotal;
+      const paidAmount =
+        payMethod === 'CASH'
+          ? cashNum >= cartTotal
+            ? cashNum
+            : cartTotal
+          : cartTotal;
       const res = await api.sales.checkout(
         {
+          customer_id: selectedCustomerId || null,
+          cart_discount_type: cartDiscountNum > 0 ? 'AMOUNT' : undefined,
+          cart_discount_value: cartDiscountNum,
+          redeem_points: redeemPointsNum > 0 ? redeemPointsNum : undefined,
+          notes: buyerNote.trim() || undefined,
           items: cart.map((l) => ({
             product_id: l.product.id,
-            unit_name: l.product.base_unit,
+            unit_name: l.unit_name,
             qty: l.qty,
+            discount_amount: l.discount_amount || 0,
           })),
           payments: [{ method: payMethod, amount: paidAmount }],
         },
         true,
       );
       setLastReceipt(res);
-      setCart([]);
-      setCashReceived('');
+      resetMobileCart();
       playBeep('success');
-      addToast({ title: 'Transaksi selesai!', description: res.sale.invoice_no, tone: 'success' });
+      addToast({
+        title: 'Transaksi selesai!',
+        description: `${res.sale.invoice_no} tersimpan di server laptop.`,
+        tone: 'success',
+      });
     } catch (err) {
       playBeep('error');
       addToast({
@@ -847,6 +1242,39 @@ export default function MobileCompanionPage() {
       });
     } finally {
       setCheckingOut(false);
+    }
+  };
+
+  const handleSendWhatsAppReceipt = async (saleId: string) => {
+    try {
+      const res = await api.printer.whatsappReceipt(saleId, true);
+      window.open(res.wa_url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      addToast({
+        title: 'Gagal menyiapkan struk WhatsApp',
+        description: err instanceof ApiError ? err.message : undefined,
+        tone: 'error',
+      });
+    }
+  };
+
+  const handleRemotePrintReceipt = async (saleId: string) => {
+    setRemotePrintingId(saleId);
+    try {
+      const res = await api.printer.remotePrint(saleId, false, true);
+      addToast({
+        title: res.sent ? 'Struk dicetak di Printer Kasir!' : 'Printer kasir belum siap',
+        description: res.message,
+        tone: res.sent ? 'success' : 'warning',
+      });
+    } catch (err) {
+      addToast({
+        title: 'Gagal mencetak ke printer kasir',
+        description: err instanceof ApiError ? err.message : 'Periksa pengaturan printer di komputer utama.',
+        tone: 'error',
+      });
+    } finally {
+      setRemotePrintingId(null);
     }
   };
 
@@ -903,7 +1331,7 @@ export default function MobileCompanionPage() {
 
           <p className="text-center text-xs text-[var(--ink-subtle)] flex items-center justify-center gap-1.5">
             <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
-            Tanpa internet — hanya lewat jaringan WiFi lokal toko.
+            Tanpa internet, hanya lewat jaringan WiFi lokal toko.
           </p>
         </div>
       </div>
@@ -912,28 +1340,58 @@ export default function MobileCompanionPage() {
 
   // --- PAIRED MOBILE APP ---
   const navItems: { id: MobileMode; label: string; icon: React.ReactNode; allowed: boolean }[] = [
-    { id: 'scan', label: 'Scan Kasir', icon: <ScanBarcode className="h-5 w-5" />, allowed: canScan },
+    ...(canPos
+      ? [{ id: 'pos' as const, label: 'Kasir', icon: <ShoppingCart className="h-5 w-5" />, allowed: true }]
+      : []),
+    { id: 'scan', label: 'Scan PC', icon: <ScanBarcode className="h-5 w-5" />, allowed: canScan },
     { id: 'stock', label: 'Cek Stok', icon: <Search className="h-5 w-5" />, allowed: canViewStock },
-    { id: 'opname', label: 'Opname', icon: <ClipboardCheck className="h-5 w-5" />, allowed: canOpname },
-    { id: 'pos', label: 'Kasir Mini', icon: <ShoppingCart className="h-5 w-5" />, allowed: canPos },
+    ...(canOpname
+      ? [{ id: 'opname' as const, label: 'Opname', icon: <ClipboardCheck className="h-5 w-5" />, allowed: true }]
+      : []),
+    ...(canPos
+      ? [{ id: 'history' as const, label: 'Riwayat', icon: <Receipt className="h-5 w-5" />, allowed: true }]
+      : []),
   ];
 
   const stockDetailExpiryDays = selectedDetail?.expired_date ? daysUntil(selectedDetail.expired_date) : null;
 
   return (
     <div className="min-h-[100dvh] bg-[var(--bg)] pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))]">
-      {/* Compact Sticky Header */}
+      {/* Compact Sticky Header with Staff PIN Switcher */}
       <header className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)]/95 px-3.5 py-2.5 backdrop-blur-sm">
         <div className="min-w-0">
-          <p className="truncate text-sm font-extrabold text-[var(--ink)]">{store?.name || 'TokoLoka Mobile'}</p>
+          <p className="truncate text-sm font-extrabold text-[var(--ink)]">
+            {activeStore?.name || 'TokoLoka Mobile'}
+          </p>
           <p className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] truncate">
             <span
               className={`h-2 w-2 rounded-full shrink-0 ${wsConnected ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}`}
             />
-            {deviceInfo?.device_name || 'Perangkat WiFi'}
+            <span>{wsConnected ? 'Terhubung Laptop' : 'Menyambung...'}</span>
+            <span>·</span>
+            <span className="truncate">{deviceInfo?.device_name || 'Perangkat WiFi'}</span>
           </p>
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setStaffPinInput('');
+              setStaffPinError(null);
+              setPinDialogOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 min-h-10 rounded-xl border border-[var(--border)] bg-[var(--brand-soft)] px-2.5 text-xs font-bold text-[var(--brand)] cursor-pointer"
+            title="Login atau ganti petugas pakai PIN 4-6 digit"
+          >
+            {mobileStaffUser ? (
+              <UserCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+            )}
+            <span className="max-w-[92px] truncate">
+              {mobileStaffUser ? mobileStaffUser.full_name.split(' ')[0] : 'PIN Staf'}
+            </span>
+          </button>
           <ThemeToggle />
           <Button
             variant="ghost"
@@ -950,13 +1408,22 @@ export default function MobileCompanionPage() {
       </header>
 
       <main className="mx-auto max-w-lg px-3.5 py-4 space-y-4">
-        {/* Permission Badges */}
-        <div className="flex flex-wrap gap-1.5">
-          {permissions.map((p) => (
-            <Badge key={p} tone="brand">
-              {permissionLabel(p)}
-            </Badge>
-          ))}
+        {/* Staff identity + subtle theme strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1.5">
+            {mobileStaffUser ? (
+              <Badge tone="success">
+                Petugas: {mobileStaffUser.full_name} ({roleLabel(mobileStaffUser.role)})
+              </Badge>
+            ) : (
+              permissions.map((p) => (
+                <Badge key={p} tone="brand">
+                  {permissionLabel(p)}
+                </Badge>
+              ))
+            )}
+          </div>
+          <ColorThemePicker variant="dots" className="gap-1" />
         </div>
 
         {/* MODE 1: SCAN KASIR */}
@@ -970,7 +1437,7 @@ export default function MobileCompanionPage() {
               </div>
               {recentScans.length === 0 ? (
                 <p className="py-4 text-center text-xs text-[var(--ink-muted)]">
-                  Scan barcode barang — otomatis langsung masuk ke keranjang POS di komputer!
+                  Scan barcode barang, otomatis langsung masuk ke keranjang POS di komputer.
                 </p>
               ) : (
                 <ul className="divide-y divide-[var(--border)]">
@@ -1257,32 +1724,65 @@ export default function MobileCompanionPage() {
           </div>
         )}
 
-        {/* MODE 4: KASIR MINI */}
+        {/* MODE 4: KASIR KELILING PRO */}
         {mode === 'pos' && canPos && (
           <div className="space-y-4">
             {lastReceipt && (
-              <Card className="border-[var(--success)]/45 bg-[var(--success-soft)] space-y-2">
+              <Card className="border-[var(--success)]/45 bg-[var(--success-soft)] space-y-3">
                 <div className="flex items-center justify-between">
                   <p className="text-sm font-extrabold text-[var(--success)] flex items-center gap-1.5">
-                    <CheckCircle2 className="h-5 w-5" /> Transaksi Sukses!
+                    <CheckCircle2 className="h-5 w-5" aria-hidden="true" /> Transaksi Sukses!
                   </p>
                   <Button variant="ghost" size="sm" onClick={() => setLastReceipt(null)}>
                     Tutup
                   </Button>
                 </div>
-                <p className="font-mono text-xs">{lastReceipt.sale.invoice_no}</p>
-                <p className="text-sm tabular-nums">
-                  Total: <strong>{formatRupiah(lastReceipt.sale.grand_total)}</strong> • Kembalian:{' '}
-                  <strong>{formatRupiah(lastReceipt.sale.change_amount)}</strong>
-                </p>
+                <div className="space-y-0.5">
+                  <p className="font-mono text-xs font-semibold text-[var(--ink)]">
+                    {lastReceipt.sale.invoice_no}
+                  </p>
+                  <p className="text-sm tabular-nums text-[var(--ink)]">
+                    Total: <strong>{formatRupiah(lastReceipt.sale.grand_total)}</strong>
+                    {lastReceipt.sale.change_amount > 0 && (
+                      <>
+                        {' · '}Kembalian:{' '}
+                        <strong>{formatRupiah(lastReceipt.sale.change_amount)}</strong>
+                      </>
+                    )}
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    className="min-h-11"
+                    leftIcon={<MessageCircle className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => void handleSendWhatsAppReceipt(lastReceipt.sale.id)}
+                  >
+                    Struk WA
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="md"
+                    className="min-h-11"
+                    loading={remotePrintingId === lastReceipt.sale.id}
+                    leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => void handleRemotePrintReceipt(lastReceipt.sale.id)}
+                  >
+                    Cetak Kasir
+                  </Button>
+                </div>
               </Card>
             )}
 
-            <BarcodeScannerWidget onDetected={(code) => void handlePosBarcode(code)} paused={checkingOut} />
+            <BarcodeScannerWidget
+              onDetected={(code) => void handlePosBarcode(code)}
+              paused={checkingOut || holdingCart}
+            />
 
             <form onSubmit={(e) => void handlePosSearch(e)} className="flex gap-2">
               <Input
-                placeholder="Cari barang untuk ditambah..."
+                placeholder="Cari barang (tahan salah ketik)..."
                 value={posQuery}
                 onChange={(e) => setPosQuery(e.target.value)}
                 wrapperClassName="flex-1"
@@ -1299,13 +1799,14 @@ export default function MobileCompanionPage() {
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => addToCart(p)}
+                    onClick={() => void addToCart(p)}
                     className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-left min-h-14 cursor-pointer active:scale-[0.99]"
                   >
-                    <div className="min-w-0">
-                      <p className="font-bold text-sm truncate">{p.name}</p>
+                    <div className="min-w-0 pr-2">
+                      <p className="font-bold text-sm truncate text-[var(--ink)]">{p.name}</p>
                       <p className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
                         Stok: {formatNumber(p.stock_qty)} {p.base_unit}
+                        {p.rack_location ? ` · Rak ${p.rack_location}` : ''}
                       </p>
                     </div>
                     <Badge tone="brand">+ {formatRupiah(p.sell_price)}</Badge>
@@ -1314,11 +1815,13 @@ export default function MobileCompanionPage() {
               </div>
             )}
 
-            <Card className="space-y-3">
+            <Card className="space-y-3.5">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-bold text-[var(--ink)]">Keranjang ({cart.length} item)</h2>
+                <h2 className="text-sm font-extrabold text-[var(--ink)]">
+                  Keranjang Belanja ({cart.length} item)
+                </h2>
                 {cart.length > 0 && (
-                  <Button variant="ghost" size="sm" onClick={() => setCart([])}>
+                  <Button variant="ghost" size="sm" onClick={resetMobileCart}>
                     Kosongkan
                   </Button>
                 )}
@@ -1327,75 +1830,217 @@ export default function MobileCompanionPage() {
               {cart.length === 0 ? (
                 <EmptyState
                   icon={<ShoppingCart className="h-5 w-5" />}
-                  title="Keranjang kosong"
-                  description="Scan barcode atau cari barang di atas."
+                  title="Keranjang masih kosong"
+                  description="Scan barcode atau cari barang di atas untuk mulai melayani pembeli."
                   className="py-6"
                 />
               ) : (
                 <>
                   <ul className="divide-y divide-[var(--border)]">
-                    {cart.map((line) => (
-                      <li key={line.product.id} className="py-2.5 flex items-center justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <p className="text-sm font-semibold truncate">{line.product.name}</p>
-                          <p className="text-xs text-[var(--brand)] font-bold tabular-nums">
-                            {formatRupiah(line.product.sell_price * line.qty)}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            aria-label="Kurangi qty"
-                            onClick={() =>
-                              setCart((prev) =>
-                                prev
-                                  .map((l) => (l.product.id === line.product.id ? { ...l, qty: l.qty - 1 } : l))
-                                  .filter((l) => l.qty > 0),
-                              )
-                            }
-                            className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
-                          >
-                            <Minus className="h-4 w-4" />
-                          </button>
-                          <span className="w-7 text-center text-sm font-bold tabular-nums">{line.qty}</span>
-                          <button
-                            type="button"
-                            aria-label="Tambah qty"
-                            onClick={() => addToCart(line.product)}
-                            className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
-                          >
-                            <Plus className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="Hapus item"
-                            onClick={() => setCart((prev) => prev.filter((l) => l.product.id !== line.product.id))}
-                            className="flex h-11 w-11 items-center justify-center rounded-lg text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
-                      </li>
-                    ))}
+                    {cart.map((line) => {
+                      const unitOptions = [
+                        { value: line.product.base_unit, label: line.product.base_unit },
+                        ...(line.units ?? [])
+                          .filter((u) => u.unit_name !== line.product.base_unit)
+                          .map((u) => ({
+                            value: u.unit_name,
+                            label: `${u.unit_name} (${u.conversion_factor} ${line.product.base_unit})`,
+                          })),
+                      ];
+                      return (
+                        <li
+                          key={`${line.product.id}-${line.unit_name}`}
+                          className="py-3 space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-bold text-[var(--ink)] truncate">
+                                {line.product.name}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                <span className="text-xs font-extrabold text-[var(--brand)] tabular-nums">
+                                  {formatRupiah(line.unit_price * line.qty)}
+                                </span>
+                                <span className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
+                                  ({formatRupiah(line.unit_price)}/{line.unit_name})
+                                </span>
+                                {line.tier_applied && (
+                                  <Badge tone="success">{line.tier_applied}</Badge>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                aria-label="Kurangi qty"
+                                onClick={() =>
+                                  updateCartLineQty(line.product.id, line.unit_name, -1)
+                                }
+                                className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
+                              >
+                                <Minus className="h-4 w-4" />
+                              </button>
+                              <span className="w-7 text-center text-sm font-bold tabular-nums">
+                                {line.qty}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="Tambah qty"
+                                onClick={() =>
+                                  updateCartLineQty(line.product.id, line.unit_name, 1)
+                                }
+                                className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
+                              >
+                                <Plus className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Hapus item"
+                                onClick={() =>
+                                  setCart((prev) =>
+                                    prev.filter(
+                                      (l) =>
+                                        !(
+                                          l.product.id === line.product.id &&
+                                          l.unit_name === line.unit_name
+                                        ),
+                                    ),
+                                  )
+                                }
+                                className="flex h-11 w-11 items-center justify-center rounded-lg text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {unitOptions.length > 1 && (
+                            <Select
+                              aria-label="Pilih satuan"
+                              value={line.unit_name}
+                              onChange={(e) =>
+                                changeCartLineUnit(
+                                  line.product.id,
+                                  line.unit_name,
+                                  e.target.value,
+                                )
+                              }
+                              options={unitOptions}
+                            />
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
 
-                  <div className="border-t border-[var(--border)] pt-3 space-y-3">
-                    <div className="flex items-center justify-between text-base font-extrabold">
-                      <span>Total</span>
-                      <span className="text-[var(--brand)] tabular-nums">{formatRupiah(cartTotal)}</span>
+                  {/* Customer, Note, Discount & Loyalty */}
+                  <div className="border-t border-[var(--border)] pt-3 space-y-2.5">
+                    <Select
+                      label="Pelanggan / Member (opsional)"
+                      value={selectedCustomerId}
+                      onChange={(e) => {
+                        setSelectedCustomerId(e.target.value);
+                        setRedeemPointsInput('');
+                      }}
+                      options={[
+                        { value: '', label: 'Pembeli Umum' },
+                        ...customers.map((c) => ({
+                          value: c.id,
+                          label: `${c.name}${c.points ? ` (${c.points} poin)` : ''}`,
+                        })),
+                      ]}
+                    />
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <Input
+                        label="Catatan / Nama Pembeli"
+                        placeholder="Mis. Ibu Ani, Rak Cat"
+                        value={buyerNote}
+                        onChange={(e) => setBuyerNote(e.target.value)}
+                      />
+                      <Input
+                        label="Diskon Nota (Rp)"
+                        inputMode="numeric"
+                        placeholder="0"
+                        value={cartDiscountInput}
+                        onChange={(e) =>
+                          setCartDiscountInput(e.target.value.replace(/\D/g, ''))
+                        }
+                      />
                     </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(['CASH', 'TRANSFER', 'QRIS'] as PaymentMethod[]).map((m) => (
+
+                    {selectedCustomer && loyaltyCfg?.enabled && maxRedeemablePoints > 0 && (
+                      <Input
+                        label={`Tukar Poin Member (saldo: ${maxRedeemablePoints} poin)`}
+                        inputMode="numeric"
+                        placeholder="0"
+                        value={redeemPointsInput}
+                        onChange={(e) =>
+                          setRedeemPointsInput(e.target.value.replace(/\D/g, ''))
+                        }
+                        hint={`1 poin = ${formatRupiah(loyaltyCfg.point_value_rp)}`}
+                      />
+                    )}
+                  </div>
+
+                  {/* Summary & Payment */}
+                  <div className="border-t border-[var(--border)] pt-3 space-y-3">
+                    <div className="space-y-1 text-xs tabular-nums">
+                      {(cartDiscountNum > 0 || pointsDiscountRp > 0) && (
+                        <div className="flex items-center justify-between text-[var(--ink-muted)]">
+                          <span>Subtotal</span>
+                          <span>{formatRupiah(cartSubtotal)}</span>
+                        </div>
+                      )}
+                      {cartDiscountNum > 0 && (
+                        <div className="flex items-center justify-between text-[var(--success)]">
+                          <span>Diskon Nota</span>
+                          <span>-{formatRupiah(cartDiscountNum)}</span>
+                        </div>
+                      )}
+                      {pointsDiscountRp > 0 && (
+                        <div className="flex items-center justify-between text-[var(--success)]">
+                          <span>Tukar {redeemPointsNum} Poin</span>
+                          <span>-{formatRupiah(pointsDiscountRp)}</span>
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between text-lg font-extrabold text-[var(--ink)] pt-1">
+                        <span>Total Bayar</span>
+                        <span className="text-[var(--brand)]">{formatRupiah(cartTotal)}</span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {(['CASH', 'QRIS', 'TRANSFER', 'DEBT'] as PaymentMethod[]).map((m) => (
                         <Button
                           key={m}
                           size="md"
+                          className="min-h-11"
+                          disabled={m === 'DEBT' && !selectedCustomerId}
                           variant={payMethod === m ? 'primary' : 'outline'}
                           onClick={() => setPayMethod(m)}
                         >
-                          {m === 'CASH' ? 'Tunai' : m}
+                          {m === 'CASH'
+                            ? 'Tunai'
+                            : m === 'DEBT'
+                              ? 'Kasbon'
+                              : m}
                         </Button>
                       ))}
                     </div>
+
+                    {payMethod === 'QRIS' && activeStore?.receipt_qr_text?.trim() && (
+                      <Button
+                        variant="secondary"
+                        size="md"
+                        className="w-full min-h-11"
+                        leftIcon={<QrCode className="h-4 w-4" aria-hidden="true" />}
+                        onClick={() => setQrisModalOpen(true)}
+                      >
+                        Tampilkan QRIS Toko di Layar HP
+                      </Button>
+                    )}
+
                     {payMethod === 'CASH' && (
                       <div className="space-y-2">
                         <Input
@@ -1420,35 +2065,258 @@ export default function MobileCompanionPage() {
                         </div>
                         {cashNum > 0 && (
                           <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                            Kembalian: <strong className="text-[var(--success)]">{formatRupiah(changeAmount)}</strong>
+                            Kembalian:{' '}
+                            <strong className="text-[var(--success)]">
+                              {formatRupiah(changeAmount)}
+                            </strong>
                           </p>
                         )}
                       </div>
                     )}
-                    <Button
-                      variant="success"
-                      size="lg"
-                      className="w-full min-h-12"
-                      loading={checkingOut}
-                      leftIcon={<CheckCircle2 className="h-5 w-5" />}
-                      onClick={() => void handleMobileCheckout()}
-                    >
-                      Bayar &amp; Selesaikan
-                    </Button>
+
+                    <div className="space-y-2 pt-1">
+                      <Button
+                        variant="outline"
+                        size="lg"
+                        className="w-full min-h-12"
+                        loading={holdingCart}
+                        disabled={checkingOut}
+                        leftIcon={<Send className="h-4.5 w-4.5" aria-hidden="true" />}
+                        onClick={() => void handleMobileHoldToDesktop()}
+                      >
+                        Kirim ke Kasir Utama (Parkir)
+                      </Button>
+                      <Button
+                        variant="success"
+                        size="lg"
+                        className="w-full min-h-12"
+                        loading={checkingOut}
+                        disabled={holdingCart}
+                        leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
+                        onClick={() => void handleMobileCheckout()}
+                      >
+                        Bayar Sekarang ({paymentMethodLabel(payMethod)})
+                      </Button>
+                    </div>
                   </div>
                 </>
               )}
             </Card>
           </div>
         )}
+
+        {/* MODE 5: RIWAYAT HARI INI, PARKIR & RINGKASAN OWNER */}
+        {mode === 'history' && canPos && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-extrabold text-[var(--ink)]">
+                Riwayat &amp; Pesanan Hari Ini
+              </h2>
+              <Button
+                variant="outline"
+                size="sm"
+                loading={historyLoading}
+                leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                onClick={() => void loadMobileHistory()}
+              >
+                Muat Ulang
+              </Button>
+            </div>
+
+            {isStaffOwnerOrManager && ownerSummary && (
+              <Card className="border-[var(--brand)]/35 bg-[var(--brand-soft)] space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[var(--brand)] flex items-center gap-1.5">
+                    <BarChart3 className="h-4 w-4" aria-hidden="true" />
+                    Ringkasan Toko Hari Ini
+                  </span>
+                  <Badge tone="brand">{roleLabel(mobileStaffUser?.role)}</Badge>
+                </div>
+                <div className="text-2xl font-extrabold text-[var(--ink)] tabular-nums">
+                  {formatRupiah(ownerSummary.revenue_total)}
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center text-xs tabular-nums">
+                  <div className="rounded-lg bg-[var(--surface)] p-2 border border-[var(--border)]">
+                    <div className="text-[10px] text-[var(--ink-muted)]">Nota</div>
+                    <div className="font-extrabold text-[var(--ink)]">
+                      {ownerSummary.transactions_count}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--surface)] p-2 border border-[var(--border)]">
+                    <div className="text-[10px] text-[var(--ink-muted)]">Stok Menipis</div>
+                    <div className="font-extrabold text-[var(--warning)]">
+                      {ownerSummary.low_stock_count}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[var(--surface)] p-2 border border-[var(--border)]">
+                    <div className="text-[10px] text-[var(--ink-muted)]">Parkir</div>
+                    <div className="font-extrabold text-[var(--brand)]">
+                      {ownerSummary.held_orders_count}
+                    </div>
+                  </div>
+                </div>
+              </Card>
+            )}
+
+            <Card padding="sm" className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-[var(--ink)]">
+                  Menunggu di Kasir Utama (Parkir)
+                </h3>
+                <Badge tone={heldList.length > 0 ? 'brand' : 'neutral'}>{heldList.length}</Badge>
+              </div>
+              {heldList.length === 0 ? (
+                <p className="text-xs text-[var(--ink-muted)] py-3 text-center">
+                  Tidak ada keranjang parkir saat ini.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[var(--border)] text-xs">
+                  {heldList.map((h) => (
+                    <li key={h.id} className="py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-[var(--ink)] truncate">
+                          {h.notes || h.customer_name || h.invoice_no}
+                        </p>
+                        <p className="text-[11px] text-[var(--ink-subtle)]">
+                          {h.user_name} · {formatTimeIndo(h.created_at)}
+                        </p>
+                      </div>
+                      <span className="font-extrabold text-[var(--brand)] tabular-nums shrink-0">
+                        {formatRupiah(h.grand_total)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Card>
+
+            <Card padding="sm" className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-[var(--ink)]">Transaksi Selesai Hari Ini</h3>
+                <Badge tone="neutral">{todaySales.length}</Badge>
+              </div>
+              {todaySales.length === 0 ? (
+                <p className="text-xs text-[var(--ink-muted)] py-4 text-center">
+                  Belum ada transaksi selesai hari ini.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[var(--border)]">
+                  {todaySales.map((s) => (
+                    <li key={s.id} className="py-3 space-y-2">
+                      <div className="flex items-start justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <p className="font-mono font-bold text-[var(--ink)]">{s.invoice_no}</p>
+                          <p className="text-[11px] text-[var(--ink-muted)]">
+                            {s.user_name} · {formatTimeIndo(s.created_at)}
+                          </p>
+                        </div>
+                        <span className="font-extrabold text-[var(--ink)] tabular-nums shrink-0">
+                          {formatRupiah(s.grand_total)}
+                        </span>
+                      </div>
+                      <div className="flex gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          leftIcon={<MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => void handleSendWhatsAppReceipt(s.id)}
+                        >
+                          Kirim WA
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={remotePrintingId === s.id}
+                          leftIcon={<Printer className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => void handleRemotePrintReceipt(s.id)}
+                        >
+                          Cetak Kasir
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Card>
+          </div>
+        )}
       </main>
+
+      {/* Staff PIN Dialog */}
+      <Dialog
+        open={pinDialogOpen}
+        onClose={() => setPinDialogOpen(false)}
+        title="Masuk / Ganti Petugas (PIN)"
+        description="Setiap petugas cukup ketuk PIN 4-6 digit agar nota & shift tercatat atas nama masing-masing."
+        size="sm"
+      >
+        <div className="space-y-4">
+          {mobileStaffUser && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 text-xs">
+              <div>
+                <div className="font-bold text-[var(--ink)]">{mobileStaffUser.full_name}</div>
+                <div className="text-[var(--ink-muted)]">{roleLabel(mobileStaffUser.role)} aktif</div>
+              </div>
+              <Button variant="outline" size="sm" onClick={() => void handleStaffLogout()}>
+                Keluar Staf
+              </Button>
+            </div>
+          )}
+          <PinPad
+            value={staffPinInput}
+            onChange={(val) => {
+              setStaffPinInput(val);
+              if (staffPinError) setStaffPinError(null);
+            }}
+            onSubmit={handleStaffPinSubmit}
+            disabled={staffPinBusy}
+            label="Ketuk PIN Petugas"
+            error={staffPinError ?? undefined}
+          />
+        </div>
+      </Dialog>
+
+      {/* Store QRIS Display Modal for Walk-around Shopper Payment */}
+      <Dialog
+        open={qrisModalOpen}
+        onClose={() => setQrisModalOpen(false)}
+        title="Tunjukkan QRIS ke Pembeli"
+        description={`Total tagihan: ${formatRupiah(cartTotal)}`}
+        size="sm"
+      >
+        <div className="flex flex-col items-center text-center space-y-4 py-2">
+          <div className="text-lg font-extrabold text-[var(--brand)] tabular-nums">
+            {formatRupiah(cartTotal)}
+          </div>
+          {qrisImgUrl ? (
+            <img
+              src={qrisImgUrl}
+              alt="QRIS Pembayaran Toko"
+              className="h-64 w-64 rounded-2xl border border-[var(--border)] bg-white p-3"
+            />
+          ) : (
+            <p className="text-xs text-[var(--ink-muted)]">
+              Kode QRIS belum diatur di Pengaturan &gt; Struk &amp; Printer (kolom Teks QR Struk).
+            </p>
+          )}
+          <p className="text-xs text-[var(--ink-muted)]">
+            {activeStore?.name || 'TokoLoka'}: minta pembeli scan lalu cek bukti bayar sebelum klik Bayar Sekarang.
+          </p>
+          <Button className="w-full min-h-11" onClick={() => setQrisModalOpen(false)}>
+            Tutup &amp; Lanjut Konfirmasi Bayar
+          </Button>
+        </div>
+      </Dialog>
 
       {/* Fixed Touch Bottom Navigation Bar */}
       <nav
         aria-label="Navigasi mode HP"
         className="fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom,0px))]"
       >
-        <div className="mx-auto grid max-w-lg grid-cols-4 gap-1">
+        <div
+          className="mx-auto grid max-w-lg gap-1"
+          style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
+        >
           {navItems.map((item) => {
             const active = mode === item.id;
             return (

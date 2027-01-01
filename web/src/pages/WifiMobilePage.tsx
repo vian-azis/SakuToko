@@ -31,6 +31,7 @@ import type {
   PairingCodeResponse,
   RealtimeEvent,
   UserRole,
+  WifiDiagnostics,
   WifiPermission,
   WifiServerStatus,
 } from '../types';
@@ -123,8 +124,10 @@ function buildPairingUrl(rawUrl: string, selectedIp: string, fallbackPort: numbe
 export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
   const addToast = useAppStore((s) => s.addToast);
   const wsConnected = useAppStore((s) => s.wsConnected);
+  const setApiPort = useAppStore((s) => s.setApiPort);
 
   const [status, setStatus] = useState<WifiServerStatus | null>(null);
+  const [diagnostics, setDiagnostics] = useState<WifiDiagnostics | null>(null);
   const [devices, setDevices] = useState<PairedDevice[]>([]);
   const [loading, setLoading] = useState(true);
   const [toggling, setToggling] = useState(false);
@@ -167,10 +170,18 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
 
   const loadData = useCallback(async () => {
     try {
-      const [st, devs] = await Promise.all([api.wifi.status(), api.wifi.listDevices()]);
+      const [st, devs, diag] = await Promise.all([
+        api.wifi.status(),
+        api.wifi.listDevices(),
+        api.wifi.diagnostics().catch(() => null),
+      ]);
       setStatus(st);
       setDevices(devs);
-      if (st.port) setPortInput(String(st.port));
+      if (diag) setDiagnostics(diag);
+      if (st.port) {
+        setPortInput(String(st.port));
+        setApiPort(st.port);
+      }
       if (st.lan_ips?.length) {
         setSelectedIp((prev) => prev || st.lan_ips[0]);
       }
@@ -370,8 +381,10 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
         }
         const next = await api.wifi.start(port);
         setStatus(next);
+        if (next.port) setApiPort(next.port);
         if (next.lan_ips?.length && !selectedIp) setSelectedIp(next.lan_ips[0]);
         void loadDisplayInfo();
+        api.wifi.diagnostics().then(setDiagnostics).catch(() => undefined);
         addToast({ title: 'Server WiFi Lokal aktif!', description: `Berjalan di port ${next.port}.`, tone: 'success' });
       }
     } catch (err) {
@@ -474,8 +487,8 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
             </h1>
             <p className="text-sm sm:text-base text-[var(--ink-muted)] leading-relaxed">
               Ubah HP Anda jadi <strong>Scanner Barcode Nirkabel</strong>, Alat <strong>Cek Stok</strong>,{' '}
-              <strong>Stock Opname</strong>, &amp; <strong>Kasir Mobile</strong> lewat WiFi Lokal —{' '}
-              <span className="font-semibold text-[var(--brand)]">Tanpa Internet &amp; Tanpa Install Aplikasi!</span>
+              <strong>Stock Opname</strong>, dan <strong>Kasir Keliling</strong> lewat WiFi Lokal:{' '}
+              <span className="font-semibold text-[var(--brand)]">Tanpa Internet &amp; Tanpa Install Aplikasi.</span>
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -581,6 +594,44 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
             <Shield className="h-3.5 w-3.5 text-[var(--brand)] shrink-0 mt-0.5" aria-hidden="true" />
             Keamanan berlapis: kode pairing 6 digit hanya berlaku 5 menit &amp; sekali pakai. Token HP disimpan ter-hash SHA-256.
           </p>
+
+          {diagnostics && (
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 space-y-2 text-xs">
+              <div className="font-bold text-[var(--ink)] flex items-center justify-between">
+                <span>Cek Kesiapan HP &amp; Firewall</span>
+                <Badge tone={diagnostics.server_running && !diagnostics.is_loopback_only ? 'success' : 'warning'}>
+                  {diagnostics.server_running && !diagnostics.is_loopback_only ? 'Siap Scan' : 'Perlu Cek'}
+                </Badge>
+              </div>
+              <ul className="space-y-1 text-[11px] text-[var(--ink-muted)]">
+                <li>
+                  • Server LAN: <strong className="text-[var(--ink)]">{diagnostics.server_running ? `Aktif (Port ${diagnostics.port})` : 'Mati'}</strong>
+                </li>
+                <li>
+                  • IP WiFi Utama: <strong className="font-mono text-[var(--ink)]">{diagnostics.primary_ip}</strong>
+                  {diagnostics.is_loopback_only && ' (pastikan PC terhubung ke WiFi toko)'}
+                </li>
+                <li>
+                  • Cetak dari HP ke Printer Kasir:{' '}
+                  <strong className="text-[var(--ink)]">
+                    {diagnostics.remote_print_available
+                      ? diagnostics.printer_name || 'Siap (atur nama printer di Pengaturan)'
+                      : 'Tersedia di aplikasi .exe Windows'}
+                  </strong>
+                </li>
+              </ul>
+              <div className="pt-1 flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  leftIcon={copiedKey === 'fw-diag' ? <Check className="h-3.5 w-3.5" /> : <Terminal className="h-3.5 w-3.5" />}
+                  onClick={() => void copyText('fw-diag', diagnostics.firewall_ps_command, 'Perintah firewall')}
+                >
+                  {copiedKey === 'fw-diag' ? 'Perintah Firewall Disalin' : 'Salin Izin Firewall Windows'}
+                </Button>
+              </div>
+            </div>
+          )}
         </Card>
 
         <Card className="xl:col-span-2">

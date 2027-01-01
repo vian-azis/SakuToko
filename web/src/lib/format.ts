@@ -245,6 +245,21 @@ export function parseCurrencyInput(raw: string): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+export function paymentMethodLabel(method: string | undefined): string {
+  switch ((method ?? '').toUpperCase()) {
+    case 'CASH':
+      return 'Tunai';
+    case 'QRIS':
+      return 'QRIS';
+    case 'TRANSFER':
+      return 'Transfer';
+    case 'DEBT':
+      return 'Kasbon';
+    default:
+      return method || '-';
+  }
+}
+
 export function roleLabel(role: string | undefined): string {
   switch ((role || '').toUpperCase()) {
     case 'OWNER':

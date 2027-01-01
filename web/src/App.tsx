@@ -2,13 +2,14 @@ import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { RefreshCw, WifiOff } from 'lucide-react';
 import { api, useRealtimeEvents } from './lib/api';
+import { playBeep } from './lib/format';
 import { useAppStore } from './lib/store';
 import { AppShell } from './components/layout/AppShell';
 import { BrandLogo, Button, Card, ErrorBoundary, Spinner, ToastViewport } from './components/ui';
 import { OnboardingPage } from './pages/OnboardingPage';
 import { LoginPage } from './pages/LoginPage';
 import { DashboardPage } from './pages/DashboardPage';
-import type { NavRoute, RealtimeEvent } from './types';
+import type { ColorThemeId, NavRoute, RealtimeEvent } from './types';
 
 const PosPage = React.lazy(() => import('./pages/PosPage'));
 const ProductsPage = React.lazy(() => import('./pages/ProductsPage'));
@@ -76,7 +77,10 @@ export function App() {
   const setActiveShift = useAppStore((s) => s.setActiveShift);
   const clearSession = useAppStore((s) => s.clearSession);
   const setTheme = useAppStore((s) => s.setTheme);
+  const setColorTheme = useAppStore((s) => s.setColorTheme);
   const syncSystemTheme = useAppStore((s) => s.syncSystemTheme);
+  const setApiPort = useAppStore((s) => s.setApiPort);
+  const setStartupNotice = useAppStore((s) => s.setStartupNotice);
   const addToast = useAppStore((s) => s.addToast);
 
   const [displayMode, setDisplayMode] = useState<boolean>(() => detectDisplayMode());
@@ -114,6 +118,11 @@ export function App() {
       if (e.key === 'tokoloka-theme') {
         const val = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'system';
         setTheme(val);
+      } else if (e.key === 'tokoloka-color-theme' && e.newValue) {
+        const valid: ColorThemeId[] = ['sage', 'rose', 'ocean', 'clay', 'plum'];
+        if (valid.includes(e.newValue as ColorThemeId)) {
+          setColorTheme(e.newValue as ColorThemeId);
+        }
       }
     };
     window.addEventListener('storage', onStorage);
@@ -121,7 +130,23 @@ export function App() {
       mq?.removeEventListener?.('change', onMedia);
       window.removeEventListener('storage', onStorage);
     };
-  }, [setTheme, syncSystemTheme]);
+  }, [setTheme, setColorTheme, syncSystemTheme]);
+
+  // Sync dynamic backend port & any DB auto-recovery notice on startup (critical for Tauri auto-port fallback)
+  useEffect(() => {
+    let active = true;
+    api
+      .health()
+      .then((h) => {
+        if (!active) return;
+        if (typeof h.port === 'number' && h.port > 0) setApiPort(h.port);
+        if (h.startup_notice) setStartupNotice(h.startup_notice);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [setApiPort, setStartupNotice]);
 
   const standaloneMode = mobileMode || displayMode;
   const [verifiedToken, setVerifiedToken] = useState<string | null>(null);
@@ -147,15 +172,15 @@ export function App() {
   const sessionVerified = Boolean(token && verifiedToken === token);
   const isOwnerOrManager = user?.role === 'OWNER' || user?.role === 'MANAGER';
 
-  // Clear stale session tokens immediately if onboarding has not completed (e.g. fresh/reset DB)
+  // Clear stale session tokens on boot if onboarding has not completed (skip if token was just issued & verified by onboarding)
   useEffect(() => {
     if (standaloneMode || !onboardingData || onboardingCompleted) return;
-    if (token || user) {
+    if ((token || user) && (!token || verifiedToken !== token)) {
       setVerifiedToken(null);
       setSessionVerifyError(null);
       clearSession();
     }
-  }, [standaloneMode, onboardingData, onboardingCompleted, token, user, clearSession]);
+  }, [standaloneMode, onboardingData, onboardingCompleted, token, user, verifiedToken, clearSession]);
 
   // Verify existing session once after onboarding is confirmed complete
   useEffect(() => {
@@ -211,6 +236,19 @@ export function App() {
     refetchInterval: 15_000,
   });
 
+  const heldOrdersQuery = useQuery({
+    queryKey: ['held-sales'],
+    queryFn: () => api.sales.listHolds(),
+    enabled: canFetchProtected,
+    refetchInterval: 20_000,
+  });
+
+  useEffect(() => {
+    if (wifiQuery.data?.port && wifiQuery.data.port > 0) {
+      setApiPort(wifiQuery.data.port);
+    }
+  }, [wifiQuery.data?.port, setApiPort]);
+
   useEffect(() => {
     if (storeQuery.data) setStore(storeQuery.data);
   }, [storeQuery.data, setStore]);
@@ -239,6 +277,25 @@ export function App() {
           queryClient.invalidateQueries({ queryKey: ['sales'] });
           queryClient.invalidateQueries({ queryKey: ['products'] });
           queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+          queryClient.invalidateQueries({ queryKey: ['held-sales'] });
+          break;
+        case 'held_sales_updated':
+          queryClient.invalidateQueries({ queryKey: ['held-sales'] });
+          queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+          if (ev.action === 'created' && ev.device_id) {
+            playBeep('scan');
+            addToast({
+              title: `Pesanan baru dari HP (${ev.user_name || 'Petugas'})`,
+              description: ev.notes
+                ? `${ev.notes} siap diambil di Kasir POS.`
+                : 'Keranjang siap dilanjutkan di menu Kasir POS.',
+              tone: 'info',
+              durationMs: 6000,
+            });
+          }
+          break;
+        case 'mobile_staff_switched':
+          queryClient.invalidateQueries({ queryKey: ['wifi-devices'] });
           break;
         case 'stock_updated':
           queryClient.invalidateQueries({ queryKey: ['products'] });
@@ -369,6 +426,11 @@ export function App() {
           onComplete={(nextRoute) => {
             const freshToken = useAppStore.getState().token;
             if (freshToken) setVerifiedToken(freshToken);
+            queryClient.setQueryData(['onboarding-status'], (prev: unknown) =>
+              prev && typeof prev === 'object'
+                ? { ...(prev as Record<string, unknown>), initialized: true, has_users: true, onboarding_completed: true }
+                : prev,
+            );
             onboardingQuery.refetch();
             navigate(nextRoute);
           }}
@@ -473,6 +535,7 @@ export function App() {
         onNavigate={navigate}
         onLockOrLogout={handleLockOrLogout}
         wifiStatus={wifiQuery.data ?? null}
+        heldOrdersCount={heldOrdersQuery.data?.length ?? 0}
       >
         <ErrorBoundary>
           <Suspense

@@ -37,6 +37,15 @@ pub struct ResolvedDataDir {
     pub portable_mode: bool,
 }
 
+/// Hasil pembukaan database secara tangguh (auto-fallback & auto-recovery).
+#[derive(Clone)]
+pub struct DatabaseOpenOutcome {
+    pub db: Database,
+    pub notice: Option<String>,
+    pub recovered_from_backup: bool,
+    pub fallback_dir_used: bool,
+}
+
 /// Menentukan folder data secara otomatis:
 /// 1. Override env `TOKOLOKA_DATA_DIR` (berguna untuk Linux/CI/pengujian).
 /// 2. Mode Portable jika terdapat berkas `portable.flag` di samping binary `.exe`.
@@ -116,6 +125,165 @@ impl Database {
     pub fn open_default() -> AppResult<Self> {
         let resolved = resolve_data_dir()?;
         Self::open_internal(&resolved.path, resolved.portable_mode)
+    }
+
+    /// Membuka database secara tangguh agar aplikasi desktop selalu dapat dibuka:
+    /// 1. Jika folder target read-only / tidak dapat ditulis (mis. flashdisk terkunci / Program Files),
+    ///    otomatis fallback ke folder lokal pengguna (%LOCALAPPDATA%\TokoLoka atau temp).
+    /// 2. Jika berkas SQLite korup akibat mati lampu, karantina berkas lama (.corrupt.<ts>),
+    ///    coba pulihkan otomatis dari backup terverifikasi terbaru, atau buat DB baru yang bersih.
+    pub fn open_resilient() -> AppResult<DatabaseOpenOutcome> {
+        let resolved = resolve_data_dir()?;
+        Self::open_resilient_at(&resolved.path, resolved.portable_mode)
+    }
+
+    pub fn open_resilient_at(
+        preferred_dir: &Path,
+        preferred_portable: bool,
+    ) -> AppResult<DatabaseOpenOutcome> {
+        let mut dir = preferred_dir.to_path_buf();
+        let mut portable_mode = preferred_portable;
+        let mut fallback_dir_used = false;
+        let mut notices: Vec<String> = Vec::new();
+
+        if let Err(dir_err) = probe_writable_dir(&dir) {
+            let fallback = resolve_fallback_data_dir();
+            if probe_writable_dir(&fallback).is_ok() {
+                notices.push(format!(
+                    "Folder data utama ({}) tidak dapat ditulis ({}). Data dialihkan sementara ke {}.",
+                    dir.display(),
+                    dir_err,
+                    fallback.display()
+                ));
+                dir = fallback;
+                portable_mode = false;
+                fallback_dir_used = true;
+            }
+        }
+
+        match Self::open_internal(&dir, portable_mode) {
+            Ok(db) => {
+                // Verifikasi cepat struktur dasar bila berkas sudah ada
+                if let Err(err) = db.quick_check() {
+                    if is_sqlite_corruption_error(&err) {
+                        drop(db);
+                        return Self::recover_corrupt_db(
+                            &dir,
+                            portable_mode,
+                            fallback_dir_used,
+                            notices,
+                        );
+                    }
+                }
+                Ok(DatabaseOpenOutcome {
+                    db,
+                    notice: if notices.is_empty() {
+                        None
+                    } else {
+                        Some(notices.join(" "))
+                    },
+                    recovered_from_backup: false,
+                    fallback_dir_used,
+                })
+            }
+            Err(err) if is_sqlite_corruption_error(&err) => {
+                Self::recover_corrupt_db(&dir, portable_mode, fallback_dir_used, notices)
+            }
+            Err(err) => {
+                // Upaya terakhir jika folder awal bermasalah saat membuka SQLite (mis. file lock/izin)
+                if !fallback_dir_used {
+                    let fallback = resolve_fallback_data_dir();
+                    if probe_writable_dir(&fallback).is_ok() {
+                        if let Ok(db) = Self::open_internal(&fallback, false) {
+                            notices.push(format!(
+                                "Folder data sebelumnya tidak bisa diakses ({err}). Aplikasi tetap dibuka menggunakan folder cadangan {}.",
+                                fallback.display()
+                            ));
+                            return Ok(DatabaseOpenOutcome {
+                                db,
+                                notice: Some(notices.join(" ")),
+                                recovered_from_backup: false,
+                                fallback_dir_used: true,
+                            });
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn recover_corrupt_db(
+        dir: &Path,
+        portable_mode: bool,
+        fallback_dir_used: bool,
+        mut notices: Vec<String>,
+    ) -> AppResult<DatabaseOpenOutcome> {
+        let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let db_path = dir.join("tokoloka.db");
+        let quarantine_name = format!("tokoloka.db.corrupt.{stamp}");
+        if db_path.exists() {
+            let _ = fs::rename(&db_path, dir.join(&quarantine_name));
+        }
+        for suffix in ["-wal", "-shm"] {
+            let side = dir.join(format!("tokoloka.db{suffix}"));
+            if side.exists() {
+                let _ = fs::rename(
+                    &side,
+                    dir.join(format!("tokoloka.db{suffix}.corrupt.{stamp}")),
+                );
+            }
+        }
+
+        // Coba pulihkan otomatis dari backup terverifikasi terbaru di folder backups/
+        let mut restored_name: Option<String> = None;
+        if let Ok(backups) = crate::backup::list_backups(dir) {
+            for info in backups {
+                let zip_path = PathBuf::from(&info.file_path);
+                if crate::backup::verify_backup(&zip_path).is_ok()
+                    && extract_db_from_backup_zip(&zip_path, &db_path).is_ok()
+                {
+                    restored_name = Some(info.file_name);
+                    break;
+                }
+            }
+        }
+
+        let db = Self::open_internal(dir, portable_mode)?;
+        if let Some(backup_file) = restored_name {
+            notices.push(format!(
+                "Database sebelumnya mengalami kerusakan sehingga diamankan sebagai {quarantine_name} dan dipulihkan otomatis dari backup {backup_file}."
+            ));
+            Ok(DatabaseOpenOutcome {
+                db,
+                notice: Some(notices.join(" ")),
+                recovered_from_backup: true,
+                fallback_dir_used,
+            })
+        } else {
+            notices.push(format!(
+                "Database sebelumnya rusak dan diamankan sebagai {quarantine_name}. Database baru yang bersih telah disiapkan; Anda dapat memulihkan arsip backup dari menu Pengaturan."
+            ));
+            Ok(DatabaseOpenOutcome {
+                db,
+                notice: Some(notices.join(" ")),
+                recovered_from_backup: false,
+                fallback_dir_used,
+            })
+        }
+    }
+
+    pub fn quick_check(&self) -> AppResult<String> {
+        self.with_conn(|conn| {
+            let result: String = conn.query_row("PRAGMA quick_check(1);", [], |row| row.get(0))?;
+            if result.eq_ignore_ascii_case("ok") {
+                Ok(result)
+            } else {
+                Err(AppError::Database(format!(
+                    "database disk image is malformed: {result}"
+                )))
+            }
+        })
     }
 
     pub fn open_at_dir(data_dir: impl AsRef<Path>) -> AppResult<Self> {
@@ -601,4 +769,68 @@ fn dir_stats(root: &Path) -> (usize, u64) {
         }
     }
     (files, bytes)
+}
+
+fn probe_writable_dir(dir: &Path) -> AppResult<()> {
+    fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".tokoloka_write_probe_{}", Uuid::new_v4()));
+    fs::write(&probe, b"ok")?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn resolve_fallback_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local_app).join("TokoLoka-Recovery");
+        }
+    }
+    std::env::temp_dir().join("TokoLoka-Recovery")
+}
+
+fn is_sqlite_corruption_error(err: &AppError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("malformed")
+        || msg.contains("not a database")
+        || msg.contains("corrupt")
+        || msg.contains("sqlite_notadb")
+        || msg.contains("sqlite_corrupt")
+}
+
+fn extract_db_from_backup_zip(zip_path: &Path, target_db: &Path) -> AppResult<()> {
+    let file = fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| AppError::Io(format!("Gagal membaca arsip backup: {e}")))?;
+    let mut entry = archive
+        .by_name("tokoloka.db")
+        .map_err(|e| AppError::Io(format!("Berkas tokoloka.db tidak ada di backup: {e}")))?;
+    let mut out = fs::File::create(target_db)?;
+    std::io::copy(&mut entry, &mut out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod resilience_tests {
+    use super::*;
+
+    #[test]
+    fn open_resilient_quarantines_corrupt_db_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("tokoloka-corrupt-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("tokoloka.db");
+        fs::write(&db_file, b"NOT_A_VALID_SQLITE_FILE_CORRUPTED_BYTES").unwrap();
+
+        let outcome = Database::open_resilient_at(&dir, false).expect("harus tetap terbuka");
+        assert!(outcome.notice.is_some());
+        assert_eq!(outcome.db.schema_version().unwrap(), 4);
+
+        let has_quarantine = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(has_quarantine);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

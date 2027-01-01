@@ -96,6 +96,8 @@ impl PairAttemptTracker {
     }
 }
 
+pub type RemotePrintHook = Arc<dyn Fn(&str, &str, &[u8]) -> Result<Value, String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
@@ -105,6 +107,8 @@ pub struct AppState {
     pub revoked_tx: broadcast::Sender<String>,
     pub connected_ws: Arc<AtomicUsize>,
     pub runtime: Arc<RwLock<ServerRuntimeInfo>>,
+    pub startup_notice: Arc<RwLock<Option<String>>>,
+    remote_print_hook: Arc<RwLock<Option<RemotePrintHook>>>,
     hmac_secret: Arc<Vec<u8>>,
     pair_attempts: Arc<Mutex<PairAttemptTracker>>,
 }
@@ -131,13 +135,49 @@ impl AppState {
                 host,
                 port,
             })),
+            startup_notice: Arc::new(RwLock::new(None)),
+            remote_print_hook: Arc::new(RwLock::new(None)),
             hmac_secret: Arc::new(hmac_secret),
             pair_attempts: Arc::new(Mutex::new(PairAttemptTracker::default())),
         })
     }
 
+    pub fn set_startup_notice(&self, notice: Option<String>) {
+        *self.startup_notice.write() = notice;
+    }
+
+    pub fn get_startup_notice(&self) -> Option<String> {
+        self.startup_notice.read().clone()
+    }
+
+    pub fn set_remote_print_hook(&self, hook: RemotePrintHook) {
+        *self.remote_print_hook.write() = Some(hook);
+    }
+
+    pub fn has_remote_print_hook(&self) -> bool {
+        self.remote_print_hook.read().is_some()
+    }
+
+    pub fn invoke_remote_print(
+        &self,
+        printer_name: &str,
+        doc_name: &str,
+        data: &[u8],
+    ) -> Option<Result<Value, String>> {
+        let hook = self.remote_print_hook.read().clone()?;
+        Some(hook(printer_name, doc_name, data))
+    }
+
     pub fn create_session(&self, context: AuthContext) -> String {
-        let token = generate_bearer_token("ses");
+        self.create_session_with_prefix("ses", context)
+    }
+
+    pub fn create_mobile_staff_session(&self, context: AuthContext) -> String {
+        self.create_session_with_prefix("mbs", context)
+    }
+
+    fn create_session_with_prefix(&self, prefix: &str, context: AuthContext) -> String {
+        let token = generate_bearer_token(prefix);
         let hash = sha256_hex(&token);
         let entry = SessionEntry {
             context,
@@ -201,6 +241,11 @@ impl AppState {
     }
 
     pub fn notify_device_revoked(&self, device_id: &str) {
+        // Putuskan langsung seluruh sesi petugas PIN yang menempel pada perangkat ini.
+        {
+            let mut sessions = self.sessions.write();
+            sessions.retain(|_, entry| entry.context.device_id.as_deref() != Some(device_id));
+        }
         let _ = self.revoked_tx.send(device_id.to_string());
         self.broadcast_event("device_revoked", json!({ "device_id": device_id }));
     }
@@ -297,55 +342,116 @@ pub fn sanitize_permissions(perms: &[String]) -> Vec<String> {
     out
 }
 
-/// Deteksi semua alamat IPv4 LAN lokal secara reliable (lintas Windows & Linux).
+/// Deteksi semua alamat IPv4 LAN lokal secara cerdas (memprioritaskan WiFi/Ethernet asli
+/// dan menurunkan skor adapter virtual seperti VirtualBox, VMware, WSL, Hyper-V, Docker, VPN).
 pub fn detect_lan_ips() -> Vec<String> {
-    let mut ips: Vec<String> = Vec::new();
+    let default_route_ip = probe_default_route_ipv4();
+    let mut candidates: Vec<(i32, String)> = Vec::new();
 
     if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
-        for (_name, ip) in interfaces {
+        for (name, ip) in interfaces {
             if let IpAddr::V4(v4) = ip {
                 if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
-                    let s = v4.to_string();
-                    if !ips.contains(&s) {
-                        ips.push(s);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback menggunakan UDP socket trick (tidak mengirim paket ke internet).
-    if ips.is_empty() {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect("192.168.1.1:80").is_ok() || sock.connect("8.8.8.8:80").is_ok() {
-                if let Ok(addr) = sock.local_addr() {
-                    if let IpAddr::V4(v4) = addr.ip() {
-                        if !v4.is_loopback() && !v4.is_unspecified() {
-                            ips.push(v4.to_string());
+                    let ip_str = v4.to_string();
+                    let score = score_lan_interface(&name, &ip_str, default_route_ip.as_deref());
+                    if let Some(existing) = candidates.iter_mut().find(|(_, s)| s == &ip_str) {
+                        if score < existing.0 {
+                            existing.0 = score;
                         }
+                    } else {
+                        candidates.push((score, ip_str));
                     }
                 }
             }
         }
     }
 
-    // Prioritaskan IP privat RFC 1918 (192.168.x.x, 10.x.x.x, 172.16-31.x.x).
-    ips.sort_by_key(|ip| {
-        if ip.starts_with("192.168.") {
-            0
-        } else if ip.starts_with("10.") {
-            1
-        } else if ip.starts_with("172.") {
-            2
-        } else {
-            3
+    if let Some(ref primary) = default_route_ip {
+        if !candidates.iter().any(|(_, s)| s == primary) {
+            candidates.push((0, primary.clone()));
         }
-    });
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut ips: Vec<String> = candidates.into_iter().map(|(_, ip)| ip).collect();
 
     if ips.is_empty() {
         ips.push("127.0.0.1".to_string());
     }
     ips
+}
+
+fn probe_default_route_ipv4() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    for target in ["192.168.1.1:80", "1.1.1.1:80", "8.8.8.8:80"] {
+        if sock.connect(target).is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if let IpAddr::V4(v4) = addr.ip() {
+                    if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
+                        return Some(v4.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn score_lan_interface(name: &str, ip: &str, default_route_ip: Option<&str>) -> i32 {
+    let lower = name.to_ascii_lowercase();
+    let is_virtual = [
+        "vethernet",
+        "virtualbox",
+        "vbox",
+        "vmware",
+        "vmnet",
+        "docker",
+        "wsl",
+        "hyper-v",
+        "tailscale",
+        "zerotier",
+        "hamachi",
+        "loopback",
+        "npcap",
+        "bridge",
+        "utun",
+        "wg",
+        "tun",
+        "tap",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+        || ip.starts_with("192.168.56.")
+        || ip.starts_with("169.254.")
+        || ip.starts_with("100.");
+
+    let mut score = if is_virtual { 120 } else { 0 };
+
+    if default_route_ip == Some(ip) {
+        score -= 40;
+    }
+
+    if lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wlan")
+        || lower.contains("wireless")
+    {
+        score -= 10;
+    } else if lower.contains("ethernet") || lower.starts_with("eth") || lower.starts_with("en") {
+        score -= 5;
+    }
+
+    if ip.starts_with("192.168.") {
+        score += 0;
+    } else if ip.starts_with("10.") {
+        score += 10;
+    } else if ip.starts_with("172.") {
+        score += 20;
+    } else {
+        score += 40;
+    }
+
+    score
 }
 
 pub fn render_qr_svg(content: &str) -> AppResult<String> {

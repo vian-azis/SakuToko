@@ -6,8 +6,9 @@ use rusqlite::{params, OptionalExtension};
 use crate::db::{today_ymd, Database};
 use crate::error::AppResult;
 use crate::models::{
-    CategoryAmountRow, DailyRevenuePoint, DashboardSummary, DebtSummaryReport, DueDebtRow,
-    ExpiryAlertRow, InventoryValuationReport, LowStockAlertRow, ProfitLossReport,
+    CashierPerformanceRow, CategoryAmountRow, DailyRevenuePoint, DashboardSummary,
+    DebtSummaryReport, DueDebtRow, ExpiryAlertRow, HeldOrderBrief, HourlySalesPoint,
+    InventoryValuationReport, LowStockAlertRow, PaymentMethodSummary, ProfitLossReport,
     ReorderSuggestionItem, ReportFilter, Sale, SalesSummaryReport, SlowMovingRow,
     SupplierReorderGroup, TopProductRow,
 };
@@ -312,6 +313,130 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             due_debts.push(r?);
         }
 
+        // Previous period comparison (only computes delta % when previous period has real revenue)
+        let (prev_revenue_total, prev_transactions_count, revenue_change_pct) = {
+            let parsed_from = NaiveDate::parse_from_str(&period_from, "%Y-%m-%d").ok();
+            let parsed_to = NaiveDate::parse_from_str(&period_to, "%Y-%m-%d").ok();
+            if let (Some(pf), Some(pt)) = (parsed_from, parsed_to) {
+                let span_days = (pt - pf).num_days().max(0) + 1;
+                let prev_to = (pf - Duration::days(1)).format("%Y-%m-%d").to_string();
+                let prev_from = (pf - Duration::days(span_days))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                let (prev_rev, prev_cnt): (i64, i64) = conn.query_row(
+                    "SELECT CAST(COALESCE(SUM(grand_total - returned_amount), 0) AS INTEGER),
+                            COUNT(*)
+                     FROM sales
+                     WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+                       AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2",
+                    params![prev_from, prev_to],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let pct = if prev_rev > 0 {
+                    Some((((revenue_total - prev_rev) as f64 / prev_rev as f64) * 1000.0).round() / 10.0)
+                } else {
+                    None
+                };
+                (prev_rev, prev_cnt, pct)
+            } else {
+                (0, 0, None)
+            }
+        };
+
+        // Payment method breakdown for period (real recorded payments)
+        let mut pm_stmt = conn.prepare(
+            "SELECT sp.method,
+                    CAST(COALESCE(SUM(sp.amount), 0) AS INTEGER) AS total_amt,
+                    COUNT(DISTINCT sp.sale_id) AS tx_cnt
+             FROM sale_payments sp
+             JOIN sales s ON s.id = sp.sale_id
+             WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+               AND substr(s.created_at, 1, 10) BETWEEN ?1 AND ?2
+             GROUP BY sp.method
+             ORDER BY total_amt DESC",
+        )?;
+        let payment_breakdown = pm_stmt
+            .query_map(params![period_from, period_to], |r| {
+                Ok(PaymentMethodSummary {
+                    method: r.get(0)?,
+                    amount: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        // Cashier & mobile staff performance for period
+        let mut cp_stmt = conn.prepare(
+            "SELECT user_id,
+                    user_name,
+                    COUNT(*) AS tx_cnt,
+                    CAST(COALESCE(SUM(grand_total - returned_amount), 0) AS INTEGER) AS rev
+             FROM sales
+             WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+             GROUP BY user_id, user_name
+             ORDER BY rev DESC
+             LIMIT 12",
+        )?;
+        let cashier_performance = cp_stmt
+            .query_map(params![period_from, period_to], |r| {
+                let tx_cnt: i64 = r.get(2)?;
+                let rev: i64 = r.get(3)?;
+                Ok(CashierPerformanceRow {
+                    user_id: r.get(0)?,
+                    user_name: r.get(1)?,
+                    transactions: tx_cnt,
+                    revenue: rev,
+                    avg_basket: if tx_cnt > 0 { rev / tx_cnt } else { 0 },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        // Hourly peak-sales distribution (local timestamp hour from created_at YYYY-MM-DDTHH:MM:SS)
+        let mut hr_stmt = conn.prepare(
+            "SELECT CAST(substr(created_at, 12, 2) AS INTEGER) AS hr,
+                    COUNT(*) AS tx_cnt,
+                    CAST(COALESCE(SUM(grand_total - returned_amount), 0) AS INTEGER) AS rev
+             FROM sales
+             WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND length(created_at) >= 13
+             GROUP BY hr
+             ORDER BY hr ASC",
+        )?;
+        let hourly_distribution = hr_stmt
+            .query_map(params![period_from, period_to], |r| {
+                Ok(HourlySalesPoint {
+                    hour: r.get(0)?,
+                    transactions: r.get(1)?,
+                    revenue: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        // Recent held / parked orders (including carts sent from Mobile Staff phones)
+        let mut ho_stmt = conn.prepare(
+            "SELECT id, invoice_no, customer_name, user_name,
+                    CAST(grand_total AS INTEGER), notes, created_at
+             FROM sales
+             WHERE status = 'HOLD'
+             ORDER BY created_at DESC
+             LIMIT 10",
+        )?;
+        let recent_held_orders = ho_stmt
+            .query_map([], |r| {
+                Ok(HeldOrderBrief {
+                    id: r.get(0)?,
+                    invoice_no: r.get(1)?,
+                    customer_name: r.get(2)?,
+                    user_name: r.get(3)?,
+                    grand_total: r.get(4)?,
+                    notes: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
         Ok(DashboardSummary {
             period_from,
             period_to,
@@ -333,6 +458,13 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             low_stock_alerts,
             expiry_alerts,
             due_debts,
+            prev_revenue_total,
+            prev_transactions_count,
+            revenue_change_pct,
+            payment_breakdown,
+            cashier_performance,
+            hourly_distribution,
+            recent_held_orders,
         })
     })
 }

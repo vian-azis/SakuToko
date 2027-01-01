@@ -870,6 +870,38 @@ export interface DueDebtRow {
   overdue: boolean;
 }
 
+export type ColorThemeId = 'sage' | 'rose' | 'ocean' | 'clay' | 'plum';
+
+export interface PaymentMethodSummary {
+  method: string;
+  amount: number;
+  count: number;
+}
+
+export interface CashierPerformanceRow {
+  user_id: string;
+  user_name: string;
+  transactions: number;
+  revenue: number;
+  avg_basket: number;
+}
+
+export interface HourlySalesPoint {
+  hour: number;
+  transactions: number;
+  revenue: number;
+}
+
+export interface HeldOrderBrief {
+  id: string;
+  invoice_no: string;
+  customer_name: string;
+  user_name: string;
+  grand_total: number;
+  notes: string;
+  created_at: string;
+}
+
 export interface DashboardSummary {
   period_from: string;
   period_to: string;
@@ -891,6 +923,13 @@ export interface DashboardSummary {
   low_stock_alerts: LowStockAlertRow[];
   expiry_alerts: ExpiryAlertRow[];
   due_debts: DueDebtRow[];
+  prev_revenue_total?: number;
+  prev_transactions_count?: number;
+  revenue_change_pct?: number | null;
+  payment_breakdown?: PaymentMethodSummary[];
+  cashier_performance?: CashierPerformanceRow[];
+  hourly_distribution?: HourlySalesPoint[];
+  recent_held_orders?: HeldOrderBrief[];
 }
 
 export interface CategoryAmountRow {
@@ -1204,11 +1243,44 @@ export interface RawPrinterActionResult {
   blob?: Blob;
 }
 
+export interface WifiDiagnostics {
+  server_running: boolean;
+  host: string;
+  port: number;
+  primary_ip: string;
+  lan_ips: string[];
+  url: string;
+  web_dist_ready: boolean;
+  connected_ws_clients: number;
+  active_devices: number;
+  remote_print_available: boolean;
+  printer_name: string;
+  startup_notice: string | null;
+  firewall_ps_command: string;
+  is_loopback_only: boolean;
+}
+
+export interface MobileStaffPinResponse {
+  token: string;
+  user: User;
+  device_id: string;
+  permissions: string[];
+}
+
+export interface RemotePrintResult {
+  sent: boolean;
+  bytes_written: number;
+  printer_name: string;
+  message: string;
+}
+
 export interface RealtimeEvent {
   event:
     | 'barcode_scanned'
     | 'sale_created'
     | 'stock_updated'
+    | 'held_sales_updated'
+    | 'mobile_staff_switched'
     | 'opname_submitted'
     | 'device_paired'
     | 'device_revoked'
@@ -1218,6 +1290,11 @@ export interface RealtimeEvent {
   barcode?: string;
   device_name?: string;
   device_id?: string;
+  user_name?: string;
+  customer_name?: string;
+  grand_total?: number;
+  notes?: string;
+  action?: string;
   mode?: string;
   sale_id?: string;
   invoice_no?: string;

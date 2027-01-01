@@ -622,6 +622,10 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   // Live WiFi Phone Barcode Scanner listener
   const handleRealtime = useCallback(
     (ev: RealtimeEvent) => {
+      if (ev.event === 'held_sales_updated') {
+        void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
+        return;
+      }
       if (ev.event === 'barcode_scanned' && ev.barcode) {
         if (ev.mode === 'opname' || ev.mode === 'lookup') return;
         const deviceLabel = ev.device_name ? `HP ${ev.device_name}` : 'HP WiFi';
@@ -634,7 +638,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         }
       }
     },
-    [addDetailToCart, lookupAndAddBarcode],
+    [addDetailToCart, lookupAndAddBarcode, queryClient],
   );
   useRealtimeEvents(handleRealtime, { enabled: true });
 

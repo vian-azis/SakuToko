@@ -64,7 +64,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
       setSession(res.token ?? 'tauri-local', res.user, true);
       setPin('');
       addToast({
-        title: `Shift siap — Halo, ${res.user.full_name}`,
+        title: `Shift siap, halo ${res.user.full_name}`,
         tone: 'success',
         durationMs: 2800,
       });
@@ -79,46 +79,36 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
 
   return (
     <div className="min-h-dvh bg-[var(--bg)] grid lg:grid-cols-12">
-      {/* Left showcase column */}
-      <div className="hidden lg:flex lg:col-span-5 xl:col-span-6 relative overflow-hidden bg-gradient-to-br from-[#0f766e] via-[#115e59] to-[#042f2e] text-white p-10 xl:p-14 flex-col justify-between">
-        <div
-          className="pointer-events-none absolute -top-24 -right-24 h-80 w-80 rounded-full bg-[#2dd4bf]/15 blur-3xl"
-          aria-hidden="true"
-        />
-        <div
-          className="pointer-events-none absolute -bottom-32 -left-20 h-96 w-96 rounded-full bg-[#14b8a6]/20 blur-3xl"
-          aria-hidden="true"
-        />
-
+      {/* Left showcase column (adapts cleanly to active soft color theme, zero hardcoded gradients) */}
+      <div className="hidden lg:flex lg:col-span-5 xl:col-span-6 relative overflow-hidden bg-[var(--brand)] text-[var(--brand-ink)] p-10 xl:p-14 flex-col justify-between">
         <div className="relative z-10 flex items-center gap-3">
           <BrandLogo size={42} />
           <div>
             <div className="text-xl font-extrabold tracking-tight">TokoLoka</div>
-            <div className="text-xs text-teal-100/80">Kasir POS & Manajemen Toko Offline</div>
+            <div className="text-xs opacity-85">Kasir POS &amp; Manajemen Toko Offline</div>
           </div>
         </div>
 
         <div className="relative z-10 max-w-lg space-y-6">
           <h2 className="text-3xl xl:text-4xl font-extrabold leading-tight tracking-tight">
-            Kasir cepat, stok akurat, <span className="text-teal-300">100% milik Anda</span> di
-            komputer lokal.
+            Kasir cepat, stok akurat, 100% tersimpan aman di komputer lokal Anda.
           </h2>
-          <p className="text-sm xl:text-base text-teal-50/85 leading-relaxed">
+          <p className="text-sm xl:text-base opacity-90 leading-relaxed">
             Tanpa biaya langganan bulanan dan tetap berjalan mulus saat internet mati. Dirancang
-            khusus untuk toko kelontong, sembako, pertanian, bangunan, dan UMKM Indonesia.
+            untuk toko kelontong, sembako, pertanian, bangunan, apotek, dan UMKM Indonesia.
           </p>
 
-          <ul className="grid gap-3 pt-2 text-sm text-teal-50/90">
+          <ul className="grid gap-3 pt-2 text-sm opacity-95">
             {[
               { icon: WifiOff, text: 'Berjalan 100% offline dengan SQLite WAL tahan listrik padam' },
-              { icon: Smartphone, text: 'Ubah HP Android/iPhone jadi scanner barcode via WiFi lokal' },
-              { icon: FileSpreadsheet, text: 'Import & export Excel rapi dengan rumus otomatis' },
-              { icon: ShieldCheck, text: 'Enkripsi Argon2id, PIN supervisor, audit log & backup ZIP' },
+              { icon: Smartphone, text: 'Sambungkan HP lewat QR untuk kasir keliling & scanner barcode' },
+              { icon: FileSpreadsheet, text: 'Import & export Excel rapi lengkap dengan validasi otomatis' },
+              { icon: ShieldCheck, text: 'Enkripsi Argon2id, PIN petugas, audit log & backup ZIP' },
             ].map((item) => {
               const Icon = item.icon;
               return (
                 <li key={item.text} className="flex items-center gap-3">
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/12 text-teal-200">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-black/15">
                     <Icon className="h-4 w-4" aria-hidden="true" />
                   </span>
                   <span>{item.text}</span>
@@ -128,8 +118,8 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
           </ul>
         </div>
 
-        <div className="relative z-10 text-xs text-teal-100/70">
-          TokoLoka v1.0 • Data tersimpan aman di komputer Anda
+        <div className="relative z-10 text-xs opacity-75">
+          TokoLoka v1.0 | Data tersimpan aman di komputer Anda
         </div>
       </div>
 

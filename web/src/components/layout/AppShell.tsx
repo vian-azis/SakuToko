@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   Clock,
   FileSpreadsheet,
@@ -24,7 +25,7 @@ import {
 import { cn } from '../../lib/cn';
 import { useAppStore } from '../../lib/store';
 import { roleLabel } from '../../lib/format';
-import { BrandLogo, ThemeToggle } from '../ui';
+import { BrandLogo, ColorThemePicker, ThemeToggle } from '../ui';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import type { NavRoute, WifiServerStatus } from '../../types';
 
@@ -37,14 +38,14 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'dashboard', label: 'Ringkasan Toko', icon: LayoutDashboard },
   { id: 'pos', label: 'Kasir POS', icon: ShoppingCart },
-  { id: 'products', label: 'Produk', icon: Package },
+  { id: 'products', label: 'Daftar Barang', icon: Package },
   { id: 'categories', label: 'Kategori & Relasi', icon: FolderKanban },
   { id: 'inventory', label: 'Stok & Pembelian', icon: Warehouse },
   { id: 'excel', label: 'Import/Export Excel', icon: FileSpreadsheet, roles: ['OWNER', 'MANAGER'] },
-  { id: 'reports', label: 'Laporan', icon: BarChart3, roles: ['OWNER', 'MANAGER'] },
-  { id: 'wifi', label: 'WiFi & HP', icon: Smartphone, roles: ['OWNER', 'MANAGER'] },
+  { id: 'reports', label: 'Laporan Analitik', icon: BarChart3, roles: ['OWNER', 'MANAGER'] },
+  { id: 'wifi', label: 'HP & QR WiFi', icon: Smartphone, roles: ['OWNER', 'MANAGER'] },
   { id: 'settings', label: 'Pengaturan', icon: Settings, roles: ['OWNER', 'MANAGER'] },
 ];
 
@@ -53,6 +54,7 @@ export interface AppShellProps {
   onNavigate: (route: NavRoute) => void;
   onLockOrLogout: () => void;
   wifiStatus?: WifiServerStatus | null;
+  heldOrdersCount?: number;
   children: React.ReactNode;
 }
 
@@ -61,6 +63,7 @@ export function AppShell({
   onNavigate,
   onLockOrLogout,
   wifiStatus,
+  heldOrdersCount = 0,
   children,
 }: AppShellProps) {
   const user = useAppStore((s) => s.user);
@@ -71,6 +74,8 @@ export function AppShell({
   const wsConnected = useAppStore((s) => s.wsConnected);
   const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
   const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
+  const startupNotice = useAppStore((s) => s.startupNotice);
+  const setStartupNotice = useAppStore((s) => s.setStartupNotice);
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerRef = useRef<HTMLDialogElement | null>(null);
@@ -137,6 +142,19 @@ export function AppShell({
             >
               <Icon className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
               {!collapsed && <span className="truncate">{item.label}</span>}
+              {!collapsed && item.id === 'pos' && heldOrdersCount > 0 && (
+                <span
+                  className={cn(
+                    'ml-auto rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums shrink-0',
+                    active
+                      ? 'bg-white/20 text-[var(--brand-ink)]'
+                      : 'bg-[var(--brand-soft)] text-[var(--brand)]',
+                  )}
+                  title="Keranjang parkir / pesanan masuk dari HP"
+                >
+                  {heldOrdersCount}
+                </span>
+              )}
               {!collapsed && item.id === 'wifi' && wifiStatus?.running && (
                 <span
                   className={cn(
@@ -203,24 +221,30 @@ export function AppShell({
               <PanelLeftOpen className="h-4.5 w-4.5" aria-hidden="true" />
             </button>
           ) : (
-            <div className="rounded-xl bg-[var(--surface-muted)] px-3 py-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-[var(--ink)] truncate">
-                  {user?.full_name || user?.username}
-                </span>
-                <span className="rounded-full bg-[var(--brand-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand)] shrink-0">
-                  {roleLabel(user?.role)}
-                </span>
+            <div className="space-y-2.5">
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-2">
+                <div className="text-[11px] font-semibold text-[var(--ink-muted)] mb-1.5 px-0.5">
+                  Warna Tema
+                </div>
+                <ColorThemePicker variant="dots" />
               </div>
-              <div className="mt-1 flex items-center gap-1.5 text-[var(--ink-subtle)]">
-                <span
-                  className={cn(
-                    'h-2 w-2 rounded-full shrink-0',
-                    'bg-[var(--success)]',
-                  )}
-                  aria-hidden="true"
-                />
-                <span>100% Offline Siap</span>
+
+              <div className="rounded-xl bg-[var(--surface-muted)] px-3 py-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[var(--ink)] truncate">
+                    {user?.full_name || user?.username}
+                  </span>
+                  <span className="rounded-full bg-[var(--brand-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand)] shrink-0">
+                    {roleLabel(user?.role)}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center gap-1.5 text-[var(--ink-subtle)]">
+                  <span
+                    className="h-2 w-2 rounded-full shrink-0 bg-[var(--success)]"
+                    aria-hidden="true"
+                  />
+                  <span>100% Offline Siap</span>
+                </div>
               </div>
             </div>
           )}
@@ -267,7 +291,13 @@ export function AppShell({
             </button>
           </div>
           <nav className="flex-1 overflow-y-auto py-2">{renderNavLinks(false)}</nav>
-          <div className="border-t border-[var(--border)] p-3 space-y-2">
+          <div className="border-t border-[var(--border)] p-3 space-y-2.5">
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-2">
+              <div className="text-[11px] font-semibold text-[var(--ink-muted)] mb-1.5 px-0.5">
+                Warna Tema
+              </div>
+              <ColorThemePicker variant="dots" />
+            </div>
             <div className="flex items-center justify-between text-xs px-2 py-1">
               <span className="font-semibold text-[var(--ink)] truncate">{user?.full_name}</span>
               <span className="text-[var(--brand)] font-bold">{roleLabel(user?.role)}</span>
@@ -306,12 +336,24 @@ export function AppShell({
               </h1>
               <p className="hidden sm:block text-xs text-[var(--ink-subtle)] truncate">
                 {store?.name || 'TokoLoka'}
-                {store?.tagline ? ` — ${store.tagline}` : ''}
+                {store?.tagline ? ` | ${store.tagline}` : ''}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {/* Live Parked / Mobile Orders Pill */}
+            {heldOrdersCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('pos')}
+                className="inline-flex items-center gap-1.5 min-h-9 rounded-full border border-[var(--brand)]/40 bg-[var(--brand-soft)] px-3 text-xs font-bold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[var(--brand-ink)] transition-colors cursor-pointer"
+                title="Klik untuk membuka pesanan masuk dari HP / nota parkir di Kasir POS"
+              >
+                <ShoppingCart className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="tabular-nums">{heldOrdersCount} Pesanan Parkir</span>
+              </button>
+            )}
             {/* Active Shift Pill */}
             <button
               type="button"
@@ -410,6 +452,28 @@ export function AppShell({
         </header>
 
         <main className={cn('flex-1 min-w-0', route === 'pos' ? 'p-2.5 sm:p-3.5' : 'p-4 sm:p-6')}>
+          {startupNotice && (
+            <div
+              role="status"
+              className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-4 py-3 text-xs text-[var(--ink)]"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <div className="font-bold text-[var(--warning)]">Pemulihan Otomatis Startup</div>
+                  <p className="mt-0.5 text-[var(--ink-muted)] leading-relaxed">{startupNotice}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStartupNotice(null)}
+                aria-label="Tutup pemberitahuan"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-black/5 cursor-pointer"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {children}
         </main>
       </div>

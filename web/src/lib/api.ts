@@ -40,6 +40,7 @@ import type {
   LoyaltySettings,
   ManualStockAdjustRequest,
   MediaSaveResult,
+  MobileStaffPinResponse,
   OnboardingRequest,
   OnboardingStatus,
   OpenShiftRequest,
@@ -56,6 +57,7 @@ import type {
   PurchaseDetail,
   RawPrinterActionResult,
   RealtimeEvent,
+  RemotePrintResult,
   ReportFilter,
   Sale,
   SaleDetail,
@@ -83,6 +85,7 @@ import type {
   UserRole,
   VoidSaleRequest,
   WhatsappMessageResponse,
+  WifiDiagnostics,
   WifiPermission,
   WifiServerStatus,
 } from '../types';
@@ -130,14 +133,18 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 
 function getApiBase(): string {
   if (typeof window === 'undefined') return '';
-  if (isTauri()) return 'http://127.0.0.1:8787';
+  if (isTauri()) {
+    const port = useAppStore.getState().apiPort || 8787;
+    return `http://127.0.0.1:${port}`;
+  }
   return '';
 }
 
-function getActiveToken(preferDeviceToken = false): string | null {
+function getActiveToken(preferDeviceToken = false, forceRawDeviceToken = false): string | null {
   const state = useAppStore.getState();
-  if (preferDeviceToken) return state.deviceToken ?? state.token;
-  return state.token ?? state.deviceToken;
+  if (forceRawDeviceToken) return state.deviceToken ?? state.token;
+  if (preferDeviceToken) return state.mobileStaffToken ?? state.deviceToken ?? state.token;
+  return state.token ?? state.mobileStaffToken ?? state.deviceToken;
 }
 
 function buildQuery(params?: object): string {
@@ -157,6 +164,7 @@ interface HttpOptions {
   query?: object;
   headers?: Record<string, string>;
   preferDeviceToken?: boolean;
+  forceRawDeviceToken?: boolean;
   skipAuth?: boolean;
   tauriCmd?: string;
   tauriArgs?: Record<string, unknown>;
@@ -174,7 +182,7 @@ async function request<T>(path: string, opts: HttpOptions = {}): Promise<T> {
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
 
   if (!opts.skipAuth) {
-    const token = getActiveToken(opts.preferDeviceToken);
+    const token = getActiveToken(opts.preferDeviceToken, opts.forceRawDeviceToken);
     if (token) headers.Authorization = `Bearer ${token}`;
   }
 
@@ -288,7 +296,16 @@ export function printHtmlDocument(html: string, mode: '58mm' | '80mm' | 'a4' | '
 
 export const api = {
   health: () =>
-    request<{ ok: boolean; version?: string; store_name?: string; initialized?: boolean }>('/api/health', {
+    request<{
+      ok: boolean;
+      version?: string;
+      store_name?: string;
+      initialized?: boolean;
+      port?: number;
+      server_running?: boolean;
+      remote_print_available?: boolean;
+      startup_notice?: string | null;
+    }>('/api/health', {
       skipAuth: true,
       tauriCmd: 'health_check',
     }),
@@ -353,8 +370,9 @@ export const api = {
 
   // Store Profile & Settings
   store: {
-    get: () =>
+    get: (preferDeviceToken = false) =>
       request<StoreProfile>('/api/store', {
+        preferDeviceToken,
         tauriCmd: 'get_store_profile',
       }),
     update: (data: UpdateStoreProfileRequest) =>
@@ -377,8 +395,9 @@ export const api = {
         method: 'POST',
         tauriCmd: 'seed_demo_data',
       }),
-    getLoyaltySettings: () =>
+    getLoyaltySettings: (preferDeviceToken = false) =>
       request<LoyaltySettings>('/api/store/loyalty', {
+        preferDeviceToken,
         tauriCmd: 'get_loyalty_settings',
       }),
     updateLoyaltySettings: (data: LoyaltySettings) =>
@@ -482,9 +501,10 @@ export const api = {
       }),
   },
   customers: {
-    list: (search?: string, includeInactive = false) =>
+    list: (search?: string, includeInactive = false, preferDeviceToken = false) =>
       request<Customer[]>('/api/customers', {
         query: { search, include_inactive: includeInactive || undefined },
+        preferDeviceToken,
         tauriCmd: 'list_customers',
         tauriArgs: { search, includeInactive },
       }),
@@ -517,14 +537,16 @@ export const api = {
 
   // Products & Media
   products: {
-    list: (filter?: ProductFilter) =>
+    list: (filter?: ProductFilter, preferDeviceToken = false) =>
       request<PagedResult<Product>>('/api/products', {
         query: filter,
+        preferDeviceToken,
         tauriCmd: 'list_products',
         tauriArgs: { filter },
       }),
-    get: (id: string) =>
+    get: (id: string, preferDeviceToken = false) =>
       request<ProductDetail>(`/api/products/${id}`, {
+        preferDeviceToken,
         tauriCmd: 'get_product_detail',
         tauriArgs: { id },
       }),
@@ -612,14 +634,16 @@ export const api = {
 
   // Sales / POS
   sales: {
-    list: (filter?: SaleFilter) =>
+    list: (filter?: SaleFilter, preferDeviceToken = false) =>
       request<PagedResult<Sale>>('/api/sales', {
         query: filter,
+        preferDeviceToken,
         tauriCmd: 'list_sales',
         tauriArgs: { filter },
       }),
-    get: (id: string) =>
+    get: (id: string, preferDeviceToken = false) =>
       request<SaleDetail>(`/api/sales/${id}`, {
+        preferDeviceToken,
         tauriCmd: 'get_sale_detail',
         tauriArgs: { id },
       }),
@@ -631,20 +655,23 @@ export const api = {
         tauriCmd: 'checkout',
         tauriArgs: { req: data },
       }),
-    hold: (data: HoldSaleRequest) =>
+    hold: (data: HoldSaleRequest, preferDeviceToken = false) =>
       request<SaleDetail>('/api/sales/hold', {
         method: 'POST',
         body: data,
+        preferDeviceToken,
         tauriCmd: 'hold_sale',
         tauriArgs: { req: data },
       }),
-    listHolds: () =>
+    listHolds: (preferDeviceToken = false) =>
       request<Sale[]>('/api/sales/held', {
+        preferDeviceToken,
         tauriCmd: 'list_held_sales',
       }),
-    deleteHold: (id: string) =>
+    deleteHold: (id: string, preferDeviceToken = false) =>
       request<{ ok: boolean }>(`/api/sales/held/${id}`, {
         method: 'DELETE',
+        preferDeviceToken,
         tauriCmd: 'delete_held_sale',
         tauriArgs: { id },
       }),
@@ -786,9 +813,10 @@ export const api = {
 
   // Reports
   reports: {
-    dashboard: (filter?: ReportFilter) =>
+    dashboard: (filter?: ReportFilter, preferDeviceToken = false) =>
       request<DashboardSummary>('/api/reports/dashboard', {
         query: filter,
+        preferDeviceToken,
         tauriCmd: 'dashboard_summary',
         tauriArgs: { filter },
       }),
@@ -879,10 +907,17 @@ export const api = {
         tauriCmd: 'print_sale_escpos',
         tauriArgs: { saleId, openDrawer },
       }),
-    whatsappReceipt: (saleId: string) =>
+    whatsappReceipt: (saleId: string, preferDeviceToken = false) =>
       request<WhatsappMessageResponse>(`/api/printer/whatsapp-receipt/${saleId}`, {
+        preferDeviceToken,
         tauriCmd: 'format_whatsapp_receipt',
         tauriArgs: { saleId },
+      }),
+    remotePrint: (saleId: string, openDrawer = false, preferDeviceToken = true) =>
+      request<RemotePrintResult>(`/api/printer/remote-print/${saleId}`, {
+        method: 'POST',
+        body: { open_drawer: openDrawer },
+        preferDeviceToken,
       }),
     whatsappDebtReminder: (customerId: string) =>
       request<WhatsappMessageResponse>(`/api/printer/whatsapp-debt-reminder/${customerId}`, {
@@ -973,6 +1008,10 @@ export const api = {
       request<WifiServerStatus>('/api/wifi/status', {
         tauriCmd: 'wifi_status',
       }),
+    diagnostics: () =>
+      request<WifiDiagnostics>('/api/wifi/diagnostics', {
+        tauriCmd: 'wifi_diagnostics',
+      }),
     start: (port?: number) =>
       request<WifiServerStatus>('/api/wifi/start', {
         method: 'POST',
@@ -1037,6 +1076,17 @@ export const api = {
         body: data,
         skipAuth: true,
       }),
+    staffPin: (pin: string) =>
+      request<MobileStaffPinResponse>('/api/wifi/staff-pin', {
+        method: 'POST',
+        body: { pin },
+        forceRawDeviceToken: true,
+      }),
+    staffLogout: () =>
+      request<{ ok: boolean }>('/api/wifi/staff-logout', {
+        method: 'POST',
+        preferDeviceToken: true,
+      }),
     scanBarcode: (data: { barcode: string; mode?: 'pos' | 'lookup' | 'opname' }) =>
       request<{ ok: boolean; product?: ProductDetail | null }>('/api/wifi/scan', {
         method: 'POST',
@@ -1061,8 +1111,11 @@ export function useRealtimeEvents(
   handlerRef.current = onEvent;
 
   const storeToken = useAppStore((s) =>
-    preferDeviceToken ? s.deviceToken ?? s.token : s.token ?? s.deviceToken,
+    preferDeviceToken
+      ? s.mobileStaffToken ?? s.deviceToken ?? s.token
+      : s.token ?? s.mobileStaffToken ?? s.deviceToken,
   );
+  const apiPort = useAppStore((s) => s.apiPort);
   const token = tokenOverride || storeToken;
   const setWsConnected = useAppStore((s) => s.setWsConnected);
 
@@ -1081,7 +1134,7 @@ export function useRealtimeEvents(
     const connect = () => {
       if (disposed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const host = isTauri() ? '127.0.0.1:8787' : window.location.host;
+      const host = isTauri() ? `127.0.0.1:${apiPort || 8787}` : window.location.host;
       const url = `${proto}//${host}/ws?token=${encodeURIComponent(token)}`;
 
       try {
@@ -1142,5 +1195,5 @@ export function useRealtimeEvents(
       if (pingTimer) clearInterval(pingTimer);
       ws?.close();
     };
-  }, [enabled, token, preferDeviceToken, setWsConnected]);
+  }, [enabled, token, preferDeviceToken, apiPort, setWsConnected]);
 }

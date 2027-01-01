@@ -22,38 +22,39 @@
   --radius-control: 0.625rem;
 }
 
-:root {
+:root,
+:root[data-palette="sage"] {
   color-scheme: light dark;
 
-  /* Raw light / dark token pairs */
-  --bg-light: #f4f6f4;
-  --bg-dark: #0b1111;
+  /* Sage Hijau (Default: Warm Tactile Paper & Ledger, WCAG AA 6.30:1 light / 7.85:1 dark) */
+  --bg-light: #f6f7f5;
+  --bg-dark: #0d1411;
   --surface-light: #ffffff;
-  --surface-dark: #111a19;
-  --surface-muted-light: #eef2f0;
-  --surface-muted-dark: #172322;
-  --surface-hover-light: #e5ebe8;
-  --surface-hover-dark: #1e2d2b;
-  --border-light: #d9e2dd;
-  --border-dark: #253634;
-  --border-strong-light: #b9c8c0;
-  --border-strong-dark: #354c49;
+  --surface-dark: #141e1a;
+  --surface-muted-light: #eef2ef;
+  --surface-muted-dark: #1b2823;
+  --surface-hover-light: #e4ebe6;
+  --surface-hover-dark: #23332d;
+  --border-light: #d9e0dc;
+  --border-dark: #2a3c35;
+  --border-strong-light: #b9c7bf;
+  --border-strong-dark: #3b5349;
 
-  --ink-light: #10201d;
-  --ink-dark: #edf5f3;
-  --ink-muted-light: #475b56;
-  --ink-muted-dark: #9db4ae;
-  --ink-subtle-light: #647974;
-  --ink-subtle-dark: #758e88;
+  --ink-light: #14221c;
+  --ink-dark: #edf4f1;
+  --ink-muted-light: #4a5d55;
+  --ink-muted-dark: #a3b8af;
+  --ink-subtle-light: #5c6f67;
+  --ink-subtle-dark: #7d968c;
 
-  --brand-light: #0f766e;
-  --brand-dark: #14b8a6;
-  --brand-hover-light: #0d625b;
-  --brand-hover-dark: #2dd4bf;
-  --brand-soft-light: #e6f7f5;
-  --brand-soft-dark: #0d2e2b;
+  --brand-light: #2b6b53;
+  --brand-dark: #5bc49b;
+  --brand-hover-light: #215541;
+  --brand-hover-dark: #73d1ac;
+  --brand-soft-light: #eaf4ef;
+  --brand-soft-dark: #132c22;
   --brand-ink-light: #ffffff;
-  --brand-ink-dark: #04201d;
+  --brand-ink-dark: #062218;
 
   --success-light: #15803d;
   --success-dark: #4ade80;
@@ -76,9 +77,9 @@
   --info-soft-dark: #0d2736;
 
   --scrollbar-track-light: #eaefec;
-  --scrollbar-track-dark: #101918;
+  --scrollbar-track-dark: #101916;
   --scrollbar-thumb-light: #a6b7b0;
-  --scrollbar-thumb-dark: #3d5652;
+  --scrollbar-thumb-dark: #3d564c;
 
   /* Fallback defaults (light) */
   --bg: var(--bg-light);
@@ -105,9 +106,9 @@
   --scrollbar-track: var(--scrollbar-track-light);
   --scrollbar-thumb: var(--scrollbar-thumb-light);
 
-  --shadow-xs: 0 1px 2px rgb(16 32 29 / 0.05);
-  --shadow-sm: 0 2px 8px -2px rgb(16 32 29 / 0.08), 0 1px 3px rgb(16 32 29 / 0.04);
-  --shadow-md: 0 12px 28px -8px rgb(16 32 29 / 0.14), 0 4px 10px -4px rgb(16 32 29 / 0.06);
+  --shadow-xs: 0 1px 2px rgb(20 34 28 / 0.04);
+  --shadow-sm: 0 2px 6px -2px rgb(20 34 28 / 0.07), 0 1px 2px rgb(20 34 28 / 0.03);
+  --shadow-md: 0 10px 24px -8px rgb(20 34 28 / 0.12), 0 3px 8px -4px rgb(20 34 28 / 0.05);
   --shadow-dialog: 0 24px 60px -12px rgb(0 0 0 / 0.34);
 
   &:has(> head > meta[name="color-scheme"][content="dark"]) {
@@ -116,6 +117,169 @@
   &:has(> head > meta[name="color-scheme"][content="light"]) {
     color-scheme: light;
   }
+}
+
+/* Dusty Rose (Pink Lembut Modern, WCAG AA 5.67:1 light / 7.50:1 dark) */
+:root[data-palette="rose"] {
+  --bg-light: #faf6f7;
+  --bg-dark: #150e11;
+  --surface-light: #ffffff;
+  --surface-dark: #1e1519;
+  --surface-muted-light: #f5ecef;
+  --surface-muted-dark: #281c22;
+  --surface-hover-light: #eee2e6;
+  --surface-hover-dark: #33242b;
+  --border-light: #e7dce0;
+  --border-dark: #3b2932;
+  --border-strong-light: #d1bec5;
+  --border-strong-dark: #523945;
+  --ink-light: #26161c;
+  --ink-dark: #f7eef1;
+  --ink-muted-light: #5f4a52;
+  --ink-muted-dark: #bda8b0;
+  --ink-subtle-light: #6e5860;
+  --ink-subtle-dark: #978089;
+  --brand-light: #a94466;
+  --brand-dark: #ea8ca9;
+  --brand-hover-light: #8e3654;
+  --brand-hover-dark: #f2a3bc;
+  --brand-soft-light: #f9edf1;
+  --brand-soft-dark: #331b24;
+  --brand-ink-light: #ffffff;
+  --brand-ink-dark: #2b0d17;
+  --scrollbar-track-light: #f2eaed;
+  --scrollbar-track-dark: #171013;
+  --scrollbar-thumb-light: #c9b5bc;
+  --scrollbar-thumb-dark: #543b46;
+}
+
+/* Ocean Slate (Biru Batu Operasional, WCAG AA 7.33:1 light / 7.49:1 dark) */
+:root[data-palette="ocean"] {
+  --bg-light: #f4f7f9;
+  --bg-dark: #0c1217;
+  --surface-light: #ffffff;
+  --surface-dark: #131c24;
+  --surface-muted-light: #ebf0f4;
+  --surface-muted-dark: #1a2630;
+  --surface-hover-light: #e1e8ee;
+  --surface-hover-dark: #22313e;
+  --border-light: #d7e0e6;
+  --border-dark: #283a48;
+  --border-strong-light: #b6c5d1;
+  --border-strong-dark: #3b5266;
+  --ink-light: #13202a;
+  --ink-dark: #ecf3f8;
+  --ink-muted-light: #4a5c6a;
+  --ink-muted-dark: #9fb2c2;
+  --ink-subtle-light: #596c7b;
+  --ink-subtle-dark: #7d92a3;
+  --brand-light: #255b7c;
+  --brand-dark: #6bb3df;
+  --brand-hover-light: #1c4863;
+  --brand-hover-dark: #86c3e7;
+  --brand-soft-light: #ebf3f8;
+  --brand-soft-dark: #122938;
+  --brand-ink-light: #ffffff;
+  --brand-ink-dark: #071d2b;
+  --scrollbar-track-light: #eaeff3;
+  --scrollbar-track-dark: #0f171d;
+  --scrollbar-thumb-light: #aebec9;
+  --scrollbar-thumb-dark: #3b5264;
+}
+
+/* Warm Clay (Terakota Hangat UMKM, WCAG AA 5.77:1 light / 7.32:1 dark) */
+:root[data-palette="clay"] {
+  --bg-light: #f9f6f2;
+  --bg-dark: #15100d;
+  --surface-light: #ffffff;
+  --surface-dark: #1f1814;
+  --surface-muted-light: #f2ece5;
+  --surface-muted-dark: #29201b;
+  --surface-hover-light: #e9e0d6;
+  --surface-hover-dark: #352a24;
+  --border-light: #e2d9ce;
+  --border-dark: #3d3029;
+  --border-strong-light: #cabcb0;
+  --border-strong-dark: #54433a;
+  --ink-light: #241a15;
+  --ink-dark: #f7f1ec;
+  --ink-muted-light: #5e4f47;
+  --ink-muted-dark: #bfb0a7;
+  --ink-subtle-light: #6d5e55;
+  --ink-subtle-dark: #998980;
+  --brand-light: #a54b2a;
+  --brand-dark: #e89271;
+  --brand-hover-light: #893c20;
+  --brand-hover-dark: #f0a689;
+  --brand-soft-light: #faf0eb;
+  --brand-soft-dark: #331f17;
+  --brand-ink-light: #ffffff;
+  --brand-ink-dark: #2b1107;
+  --scrollbar-track-light: #f0eae3;
+  --scrollbar-track-dark: #18120f;
+  --scrollbar-thumb-light: #c7b9ac;
+  --scrollbar-thumb-dark: #544239;
+}
+
+/* Soft Plum (Lavender Abu Kalem, WCAG AA 7.15:1 light / 7.64:1 dark) */
+:root[data-palette="plum"] {
+  --bg-light: #f7f6fa;
+  --bg-dark: #110f17;
+  --surface-light: #ffffff;
+  --surface-dark: #1a1723;
+  --surface-muted-light: #efecf5;
+  --surface-muted-dark: #231f2f;
+  --surface-hover-light: #e5e0ef;
+  --surface-hover-dark: #2e293d;
+  --border-light: #ddd8e8;
+  --border-dark: #352f47;
+  --border-strong-light: #c2bad4;
+  --border-strong-dark: #4b4363;
+  --ink-light: #1b1726;
+  --ink-dark: #f1eff7;
+  --ink-muted-light: #534c63;
+  --ink-muted-dark: #b0a9c2;
+  --ink-subtle-light: #625b73;
+  --ink-subtle-dark: #8c84a0;
+  --brand-light: #604d8c;
+  --brand-dark: #b4a0e5;
+  --brand-hover-light: #4e3d74;
+  --brand-hover-dark: #c5b5ed;
+  --brand-soft-light: #f1eef8;
+  --brand-soft-dark: #261e3b;
+  --brand-ink-light: #ffffff;
+  --brand-ink-dark: #18102b;
+  --scrollbar-track-light: #edeaf4;
+  --scrollbar-track-dark: #14111b;
+  --scrollbar-thumb-light: #beb6cf;
+  --scrollbar-thumb-dark: #4b4363;
+}
+
+/* Explicit .dark class fallback for browsers without light-dark() */
+:root.dark {
+  --bg: var(--bg-dark);
+  --surface: var(--surface-dark);
+  --surface-muted: var(--surface-muted-dark);
+  --surface-hover: var(--surface-hover-dark);
+  --border: var(--border-dark);
+  --border-strong: var(--border-strong-dark);
+  --ink: var(--ink-dark);
+  --ink-muted: var(--ink-muted-dark);
+  --ink-subtle: var(--ink-subtle-dark);
+  --brand: var(--brand-dark);
+  --brand-hover: var(--brand-hover-dark);
+  --brand-soft: var(--brand-soft-dark);
+  --brand-ink: var(--brand-ink-dark);
+  --success: var(--success-dark);
+  --success-soft: var(--success-soft-dark);
+  --warning: var(--warning-dark);
+  --warning-soft: var(--warning-soft-dark);
+  --danger: var(--danger-dark);
+  --danger-soft: var(--danger-soft-dark);
+  --info: var(--info-dark);
+  --info-soft: var(--info-soft-dark);
+  --scrollbar-track: var(--scrollbar-track-dark);
+  --scrollbar-thumb: var(--scrollbar-thumb-dark);
 }
 
 @media (prefers-color-scheme: dark) {

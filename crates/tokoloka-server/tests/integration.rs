@@ -844,3 +844,270 @@ async fn phase2_rnd_endpoints_and_display_relay() {
 
     let _ = mgr.stop().await;
 }
+
+#[tokio::test]
+async fn mobile_staff_pin_hold_broadcast_remote_print_and_analytics() {
+    let (mgr, base, ws_base, client) = spawn_test_server().await;
+    mgr.set_remote_print_hook(std::sync::Arc::new(|printer, doc, bytes| {
+        Ok(json!({
+            "sent": true,
+            "printer_name": printer,
+            "doc": doc,
+            "bytes_written": bytes.len(),
+            "message": "OK mock print",
+        }))
+    }));
+
+    // 1. Onboard owner (PIN 112233) and create cashier (PIN 445566)
+    let ob: Value = client
+        .post(format!("{base}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko Mobile Pro",
+            "owner_name": "Bu Sari",
+            "owner_username": "owner",
+            "owner_password": "password123",
+            "owner_pin": "112233",
+            "seed_demo": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token = ob["token"].as_str().unwrap().to_string();
+
+    let _cashier = client
+        .post(format!("{base}/api/users"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "username": "andi",
+            "full_name": "Andi Staff",
+            "role": "CASHIER",
+            "password": "password123",
+            "pin": "445566"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let prod: Value = client
+        .post(format!("{base}/api/products"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "sku": "BRS-01",
+            "name": "Beras 5kg",
+            "base_unit": "Sak",
+            "buy_price_avg": 60000,
+            "sell_price": 75000,
+            "stock_qty": 20.0,
+            "min_stock": 5.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prod_id = prod["id"].as_str().unwrap().to_string();
+
+    // 2. Pair a mobile_pos phone
+    let pair_code: Value = client
+        .post(format!("{base}/api/wifi/pairing-code"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "role": "CASHIER",
+            "permissions": ["scanner_only", "stock_view", "mobile_pos"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = pair_code["pairing_code"].as_str().unwrap();
+
+    let paired: Value = client
+        .post(format!("{base}/api/wifi/pair"))
+        .json(&json!({ "pairing_code": code, "device_name": "HP Keliling 1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_token = paired["token"].as_str().unwrap().to_string();
+    let device_id = paired["device"]["id"].as_str().unwrap().to_string();
+
+    // 3. Staff Andi signs in with PIN on the paired phone
+    let staff_login: Value = client
+        .post(format!("{base}/api/wifi/staff-pin"))
+        .bearer_auth(&device_token)
+        .json(&json!({ "pin": "445566" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let staff_token = staff_login["token"].as_str().unwrap().to_string();
+    assert_eq!(staff_login["user"]["full_name"], "Andi Staff");
+
+    // Cashier on phone cannot access owner dashboard
+    let dash_denied = client
+        .get(format!("{base}/api/reports/dashboard"))
+        .bearer_auth(&staff_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dash_denied.status(), StatusCode::FORBIDDEN);
+
+    // 4. Desktop WS listens for held_sales_updated when Andi parks a cart from phone
+    let (mut desktop_ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/ws?token={owner_token}"))
+            .await
+            .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), desktop_ws.next()).await; // connected frame
+
+    let hold_resp: Value = client
+        .post(format!("{base}/api/sales/hold"))
+        .bearer_auth(&staff_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 2.0 }],
+            "notes": "Ibu Ani - Rak Beras"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hold_resp["sale"]["user_name"], "Andi Staff");
+    assert_eq!(hold_resp["sale"]["hpp_total"], 0); // scrubbed for mobile device!
+
+    let ws_frame = tokio::time::timeout(Duration::from_secs(3), desktop_ws.next())
+        .await
+        .expect("timeout held_sales_updated")
+        .unwrap()
+        .unwrap();
+    let WsMsg::Text(ws_txt) = ws_frame else {
+        panic!("expected text frame");
+    };
+    let ws_json: Value = serde_json::from_str(&ws_txt).unwrap();
+    assert_eq!(ws_json["event"], "held_sales_updated");
+    assert_eq!(ws_json["user_name"], "Andi Staff");
+
+    // 5. Andi checks out directly from phone (QRIS), gets WA receipt & remote prints to laptop printer
+    let mobile_sale: Value = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&staff_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 1.0 }],
+            "payments": [{ "method": "QRIS", "amount": 75000 }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mobile_sale_id = mobile_sale["sale"]["id"].as_str().unwrap().to_string();
+    assert_eq!(mobile_sale["sale"]["user_name"], "Andi Staff");
+    assert_eq!(mobile_sale["sale"]["hpp_total"], 0);
+
+    let rprint: Value = client
+        .post(format!("{base}/api/printer/remote-print/{mobile_sale_id}"))
+        .bearer_auth(&staff_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rprint["sent"], true);
+
+    let wa_mobile: Value = client
+        .get(format!(
+            "{base}/api/printer/whatsapp-receipt/{mobile_sale_id}"
+        ))
+        .bearer_auth(&staff_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(wa_mobile["text"].as_str().unwrap().contains("Beras 5kg"));
+
+    // 6. Owner checks analytics (payment breakdown, cashier performance, hourly distribution, held orders)
+    let dash: Value = client
+        .get(format!("{base}/api/reports/dashboard"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dash["payment_breakdown"][0]["method"], "QRIS");
+    assert_eq!(dash["cashier_performance"][0]["user_name"], "Andi Staff");
+    assert_eq!(dash["recent_held_orders"].as_array().unwrap().len(), 1);
+    assert!(!dash["hourly_distribution"].as_array().unwrap().is_empty());
+
+    // Owner PIN on phone can read scrubbed dashboard summary (gross_profit = 0 on device)
+    let owner_mobile: Value = client
+        .post(format!("{base}/api/wifi/staff-pin"))
+        .bearer_auth(&device_token)
+        .json(&json!({ "pin": "112233" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_mobile_tok = owner_mobile["token"].as_str().unwrap().to_string();
+    let mobile_dash: Value = client
+        .get(format!("{base}/api/reports/dashboard"))
+        .bearer_auth(&owner_mobile_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mobile_dash["revenue_total"], 75000);
+    assert_eq!(mobile_dash["gross_profit"], 0); // HPP still scrubbed on phone!
+
+    // 7. Diagnostics endpoint works
+    let diag: Value = client
+        .get(format!("{base}/api/wifi/diagnostics"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diag["server_running"], true);
+    assert_eq!(diag["remote_print_available"], true);
+
+    // 8. Revoking device immediately invalidates active mobile staff PIN sessions too
+    let rev = client
+        .delete(format!("{base}/api/wifi/devices/{device_id}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), StatusCode::OK);
+
+    let after_rev = client
+        .get(format!("{base}/api/sales"))
+        .bearer_auth(&staff_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_rev.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = mgr.stop().await;
+}

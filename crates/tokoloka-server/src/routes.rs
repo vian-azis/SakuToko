@@ -178,6 +178,10 @@ pub fn build_router(state: AppState) -> Router {
             "/printer/whatsapp-debt-reminder/{customer_id}",
             get(whatsapp_debt_handler),
         )
+        .route(
+            "/printer/remote-print/{sale_id}",
+            post(remote_print_sale_handler),
+        )
         // Backups & Storage
         .route("/backups/stats", get(storage_stats_handler))
         .route("/backups/health", get(backup_health_handler))
@@ -192,13 +196,16 @@ pub fn build_router(state: AppState) -> Router {
             "/backups/download/{file_name}",
             get(download_backup_handler),
         )
-        // WiFi Companion Management, Display Relay & Scan Push
+        // WiFi Companion Management, Mobile Staff PIN, Diagnostics, Display Relay & Scan Push
         .route("/wifi/status", get(wifi_status_handler))
+        .route("/wifi/diagnostics", get(wifi_diagnostics_handler))
         .route("/wifi/start", post(wifi_start_handler))
         .route("/wifi/stop", post(wifi_stop_handler))
         .route("/wifi/pairing-code", post(wifi_create_pairing_handler))
         .route("/wifi/devices", get(wifi_list_devices_handler))
         .route("/wifi/devices/{id}", delete(wifi_revoke_device_handler))
+        .route("/wifi/staff-pin", post(wifi_staff_pin_handler))
+        .route("/wifi/staff-logout", post(wifi_staff_logout_handler))
         .route("/wifi/scan", post(wifi_scan_handler))
         .route("/wifi/display-info", get(wifi_display_info_handler))
         .route("/wifi/display", post(wifi_display_broadcast_handler));
@@ -368,6 +375,9 @@ async fn health_handler(State(state): State<AppState>) -> ApiResult<Json<Value>>
         "portable_mode": ob.portable_mode,
         "schema_version": schema_version,
         "server_running": rt.running,
+        "port": rt.port,
+        "remote_print_available": state.has_remote_print_hook(),
+        "startup_notice": state.get_startup_notice(),
         "ts": now_iso(),
     })))
 }
@@ -937,8 +947,14 @@ async fn list_sales_handler(
     Caller(caller): Caller,
     Query(filter): Query<SaleFilter>,
 ) -> ApiResult<Json<PagedResult<Sale>>> {
-    require_desktop(&caller)?;
-    Ok(Json(sales::list_sales(&state.db, &filter)?))
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    let mut page = sales::list_sales(&state.db, &filter)?;
+    if caller.device_id.is_some() || !caller.role.can_view_cost() {
+        for s in &mut page.items {
+            s.hpp_total = 0;
+        }
+    }
+    Ok(Json(page))
 }
 
 async fn get_sale_handler(
@@ -946,8 +962,15 @@ async fn get_sale_handler(
     Caller(caller): Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SaleDetail>> {
-    require_desktop(&caller)?;
-    Ok(Json(sales::get_sale_detail(&state.db, &id)?))
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    let mut detail = sales::get_sale_detail(&state.db, &id)?;
+    if caller.device_id.is_some() || !caller.role.can_view_cost() {
+        detail.sale.hpp_total = 0;
+        for item in &mut detail.items {
+            item.unit_cost_snapshot = 0;
+        }
+    }
+    Ok(Json(detail))
 }
 
 async fn checkout_handler(
@@ -956,7 +979,8 @@ async fn checkout_handler(
     Json(req): Json<CheckoutRequest>,
 ) -> ApiResult<Json<SaleDetail>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
-    let detail = sales::checkout(&state.db, &caller, &req)?;
+    let had_hold = req.hold_sale_id.is_some();
+    let mut detail = sales::checkout(&state.db, &caller, &req)?;
     let product_ids: Vec<String> = detail.items.iter().map(|i| i.product_id.clone()).collect();
     state.broadcast_event(
         "sale_created",
@@ -972,6 +996,18 @@ async fn checkout_handler(
         "stock_updated",
         json!({ "reason": "sale_checkout", "product_ids": product_ids }),
     );
+    if had_hold {
+        state.broadcast_event(
+            "held_sales_updated",
+            json!({ "action": "resumed_checkout", "sale_id": detail.sale.id }),
+        );
+    }
+    if caller.device_id.is_some() || !caller.role.can_view_cost() {
+        detail.sale.hpp_total = 0;
+        for item in &mut detail.items {
+            item.unit_cost_snapshot = 0;
+        }
+    }
     Ok(Json(detail))
 }
 
@@ -981,16 +1017,46 @@ async fn hold_sale_handler(
     Json(req): Json<HoldSaleRequest>,
 ) -> ApiResult<Json<SaleDetail>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
-    Ok(Json(sales::hold_sale(&state.db, &caller, &req)?))
+    let mut detail = sales::hold_sale(&state.db, &caller, &req)?;
+    state.broadcast_event(
+        "held_sales_updated",
+        json!({
+            "action": "created",
+            "sale_id": detail.sale.id,
+            "invoice_no": detail.sale.invoice_no,
+            "customer_name": detail.sale.customer_name,
+            "user_name": caller.full_name,
+            "grand_total": detail.sale.grand_total,
+            "notes": detail.sale.notes,
+            "device_id": caller.device_id,
+        }),
+    );
+    if caller.device_id.is_some() || !caller.role.can_view_cost() {
+        detail.sale.hpp_total = 0;
+        for item in &mut detail.items {
+            item.unit_cost_snapshot = 0;
+        }
+    }
+    Ok(Json(detail))
 }
 
 async fn list_held_sales_handler(
     State(state): State<AppState>,
     Caller(caller): Caller,
 ) -> ApiResult<Json<Vec<Sale>>> {
-    require_desktop(&caller)?;
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     let details = sales::list_held_sales(&state.db)?;
-    Ok(Json(details.into_iter().map(|d| d.sale).collect()))
+    let scrub = caller.device_id.is_some() || !caller.role.can_view_cost();
+    let list = details
+        .into_iter()
+        .map(|mut d| {
+            if scrub {
+                d.sale.hpp_total = 0;
+            }
+            d.sale
+        })
+        .collect();
+    Ok(Json(list))
 }
 
 async fn delete_held_sale_handler(
@@ -998,8 +1064,12 @@ async fn delete_held_sale_handler(
     Caller(caller): Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_desktop(&caller)?;
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     sales::delete_held_sale(&state.db, &caller, &id)?;
+    state.broadcast_event(
+        "held_sales_updated",
+        json!({ "action": "deleted", "sale_id": id }),
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1272,8 +1342,31 @@ async fn dashboard_report_handler(
     Caller(caller): Caller,
     Query(filter): Query<ReportFilter>,
 ) -> ApiResult<Json<DashboardSummary>> {
-    require_desktop(&caller)?;
-    Ok(Json(reports::dashboard_summary(&state.db, &filter)?))
+    let is_mobile_staff_manager = caller.device_id.is_some()
+        && !caller.user_id.starts_with("device:")
+        && caller.role.can_view_cost();
+    if caller.device_id.is_some() && !is_mobile_staff_manager {
+        return Err(ApiError::forbidden(
+            "Masuk dengan PIN Pemilik atau Manajer di HP untuk melihat ringkasan toko.",
+        ));
+    }
+    let mut summary = reports::dashboard_summary(&state.db, &filter)?;
+    // Pertahankan kebijakan keamanan: HPP dan margin modal tidak pernah dikirim ke kasir atau perangkat HP.
+    if caller.device_id.is_some() || !caller.role.can_view_cost() {
+        summary.gross_profit = 0;
+        summary.net_profit = 0;
+        for pt in &mut summary.daily_series {
+            pt.hpp = 0;
+            pt.gross_profit = 0;
+        }
+        for top in &mut summary.top_products {
+            top.gross_profit = 0;
+        }
+        for sm in &mut summary.slow_moving {
+            sm.stock_value = 0;
+        }
+    }
+    Ok(Json(summary))
 }
 
 async fn profit_loss_report_handler(
@@ -2129,7 +2222,7 @@ async fn whatsapp_receipt_handler(
     Caller(caller): Caller,
     Path(sale_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_desktop(&caller)?;
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     let store_profile = store::get_store_profile(&state.db)?;
     let detail = sales::get_sale_detail(&state.db, &sale_id)?;
     let phone = detail
@@ -2150,6 +2243,159 @@ async fn whatsapp_receipt_handler(
         "text": text,
         "phone": normalize_wa_phone(&phone),
         "wa_url": wa_url,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RemotePrintBody {
+    #[serde(default)]
+    open_drawer: Option<bool>,
+}
+
+async fn remote_print_sale_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(sale_id): Path<String>,
+    body: Option<Json<RemotePrintBody>>,
+) -> ApiResult<Json<Value>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    let store_profile = store::get_store_profile(&state.db)?;
+    let detail = sales::get_sale_detail(&state.db, &sale_id)?;
+    let mut cfg = ReceiptConfig::from(&store_profile);
+    if let Some(Json(b)) = body {
+        if let Some(open) = b.open_drawer {
+            cfg.open_cash_drawer = open;
+        }
+    }
+    let bytes = printer::build_escpos_receipt(
+        &store_profile,
+        &detail.sale,
+        &detail.items,
+        &detail.payments,
+        &cfg,
+    );
+    let doc_name = format!("TokoLoka {}", detail.sale.invoice_no);
+    match state.invoke_remote_print(&store_profile.printer_name, &doc_name, &bytes) {
+        Some(Ok(result)) => Ok(Json(result)),
+        Some(Err(err_msg)) => Err(ApiError::bad_request(err_msg)),
+        None => Ok(Json(json!({
+            "sent": false,
+            "bytes_written": bytes.len(),
+            "printer_name": store_profile.printer_name,
+            "message": "Cetak langsung ke printer kasir hanya tersedia saat aplikasi desktop TokoLoka (.exe) berjalan di Windows dengan printer thermal terhubung.",
+        }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MobileStaffPinBody {
+    pin: String,
+}
+
+async fn wifi_staff_pin_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(body): Json<MobileStaffPinBody>,
+) -> ApiResult<Json<Value>> {
+    let device_id = caller.device_id.clone().ok_or_else(|| {
+        ApiError::bad_request(
+            "Endpoint ini hanya digunakan oleh perangkat HP yang sudah terhubung.",
+        )
+    })?;
+    let login = auth::login_pin(
+        &state.db,
+        &LoginPinRequest {
+            pin: body.pin.trim().to_string(),
+            username: None,
+        },
+    )?;
+    let staff_ctx = AuthContext {
+        user_id: login.user.id.clone(),
+        username: login.user.username.clone(),
+        full_name: login.user.full_name.clone(),
+        role: login.user.role,
+        device_id: Some(device_id.clone()),
+        permissions: caller.permissions.clone(),
+    };
+    let staff_token = state.create_mobile_staff_session(staff_ctx);
+    state.broadcast_event(
+        "mobile_staff_switched",
+        json!({
+            "device_id": device_id,
+            "user_id": login.user.id,
+            "user_name": login.user.full_name,
+            "role": login.user.role,
+        }),
+    );
+    Ok(Json(json!({
+        "token": staff_token,
+        "user": login.user,
+        "device_id": device_id,
+        "permissions": caller.permissions,
+    })))
+}
+
+async fn wifi_staff_logout_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Caller(_caller): Caller,
+) -> ApiResult<Json<Value>> {
+    if let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = raw.trim();
+        if let Some(tok) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            state.remove_session(tok.trim());
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn wifi_diagnostics_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let rt = state.runtime_info();
+    let lan_ips = detect_lan_ips();
+    let primary_ip = lan_ips
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let web_dist_ok = state
+        .web_dist
+        .as_ref()
+        .map(|p| p.join("index.html").exists())
+        .unwrap_or(false);
+    let active_devices = auth::list_paired_devices(&state.db)?
+        .into_iter()
+        .filter(|d| d.approved && d.revoked_at.is_none())
+        .count();
+    let store_profile = store::get_store_profile(&state.db)?;
+    let firewall_cmd = format!(
+        "New-NetFirewallRule -DisplayName 'TokoLoka WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
+        rt.port
+    );
+
+    Ok(Json(json!({
+        "server_running": rt.running,
+        "host": rt.host,
+        "port": rt.port,
+        "primary_ip": primary_ip,
+        "lan_ips": lan_ips,
+        "url": format!("http://{primary_ip}:{}", rt.port),
+        "web_dist_ready": web_dist_ok,
+        "connected_ws_clients": state.connected_ws_count(),
+        "active_devices": active_devices,
+        "remote_print_available": state.has_remote_print_hook(),
+        "printer_name": store_profile.printer_name,
+        "startup_notice": state.get_startup_notice(),
+        "firewall_ps_command": firewall_cmd,
+        "is_loopback_only": primary_ip == "127.0.0.1",
     })))
 }
 

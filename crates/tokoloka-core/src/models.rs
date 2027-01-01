@@ -1235,6 +1235,40 @@ pub struct DueDebtRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaymentMethodSummary {
+    pub method: String,
+    pub amount: i64,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CashierPerformanceRow {
+    pub user_id: String,
+    pub user_name: String,
+    pub transactions: i64,
+    pub revenue: i64,
+    pub avg_basket: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlySalesPoint {
+    pub hour: i64,
+    pub transactions: i64,
+    pub revenue: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldOrderBrief {
+    pub id: String,
+    pub invoice_no: String,
+    pub customer_name: String,
+    pub user_name: String,
+    pub grand_total: i64,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSummary {
     pub period_from: String,
     pub period_to: String,
@@ -1256,6 +1290,20 @@ pub struct DashboardSummary {
     pub low_stock_alerts: Vec<LowStockAlertRow>,
     pub expiry_alerts: Vec<ExpiryAlertRow>,
     pub due_debts: Vec<DueDebtRow>,
+    #[serde(default)]
+    pub prev_revenue_total: i64,
+    #[serde(default)]
+    pub prev_transactions_count: i64,
+    #[serde(default)]
+    pub revenue_change_pct: Option<f64>,
+    #[serde(default)]
+    pub payment_breakdown: Vec<PaymentMethodSummary>,
+    #[serde(default)]
+    pub cashier_performance: Vec<CashierPerformanceRow>,
+    #[serde(default)]
+    pub hourly_distribution: Vec<HourlySalesPoint>,
+    #[serde(default)]
+    pub recent_held_orders: Vec<HeldOrderBrief>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
