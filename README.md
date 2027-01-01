@@ -2,7 +2,7 @@
 
 Aplikasi kasir (POS) dan manajemen toko desktop super ringan untuk toko retail dan UMKM Indonesia. Dibangun dengan Tauri v2, Rust, SQLite (WAL & FTS5), dan React 19. Berjalan offline tanpa biaya langganan, tanpa install XAMPP/MySQL, dan hemat memori saat beroperasi.
 
-Website resmi & halaman unduhan: [https://vian-azis.github.io/sakutoko-web/](https://vian-azis.github.io/sakutoko-web/)
+Website resmi & halaman unduhan: [https://sakutoko.mxteam.dev](https://sakutoko.mxteam.dev)
 
 ## Fitur Utama
 
