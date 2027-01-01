@@ -24,7 +24,7 @@
 
 :root,
 :root[data-palette="sage"] {
-  color-scheme: light dark;
+  color-scheme: light;
 
   /* Sage Hijau (Default: Warm Tactile Paper & Ledger, WCAG AA 6.30:1 light / 7.85:1 dark) */
   --bg-light: #f6f7f5;
@@ -116,6 +116,9 @@
   }
   &:has(> head > meta[name="color-scheme"][content="light"]) {
     color-scheme: light;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light dark"]) {
+    color-scheme: light dark;
   }
 }
 

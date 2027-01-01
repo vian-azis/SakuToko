@@ -67,7 +67,7 @@ export function applyColorThemeToDom(palette: ColorThemeId): void {
 
 function loadInitialTheme(): ThemePreference {
   const raw = readStorage(typeof window !== 'undefined' ? window.localStorage : undefined, THEME_KEY);
-  return raw === 'light' || raw === 'dark' ? raw : 'system';
+  return raw === 'dark' || raw === 'system' ? raw : 'light';
 }
 
 function loadInitialColorTheme(): ColorThemeId {
@@ -211,7 +211,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setTheme: (theme) => {
     if (typeof window !== 'undefined') {
-      writeStorage(window.localStorage, THEME_KEY, theme === 'system' ? null : theme);
+      writeStorage(window.localStorage, THEME_KEY, theme);
     }
     const resolvedTheme = applyThemeToDom(theme);
     set({ theme, resolvedTheme });

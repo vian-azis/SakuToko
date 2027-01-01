@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="light" />
     <script>
       (function () {
         var meta = document.querySelector('meta[name="color-scheme"]');
@@ -16,7 +16,7 @@
             palette = p;
           }
         } catch (e) {}
-        var scheme = stored === 'light' || stored === 'dark' ? stored : 'light dark';
+        var scheme = stored === 'dark' ? 'dark' : stored === 'system' ? 'light dark' : 'light';
         if (meta) meta.setAttribute('content', scheme);
         var isDark =
           scheme === 'dark' ||

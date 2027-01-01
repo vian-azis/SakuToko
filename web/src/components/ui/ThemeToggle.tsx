@@ -161,12 +161,8 @@ export function ThemeToggle({
   const setTheme = useAppStore((s) => s.setTheme);
 
   const toggleTwoState = () => {
-    const systemDark =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-color-scheme: dark)').matches;
     const target: 'light' | 'dark' = resolvedTheme === 'dark' ? 'light' : 'dark';
-    const matchesSystem = (target === 'dark') === Boolean(systemDark);
-    setTheme(matchesSystem ? 'system' : target);
+    setTheme(target);
   };
 
   if (variant === 'segmented') {

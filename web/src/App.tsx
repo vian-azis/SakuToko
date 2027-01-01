@@ -116,7 +116,8 @@ export function App() {
 
     const onStorage = (e: StorageEvent) => {
       if (e.key === 'tokoloka-theme') {
-        const val = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'system';
+        const val =
+          e.newValue === 'dark' || e.newValue === 'system' ? e.newValue : 'light';
         setTheme(val);
       } else if (e.key === 'tokoloka-color-theme' && e.newValue) {
         const valid: ColorThemeId[] = ['sage', 'rose', 'ocean', 'clay', 'plum'];
