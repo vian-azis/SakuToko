@@ -73,7 +73,7 @@ export default function CustomerDisplayPage() {
       })
     );
   });
-  const [fallbackStoreName, setFallbackStoreName] = useState<string>('TokoLoka');
+  const [fallbackStoreName, setFallbackStoreName] = useState<string>('SakuToko');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   // Fetch public store name if opened standalone without local snapshot
@@ -137,7 +137,7 @@ export default function CustomerDisplayPage() {
     }
   };
 
-  const displayName = snapshot.store_name || storeFromApp?.name || fallbackStoreName || 'TokoLoka';
+  const displayName = snapshot.store_name || storeFromApp?.name || fallbackStoreName || 'SakuToko';
   const displayTagline =
     snapshot.store_tagline || storeFromApp?.tagline || 'Belanja Nyaman, Hemat & Terpercaya';
   const logoUrl = resolveMediaUrl(snapshot.store_logo_path ?? storeFromApp?.logo_path ?? null);
@@ -444,7 +444,7 @@ export default function CustomerDisplayPage() {
       {/* Subtle footer */}
       <footer className="border-t border-[var(--border)] bg-[var(--surface)] px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-subtle)] shrink-0">
         <span>{snapshot.promo_text || 'Terima kasih telah berbelanja! Periksa kembali barang & struk Anda.'}</span>
-        <span>Didukung oleh TokoLoka POS</span>
+        <span>Didukung oleh SakuToko</span>
       </footer>
     </div>
   );

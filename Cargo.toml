@@ -1,21 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/tokoloka-core",
-    "crates/tokoloka-server",
+    "crates/sakutoko-core",
+    "crates/sakutoko-server",
     # "src-tauri", # Maintained as a standalone crate/workspace for Windows NSIS & Portable builds (requires webkit2gtk on Linux)
 ]
 default-members = [
-    "crates/tokoloka-core",
-    "crates/tokoloka-server",
+    "crates/sakutoko-core",
+    "crates/sakutoko-server",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["Vian Azis <vian@tokoloka.id>", "TokoLoka Contributors"]
+authors = ["Vian Azis <vian@sakutoko.id>", "SakuToko Contributors"]
 license = "MIT"
-repository = "https://github.com/vian-azis/TokoLoka"
+repository = "https://github.com/vian-azis/SakuToko"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    tokoloka_desktop_lib::run();
+    sakutoko_desktop_lib::run();
 }

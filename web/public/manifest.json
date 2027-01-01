@@ -1,14 +1,14 @@
 {
-  "name": "TokoLoka — Kasir & Scanner WiFi",
-  "short_name": "TokoLoka",
-  "description": "Aplikasi kasir POS, stok, laporan, dan scanner barcode HP lewat WiFi lokal tanpa internet.",
+  "name": "SakuToko - Kasir & Scanner WiFi",
+  "short_name": "SakuToko",
+  "description": "Aplikasi kasir POS, stok, laporan, dan kasir HP lewat WiFi lokal tanpa internet.",
   "lang": "id-ID",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
   "background_color": "#f6f7f5",
-  "theme_color": "#0f766e",
+  "theme_color": "#2b6b53",
   "categories": ["business", "finance", "productivity"],
   "icons": [
     {

@@ -1,4 +1,4 @@
--- TokoLoka FTS5 Full-Text Search & Performance Indexes
+-- SakuToko FTS5 Full-Text Search & Performance Indexes
 
 -- External-content FTS5 virtual table for instant product search (25,000+ SKUs in <2ms)
 CREATE VIRTUAL TABLE IF NOT EXISTS products_fts USING fts5(

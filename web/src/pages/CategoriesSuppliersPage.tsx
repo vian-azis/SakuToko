@@ -529,7 +529,7 @@ export default function CategoriesSuppliersPage({
 
   const printKwitansi = (p: DebtPayment) => {
     printHtmlDocument(
-      buildKwitansiHtml(p, store?.name || 'TokoLoka', store?.address || '', store?.phone || ''),
+      buildKwitansiHtml(p, store?.name || 'SakuToko', store?.address || '', store?.phone || ''),
       'a4',
     );
   };

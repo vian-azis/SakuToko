@@ -1,9 +1,9 @@
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use tokoloka_core::auth;
-use tokoloka_core::error::AppError;
-use tokoloka_core::models::{AuthContext, Product, UserRole};
+use sakutoko_core::auth;
+use sakutoko_core::error::AppError;
+use sakutoko_core::models::{AuthContext, Product, UserRole};
 
 use crate::error::ApiError;
 use crate::state::{sha256_hex, AppState};
@@ -125,7 +125,7 @@ pub fn scrub_product_cost_if_needed(ctx: &AuthContext, product: &mut Product) {
 /// Sembunyikan harga beli / HPP produk beserta seluruh komponen paket (bundle).
 pub fn scrub_product_detail_cost_if_needed(
     ctx: &AuthContext,
-    detail: &mut tokoloka_core::models::ProductDetail,
+    detail: &mut sakutoko_core::models::ProductDetail,
 ) {
     let can_view = ctx.device_id.is_none() && ctx.role.can_view_cost();
     if !can_view {

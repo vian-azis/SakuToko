@@ -201,7 +201,7 @@ async function request<T>(path: string, opts: HttpOptions = {}): Promise<T> {
     res = await fetch(url, { method, headers, body });
   } catch {
     throw new ApiError(
-      'Tidak dapat terhubung ke server TokoLoka. Pastikan aplikasi/server lokal sedang berjalan.',
+      'Tidak dapat terhubung ke server SakuToko. Pastikan aplikasi sedang berjalan.',
       0,
       'NETWORK_ERROR',
     );

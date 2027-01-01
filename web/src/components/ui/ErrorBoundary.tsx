@@ -18,7 +18,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   }
 
   componentDidCatch(err: Error) {
-    console.error('[TokoLoka ErrorBoundary]', err);
+    console.error('[SakuToko ErrorBoundary]', err);
   }
 
   render() {

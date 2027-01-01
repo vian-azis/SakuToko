@@ -115,11 +115,11 @@ export function App() {
     mq?.addEventListener?.('change', onMedia);
 
     const onStorage = (e: StorageEvent) => {
-      if (e.key === 'tokoloka-theme') {
+      if (e.key === 'sakutoko-theme' || e.key === 'tokoloka-theme') {
         const val =
           e.newValue === 'dark' || e.newValue === 'system' ? e.newValue : 'light';
         setTheme(val);
-      } else if (e.key === 'tokoloka-color-theme' && e.newValue) {
+      } else if ((e.key === 'sakutoko-color-theme' || e.key === 'tokoloka-color-theme') && e.newValue) {
         const valid: ColorThemeId[] = ['sage', 'rose', 'ocean', 'clay', 'plum'];
         if (valid.includes(e.newValue as ColorThemeId)) {
           setColorTheme(e.newValue as ColorThemeId);
@@ -371,7 +371,7 @@ export function App() {
           <Suspense
             fallback={
               <div className="min-h-dvh flex items-center justify-center bg-[var(--bg)]">
-                <Spinner size="lg" label="Membuka TokoLoka Mobile..." />
+                <Spinner size="lg" label="Membuka SakuToko Mobile..." />
               </div>
             }
           >
@@ -387,7 +387,7 @@ export function App() {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-4 bg-[var(--bg)] p-6">
         <BrandLogo size={52} />
-        <Spinner size="md" label="Menyiapkan TokoLoka..." />
+        <Spinner size="md" label="Menyiapkan SakuToko..." />
       </div>
     );
   }
@@ -401,10 +401,10 @@ export function App() {
           </div>
           <div>
             <h1 className="text-lg font-extrabold text-[var(--ink)]">
-              Tidak dapat terhubung ke TokoLoka
+              Tidak dapat terhubung ke SakuToko
             </h1>
             <p className="mt-1 text-sm text-[var(--ink-muted)]">
-              Pastikan aplikasi desktop atau server lokal <code className="font-mono">tokoloka-server</code> sedang aktif.
+              Pastikan aplikasi desktop atau server lokal <code className="font-mono">sakutoko-server</code> sedang aktif.
             </p>
           </div>
           <Button

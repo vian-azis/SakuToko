@@ -1043,7 +1043,7 @@ pub fn seed_demo_data(db: &Database, actor: &AuthContext) -> AppResult<usize> {
                     stock,
                     min_stock,
                     rack,
-                    format!("Produk contoh TokoLoka - {name}"),
+                    format!("Produk contoh SakuToko - {name}"),
                     exp,
                     now
                 ],

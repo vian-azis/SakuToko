@@ -524,7 +524,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       setLabelLoading(true);
       api.printer
         .labelsHtml(labelItems, {
-          store_name: store?.name || 'TokoLoka',
+          store_name: store?.name || 'SakuToko',
           show_store_name: labelShowStore,
           show_price: labelShowPrice,
           show_rack: labelShowRack,
@@ -1009,12 +1009,12 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                   <Input
                     label="Satuan Dasar"
                     required
-                    list="tokoloka-common-units"
+                    list="sakutoko-common-units"
                     value={form.base_unit}
                     onChange={(e) => setForm((f) => ({ ...f, base_unit: e.target.value }))}
                     placeholder="Pcs, Kg, Liter..."
                   />
-                  <datalist id="tokoloka-common-units">
+                  <datalist id="sakutoko-common-units">
                     {COMMON_UNITS.map((u) => (
                       <option key={u} value={u} />
                     ))}

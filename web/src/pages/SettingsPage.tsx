@@ -416,7 +416,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         body { font-family: ui-monospace, monospace; font-size: ${width === '58mm' ? '10px' : '11.5px'}; width: ${width === '58mm' ? '54mm' : '74mm'}; margin: 0 auto; color: #000; }
         .center { text-align: center; } .line { border-top: 1px dashed #333; margin: 6px 0; } .row { display: flex; justify-content: space-between; }
       </style></head><body>
-      <div class="center"><strong>${(form.name || 'TokoLoka').replace(/</g, '&lt;')}</strong><br>${(form.address || '').replace(/</g, '&lt;')}<br>${(form.phone || '').replace(/</g, '&lt;')}</div>
+      <div class="center"><strong>${(form.name || 'SakuToko').replace(/</g, '&lt;')}</strong><br>${(form.address || '').replace(/</g, '&lt;')}<br>${(form.phone || '').replace(/</g, '&lt;')}</div>
       ${form.receipt_header ? `<div class="center" style="margin-top:4px">${form.receipt_header.replace(/</g, '&lt;')}</div>` : ''}
       <div class="line"></div>
       <div class="row"><span>TEST PRINT</span><span>${width}</span></div>
@@ -1155,7 +1155,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             {usersLoading ? (
               <Skeleton className="h-40" />
             ) : (
-              <TableContainer caption="Daftar pengguna TokoLoka">
+              <TableContainer caption="Daftar pengguna SakuToko">
                 <thead>
                   <tr>
                     <th>Nama Lengkap</th>
@@ -1286,7 +1286,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             <EmptyState icon={<History className="h-6 w-6" />} title="Belum ada log sesuai filter" />
           ) : (
             <>
-              <TableContainer caption="Tabel audit log TokoLoka" maxHeightClass="max-h-[480px]">
+              <TableContainer caption="Tabel audit log SakuToko" maxHeightClass="max-h-[480px]">
                 <thead>
                   <tr>
                     <th>Waktu</th>
@@ -1598,7 +1598,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 description="Klik tombol 'Backup Sekarang' di atas untuk membuat cadangan aman pertama Anda."
               />
             ) : (
-              <TableContainer caption="Daftar file backup TokoLoka">
+              <TableContainer caption="Daftar file backup SakuToko">
                 <thead>
                   <tr>
                     <th>Nama File</th>
@@ -1830,7 +1830,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         <div className="flex items-start gap-2.5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--ink)]">
           <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
           <p>
-            <strong>Jaminan Restore Aman:</strong> TokoLoka akan otomatis membuat <em>safety snapshot</em>{' '}
+            <strong>Jaminan Restore Aman:</strong> SakuToko akan otomatis membuat <em>safety snapshot</em>{' '}
             (<code>before_restore_*.zip</code>) dari kondisi data saat ini sebelum memulihkan backup, jadi Anda tidak akan pernah kehilangan data!
           </p>
         </div>

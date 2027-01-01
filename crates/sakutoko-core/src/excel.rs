@@ -209,7 +209,7 @@ fn write_guide_sheet(
     ws.write_string_with_format(
         1,
         0,
-        "Petunjuk pengisian template Excel TokoLoka. Tanda (*) berarti kolom wajib diisi.",
+        "Petunjuk pengisian template Excel SakuToko. Tanda (*) berarti kolom wajib diisi.",
         &styles.subtitle,
     )
     .map_err(map_xlsx_err)?;
@@ -670,14 +670,14 @@ pub fn generate_template(kind: TemplateKind) -> AppResult<Vec<u8>> {
                 &styles,
                 "Panduan Import Stock Opname",
                 &[
-                    ("SKU / Barcode *", "Wajib", "Isi dengan SKU atau Barcode produk yang sudah terdaftar di TokoLoka."),
+                    ("SKU / Barcode *", "Wajib", "Isi dengan SKU atau Barcode produk yang sudah terdaftar di SakuToko."),
                     ("Nama Produk (Referensi)", "Opsional", "Hanya sebagai bantuan baca; sistem mencocokkan lewat SKU / Barcode."),
                     ("Stok Sistem (Referensi)", "Opsional", "Sistem otomatis membaca stok aktual database saat preview & commit."),
                     ("Stok Fisik *", "Wajib", "Jumlah fisik hasil hitung ulang (mendukung desimal, minimal 0)."),
                     ("Catatan", "Opsional", "Alasan selisih, mis. barang rusak, kedaluwarsa, atau salah hitung."),
                 ],
                 &[
-                    "• Saat di-commit, TokoLoka membuat sesi Stock Opname FINAL dan mencatat seluruh selisih ke Kartu Stok.",
+                    "• Saat di-commit, SakuToko membuat sesi Stock Opname FINAL dan mencatat seluruh selisih ke Kartu Stok.",
                     "• Pastikan semua kasir selesai memproses transaksi sebelum menjalankan opname massal.",
                 ],
             )?;
@@ -954,7 +954,7 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
             let hmap = build_header_map(&sheet_rows[0]);
             if !has_any_header(&hmap, &["nama produk", "nama", "name", "product name"]) {
                 return Err(AppError::Validation(
-                    "Kolom wajib 'Nama Produk' tidak ditemukan pada baris judul. Gunakan template resmi TokoLoka."
+                    "Kolom wajib 'Nama Produk' tidak ditemukan pada baris judul. Gunakan template resmi SakuToko."
                         .to_string(),
                 ));
             }
@@ -1373,7 +1373,7 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
 
             if !matched_any_sheet {
                 return Err(AppError::Validation(
-                    "Tidak ditemukan sheet 'Kategori' atau 'Suplier' yang valid. Gunakan template resmi TokoLoka."
+                    "Tidak ditemukan sheet 'Kategori' atau 'Suplier' yang valid. Gunakan template resmi SakuToko."
                         .to_string(),
                 ));
             }
@@ -1777,7 +1777,7 @@ pub fn commit_import(
         let note_text = req
             .note
             .clone()
-            .unwrap_or_else(|| "Import data Excel TokoLoka".to_string());
+            .unwrap_or_else(|| "Import data Excel SakuToko".to_string());
 
         match req.kind {
             ImportKind::Products => {
@@ -3052,7 +3052,7 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     .query_row("SELECT name FROM store_profile WHERE id = 1", [], |r| {
                         r.get(0)
                     })
-                    .unwrap_or_else(|_| "TokoLoka".to_string());
+                    .unwrap_or_else(|_| "SakuToko".to_string());
                 let (gs, id, cd, ret, tx, h, cnt): (i64, i64, i64, i64, i64, i64, i64) = conn
                     .query_row(
                         "SELECT COALESCE(SUM(subtotal),0),

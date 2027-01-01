@@ -1,22 +1,22 @@
-# Arsitektur Sistem TokoLoka
+# Arsitektur Sistem SakuToko
 
-Dokumen ini menjelaskan rancangan teknis **TokoLoka** agar mudah dipelihara, diaudit keamanannya, dan dikembangkan di masa depan.
+Dokumen ini menjelaskan rancangan teknis **SakuToko** agar mudah dipelihara, diaudit keamanannya, dan dikembangkan di masa depan.
 
 ---
 
 ## 1. Gambaran Umum Workspace
 
-TokoLoka memisahkan logika bisnis inti, server WiFi lokal, wrapper desktop Windows, dan antarmuka web secara tegas:
+SakuToko memisahkan logika bisnis inti, server WiFi lokal, wrapper desktop Windows, dan antarmuka web secara tegas:
 
 ```text
-TokoLoka/
+SakuToko/
 ├── Cargo.toml                     # Workspace Rust (default-members: core & server)
 ├── crates/
-│   ├── tokoloka-core/             # Engine bisnis murni (bebas GUI / bebas WebKitGTK)
+│   ├── sakutoko-core/             # Engine bisnis murni (bebas GUI / bebas WebKitGTK)
 │   │   ├── migrations/            # 001_init.sql .. 004_rnd_phase2.sql (skema v4)
 │   │   └── src/                   # db, auth, store, products, sales, inventory, reports,
 │   │                              # excel, media, printer, backup, models, error
-│   └── tokoloka-server/           # Server LAN Axum (REST /api/* + WebSocket /ws + static SPA)
+│   └── sakutoko-server/           # Server LAN Axum (REST /api/* + WebSocket /ws + static SPA)
 ├── src-tauri/                     # Wrapper tipis Tauri v2 Windows (.exe + NSIS + portable)
 ├── web/                           # React 19 + TypeScript + Vite + Tailwind CSS v4 (desktop & HP)
 ├── scripts/
@@ -24,8 +24,8 @@ TokoLoka/
 └── docs/                          # Dokumentasi pengguna, arsitektur, performa
 ```
 
-### Mengapa `tokoloka-core` bebas dependensi GUI?
-1. Semua uji unit, migrasi SQLite, perhitungan HPP, Excel, WebP, ESC/POS, dan backup dapat dijalankan cepat di Linux CI (`cargo test -p tokoloka-core`) tanpa perlu memasang `webkit2gtk`.
+### Mengapa `sakutoko-core` bebas dependensi GUI?
+1. Semua uji unit, migrasi SQLite, perhitungan HPP, Excel, WebP, ESC/POS, dan backup dapat dijalankan cepat di Linux CI (`cargo test -p sakutoko-core`) tanpa perlu memasang `webkit2gtk`.
 2. Desktop (Tauri) dan server LAN (Axum) memakai **satu sumber kebenaran** logika bisnis yang sama — mencegah perbedaan perilaku antara kasir PC dan kasir HP.
 
 ---
@@ -37,9 +37,9 @@ flowchart LR
     subgraph Desktop["PC Kasir (Windows)"]
         UI_PC["React 19 WebView2<br/>(isTauri() = true)"]
         TAURI["src-tauri<br/>(IPC Commands & WinSpool)"]
-        SRV["tokoloka-server<br/>(Axum HTTP + WS)"]
-        CORE["tokoloka-core<br/>(Rust Engine)"]
-        DB[("SQLite WAL + FTS5<br/>tokoloka.db")]
+        SRV["sakutoko-server<br/>(Axum HTTP + WS)"]
+        CORE["sakutoko-core<br/>(Rust Engine)"]
+        DB[("SQLite WAL + FTS5<br/>sakutoko.db")]
         MEDIA["media/products/*.webp<br/>(SHA-256 dedup)"]
         BAK["backups/*.zip<br/>(VACUUM INTO + SHA-256)"]
     end
@@ -71,7 +71,7 @@ Satu codebase React 19 melayani dua mode akses sekaligus:
 
 | Lingkungan | Deteksi | Jalur Panggilan Data | Jalur Real-time |
 | :--- | :--- | :--- | :--- |
-| **Aplikasi Desktop `.exe`** | `isTauri() === true` | Tauri IPC `invoke()` langsung ke `tokoloka-core` | WebSocket lokal ke `tokoloka-server` saat server WiFi aktif |
+| **Aplikasi Desktop `.exe`** | `isTauri() === true` | Tauri IPC `invoke()` langsung ke `sakutoko-core` | WebSocket lokal ke `sakutoko-server` saat server WiFi aktif |
 | **Browser HP via WiFi / Dev Server** | `isTauri() === false` | REST JSON `/api/*` dengan `Authorization: Bearer <token>` | WebSocket `/ws` dengan auto-reconnect |
 
 Server Axum juga melayani build statis `web/dist` (fallback SPA ke `index.html`) serta mengaktifkan kompresi **Gzip / Brotli** dan header cache *immutable* untuk `/assets/*`.
@@ -80,23 +80,23 @@ Server Axum juga melayani build statis `web/dist` (fallback SPA ke `index.html`)
 
 ## 4. Strategi Lokasi Data (Mode Terpasang vs Portable)
 
-Urutan penentuan direktori data oleh `tokoloka-core`:
+Urutan penentuan direktori data oleh `sakutoko-core`:
 
-1. **Override Environment (`TOKOLOKA_DATA_DIR`)** — digunakan untuk pengujian otomatis, Linux, dan mode server standalone (`--data-dir`).
-2. **Mode Portable (`portable.flag`)** — jika terdapat file `portable.flag` tepat di sebelah executable (`tokoloka.exe`), seluruh data disimpan di `./data/` di folder yang sama. Cocok untuk flashdisk dan migrasi antar PC.
-3. **Mode Standar Windows (`%APPDATA%\TokoLoka\`)** — aktif bila tidak ada `portable.flag`, menjaga data terpisah dari folder program sehingga update installer tidak menghapus database toko.
+1. **Override Environment (`SAKUTOKO_DATA_DIR`)** — digunakan untuk pengujian otomatis, Linux, dan mode server standalone (`--data-dir`).
+2. **Mode Portable (`portable.flag`)** — jika terdapat file `portable.flag` tepat di sebelah executable (`sakutoko.exe`), seluruh data disimpan di `./data/` di folder yang sama. Cocok untuk flashdisk dan migrasi antar PC.
+3. **Mode Standar Windows (`%APPDATA%\SakuToko\`)** — aktif bila tidak ada `portable.flag`, menjaga data terpisah dari folder program sehingga update installer tidak menghapus database toko.
 
 Struktur isi direktori data:
 ```text
 <data_dir>/
-├── tokoloka.db        # Database utama SQLite (mode WAL)
-├── tokoloka.db-wal    # Write-Ahead Log
-├── tokoloka.db-shm    # Shared-memory index WAL
+├── sakutoko.db        # Database utama SQLite (mode WAL)
+├── sakutoko.db-wal    # Write-Ahead Log
+├── sakutoko.db-shm    # Shared-memory index WAL
 ├── media/
 │   ├── logo.webp      # Logo toko terkompresi
 │   └── products/      # <sha256>.webp & <sha256>_thumb.webp
 └── backups/
-    └── tokoloka_*.zip # Backup terverifikasi SHA-256
+    └── sakutoko_*.zip # Backup terverifikasi SHA-256
 ```
 
 ---
@@ -119,7 +119,7 @@ Struktur isi direktori data:
 ```mermaid
 sequenceDiagram
     participant PC as Desktop POS (OWNER/MANAGER)
-    participant SRV as tokoloka-server (Axum)
+    participant SRV as sakutoko-server (Axum)
     participant DB as SQLite (paired_devices)
     participant HP as Browser HP
 
@@ -149,7 +149,7 @@ sequenceDiagram
 
 ---
 
-## 6. Submodul I/O Native (`tokoloka-core`)
+## 6. Submodul I/O Native (`sakutoko-core`)
 
 - **`excel.rs`** — `rust_xlsxwriter` untuk template & export bergaya (frozen pane, format `#,##0`, rumus `SUM`) + `calamine` untuk preview/import `.xlsx/.xls/.ods` serta fallback `.csv`.
 - **`media.rs`** — Validasi *magic bytes* (JPEG/PNG/WebP/GIF/BMP, batas 10 MB), resize 600×600 & 240×240, encode WebP, penyimpanan *content-addressed* berbasis SHA-256.
@@ -161,9 +161,9 @@ sequenceDiagram
 ## 7. Fitur Lanjutan Fase 2 (`004_rnd_phase2.sql`, Skema v4)
 
 - **Layar Pembeli (*Customer Display*) Terisolasi:**
-  - Same-PC: `BroadcastChannel('tokoloka-display')` + `localStorage` snapshot (nol login, nol latency jaringan).
+  - Same-PC: `BroadcastChannel('sakutoko-display')` + `localStorage` snapshot (nol login, nol latency jaringan).
   - Tablet/HP WiFi: endpoint `GET /api/wifi/display-info` menerbitkan `display_token` tersimpan di `app_kv` (`wifi_display_token`, diverifikasi SHA-256 konstan-waktu). Koneksi `/ws?token=<display_token>` berstatus `client_type: "display"` (*read-only* — **hanya** menerima event `display_cart_updated` dan mendapat `401` di semua endpoint `/api/*`).
 - **Produk Paket / Bundle (BOM Sederhana):** `product_bundles` memetakan komponen non-bundle; melarang *self-reference* & *nested bundle*. Saat checkout, HPP paket di-snapshot dari jumlah `buy_price_avg * qty` komponen dan stok komponen dipotong atomik (`SALE_BUNDLE`), lalu dikembalikan saat `void_sale` / retur (`restock=true`). `bundle_items[*].component_buy_price_avg` ikut disaring menjadi `0` untuk peran `CASHIER` & HP pairing.
 - **Poin Member (Loyalty):** `customers.points` + buku besar `point_transactions` + pengaturan `loyalty_enabled`, `loyalty_earn_per_rp`, `loyalty_point_value_rp`. Penukaran poin mengurangi dasar pajak sebelum checkout dan dibalik tepat saat `void_sale`.
 - **Pencarian Tahan Salah Ketik (*Fuzzy Fallback*):** Bila FTS5 mengembalikan `0` baris untuk kueri ≥ 3 karakter, `products::list_products` menjalankan scoring Damerau-Levenshtein (OSA) + subsequence terbatas (`LIMIT 5000`) dan menandai `PagedResult.fuzzy_matched = true`.
-- **Saran Restock PO & Optimizer Database:** `reports::reorder_suggestions` memakai `INDEXED BY idx_products_low_stock` untuk mengelompokkan barang menipis per suplier terakhir (termasuk ekspor `draft_po_tokoloka.xlsx`); `db::optimize_database` menjalankan `PRAGMA optimize`, `ANALYZE`, `wal_checkpoint(TRUNCATE)`, `VACUUM`, dan `integrity_check`.
+- **Saran Restock PO & Optimizer Database:** `reports::reorder_suggestions` memakai `INDEXED BY idx_products_low_stock` untuk mengelompokkan barang menipis per suplier terakhir (termasuk ekspor `draft_po_sakutoko.xlsx`); `db::optimize_database` menjalankan `PRAGMA optimize`, `ANALYZE`, `wal_checkpoint(TRUNCATE)`, `VACUUM`, dan `integrity_check`.

@@ -6,11 +6,11 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use tauri::State;
-use tokoloka_core::db::Database;
-use tokoloka_core::error::AppError;
-use tokoloka_core::models::*;
-use tokoloka_core::{auth, backup, excel, inventory, printer, products, reports, sales, store};
-use tokoloka_server::{PairingCodeResponse, WifiServerManager, WifiServerStatus};
+use sakutoko_core::db::Database;
+use sakutoko_core::error::AppError;
+use sakutoko_core::models::*;
+use sakutoko_core::{auth, backup, excel, inventory, printer, products, reports, sales, store};
+use sakutoko_server::{PairingCodeResponse, WifiServerManager, WifiServerStatus};
 use tracing_subscriber::EnvFilter;
 
 pub struct DesktopState {
@@ -891,7 +891,7 @@ fn verify_backup(
     file_name: String,
 ) -> Result<BackupManifest, String> {
     let _ = state.require_role(&[UserRole::Owner])?;
-    if !tokoloka_server::state::is_valid_safe_filename(&file_name) {
+    if !sakutoko_server::state::is_valid_safe_filename(&file_name) {
         return Err("Nama berkas backup tidak valid.".to_string());
     }
     let path = state.db.backups_dir().join(file_name);
@@ -904,7 +904,7 @@ fn restore_backup(
     file_name: String,
 ) -> Result<BackupManifest, String> {
     let _ = state.require_role(&[UserRole::Owner])?;
-    if !tokoloka_server::state::is_valid_safe_filename(&file_name) {
+    if !sakutoko_server::state::is_valid_safe_filename(&file_name) {
         return Err("Nama berkas backup tidak valid.".to_string());
     }
     let path = state.db.backups_dir().join(file_name);
@@ -934,7 +934,7 @@ fn wifi_diagnostics(state: State<'_, DesktopState>) -> Result<serde_json::Value,
         .map(|p| p.join("index.html").exists())
         .unwrap_or(false);
     let firewall_cmd = format!(
-        "New-NetFirewallRule -DisplayName 'TokoLoka WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
+        "New-NetFirewallRule -DisplayName 'SakuToko WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
         st.port
     );
     Ok(serde_json::json!({
@@ -1063,7 +1063,7 @@ fn reorder_suggestions(
 #[tauri::command]
 fn optimize_database(state: State<'_, DesktopState>) -> Result<DbDiagnostics, String> {
     let _ = state.require_role(&[UserRole::Owner])?;
-    tokoloka_core::db::optimize_database(&state.db).map_err(err_str)
+    sakutoko_core::db::optimize_database(&state.db).map_err(err_str)
 }
 
 #[tauri::command]
@@ -1145,7 +1145,7 @@ fn print_raw_escpos_test_page(
     });
     let bytes = printer::build_escpos_test_page(&store_profile, width_mm);
     let result =
-        printer_win::send_raw_escpos(&store_profile.printer_name, "Tes Printer TokoLoka", &bytes)?;
+        printer_win::send_raw_escpos(&store_profile.printer_name, "Tes Printer SakuToko", &bytes)?;
     Ok(serde_json::json!({
         "ok": result.sent,
         "bytes_len": bytes.len(),
@@ -1177,7 +1177,7 @@ fn get_display_info(state: State<'_, DesktopState>) -> Result<serde_json::Value,
         .state()
         .get_or_create_display_token()
         .map_err(err_str)?;
-    let lan_ips = tokoloka_server::detect_lan_ips();
+    let lan_ips = sakutoko_server::detect_lan_ips();
     let primary_ip = lan_ips
         .first()
         .cloned()
@@ -1187,7 +1187,7 @@ fn get_display_info(state: State<'_, DesktopState>) -> Result<serde_json::Value,
         "http://{primary_ip}:{}/display?token={display_token}",
         rt.port
     );
-    let qr_svg = tokoloka_server::state::render_qr_svg(&url).map_err(err_str)?;
+    let qr_svg = sakutoko_server::state::render_qr_svg(&url).map_err(err_str)?;
     Ok(serde_json::json!({
         "display_token": display_token,
         "url": url,
@@ -1304,10 +1304,10 @@ mod single_instance {
         }
     }
 
-    /// Menjamin hanya 1 jendela TokoLoka aktif per pengguna Windows.
+    /// Menjamin hanya 1 jendela SakuToko aktif per pengguna Windows.
     /// Jika sudah berjalan, fokuskan jendela lama lalu kembalikan None.
     pub fn acquire_or_focus_existing() -> Option<Guard> {
-        let name = to_wide("Local\\TokoLokaPosDesktopSingleInstance");
+        let name = to_wide("Local\\SakuTokoPosDesktopSingleInstance");
         unsafe {
             let handle = CreateMutexW(ptr::null(), 1, name.as_ptr());
             if handle.is_null() {
@@ -1316,9 +1316,8 @@ mod single_instance {
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
                 for title in [
-                    "TokoLoka — Aplikasi Kasir & Manajemen Toko",
-                    "TokoLoka - Aplikasi Kasir & Manajemen Toko",
-                    "TokoLoka",
+                    "SakuToko - Aplikasi Kasir & Manajemen Toko",
+                    "SakuToko",
                 ] {
                     let w = to_wide(title);
                     let hwnd = FindWindowW(ptr::null(), w.as_ptr());
@@ -1348,14 +1347,14 @@ pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("tokoloka=info,tokoloka_server=info")),
+                .unwrap_or_else(|_| EnvFilter::new("sakutoko=info,sakutoko_server=info")),
         )
         .try_init();
 
     let _single_instance_guard = match single_instance::acquire_or_focus_existing() {
         Some(g) => g,
         None => {
-            tracing::info!("TokoLoka sudah aktif di jendela lain; memfokuskan jendela lama.");
+            tracing::info!("SakuToko sudah aktif di jendela lain; memfokuskan jendela lama.");
             return;
         }
     };
@@ -1373,7 +1372,7 @@ pub fn run() {
             (
                 fallback_db,
                 Some(format!(
-                    "Folder penyimpanan tidak bisa diakses ({err}). TokoLoka dibuka dalam mode sementara agar Anda tetap dapat memeriksa atau memulihkan backup."
+                    "Folder penyimpanan tidak bisa diakses ({err}). SakuToko dibuka dalam mode sementara agar Anda tetap dapat memeriksa atau memulihkan backup."
                 )),
             )
         }
@@ -1388,7 +1387,7 @@ pub fn run() {
     }
 
     let wifi = WifiServerManager::new(db.clone(), resolve_bundled_web_dist(), "0.0.0.0", 8787)
-        .expect("Gagal menyiapkan server WiFi lokal TokoLoka");
+        .expect("Gagal menyiapkan server WiFi lokal SakuToko");
 
     wifi.set_startup_notice(startup_notice.clone());
     wifi.set_remote_print_hook(Arc::new(|printer_name, doc_name, bytes| {
@@ -1402,7 +1401,7 @@ pub fn run() {
     tauri::async_runtime::spawn(async move {
         match wifi_boot.start_auto_port("0.0.0.0", 8787, 15).await {
             Ok(st) => {
-                tracing::info!("Server WiFi lokal TokoLoka aktif di {}", st.url);
+                tracing::info!("Server WiFi lokal SakuToko aktif di {}", st.url);
             }
             Err(err) => {
                 tracing::warn!("Server WiFi lokal tidak bisa dibuka otomatis: {err}");
@@ -1518,5 +1517,5 @@ pub fn run() {
             publish_display_snapshot,
         ])
         .run(tauri::generate_context!())
-        .expect("Gagal menjalankan aplikasi desktop TokoLoka");
+        .expect("Gagal menjalankan aplikasi desktop SakuToko");
 }

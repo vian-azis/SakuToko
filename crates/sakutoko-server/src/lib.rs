@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use chrono::Utc;
+use sakutoko_core::auth;
+use sakutoko_core::db::Database;
+use sakutoko_core::error::{AppError, AppResult};
+use sakutoko_core::models::{AuthContext, PairedDevice, UserRole};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
-use tokoloka_core::auth;
-use tokoloka_core::db::Database;
-use tokoloka_core::error::{AppError, AppResult};
-use tokoloka_core::models::{AuthContext, PairedDevice, UserRole};
 
 pub use state::{detect_lan_ips, AppState, PairingCodeResponse, RemotePrintHook, WifiServerStatus};
 
@@ -44,7 +44,7 @@ struct RunningServer {
     port: u16,
 }
 
-/// Pengelola lifecycle server HTTP/WebSocket WiFi lokal TokoLoka.
+/// Pengelola lifecycle server HTTP/WebSocket WiFi lokal SakuToko.
 #[derive(Clone)]
 pub struct WifiServerManager {
     state: AppState,
@@ -144,7 +144,7 @@ impl WifiServerManager {
                 let _ = shutdown_rx.await;
             });
             if let Err(err) = serve.await {
-                tracing::error!("Kesalahan server HTTP/WS TokoLoka: {err}");
+                tracing::error!("Kesalahan server HTTP/WS SakuToko: {err}");
             }
         });
 

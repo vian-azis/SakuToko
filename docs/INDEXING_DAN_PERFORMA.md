@@ -1,14 +1,14 @@
-# Indexing & Performa SQLite TokoLoka
+# Indexing & Performa SQLite SakuToko
 
 Dokumen ini mencatat konfigurasi PRAGMA SQLite, strategi indexing (FTS5, *composite index*, dan *partial index*), serta hasil nyata `EXPLAIN QUERY PLAN`, benchmark **25.000 SKU**, dan pengukuran kompresi HTTP pada server WiFi lokal.
 
-> **Status Pengukuran:** Diverifikasi langsung menggunakan `sqlite3` (3.45.1) pada salinan database hasil migrasi & seed demo `tokoloka-server` yang diperbesar menjadi **25.000 produk**, **20.011 penjualan**, dan **60.236 mutasi stok** (ukuran DB: **31,58 MB**). Seluruh 10 query utama berjalan **< 0,20 ms median** tanpa *full table scan* yang tidak diinginkan.
+> **Status Pengukuran:** Diverifikasi langsung menggunakan `sqlite3` (3.45.1) pada salinan database hasil migrasi & seed demo `sakutoko-server` yang diperbesar menjadi **25.000 produk**, **20.011 penjualan**, dan **60.236 mutasi stok** (ukuran DB: **31,58 MB**). Seluruh 10 query utama berjalan **< 0,20 ms median** tanpa *full table scan* yang tidak diinginkan.
 
 ---
 
 ## 1. Konfigurasi PRAGMA SQLite
 
-Nilai diverifikasi aktif pada koneksi database `tokoloka.db`:
+Nilai diverifikasi aktif pada koneksi database `sakutoko.db`:
 
 | PRAGMA | Nilai | Fungsi |
 | :--- | :--- | :--- |
@@ -68,9 +68,9 @@ Data uji (hasil `ANALYZE` aktif):
 
 ---
 
-## 4. Kompresi Respons HTTP & Caching Aset (`tokoloka-server`)
+## 4. Kompresi Respons HTTP & Caching Aset (`sakutoko-server`)
 
-Diukur langsung melalui `tokoloka-server --web-dist web/dist`:
+Diukur langsung melalui `sakutoko-server --web-dist web/dist`:
 
 | Pengujian | Ukuran Mentah | Ukuran Terkompresi | Hemat | Header Cache |
 | :--- | ---: | ---: | ---: | :--- |
@@ -84,11 +84,11 @@ Total ukuran build produksi `web/dist`: **1,7 MB** (dibagi per halaman *lazy-loa
 
 ## 5. Verifikasi Keamanan & Migrasi Data Nyata
 
-Pengujian end-to-end terhadap binary standalone `tokoloka-server`:
+Pengujian end-to-end terhadap binary standalone `sakutoko-server`:
 
 - Header keamanan aktif pada `/api/health`: `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`.
 - Pairing WiFi 6-digit sekali pakai: kode salah → `401`, kode benar → `200`, pemakaian ulang kode → `401`, HP mengakses `/api/backups` → `403`, setelah `Revoke` → REST `401` dan handshake WebSocket `/ws` ditolak `401 Unauthorized` (sementara Owner → `101 Switching Protocols`).
-- Uji roundtrip migrasi `scripts/legacy_jayamakmur_to_excel.py` dari dump SQL asli `jayw9489_db_jayamakmur.sql` ke `tokoloka-server`:
+- Uji roundtrip migrasi `scripts/legacy_jayamakmur_to_excel.py` dari dump SQL asli `jayw9489_db_jayamakmur.sql` ke `sakutoko-server`:
   - `products`: **212/212 valid, 0 error**, commit sukses **212 masuk & 7 kategori dibuat otomatis**.
   - `categories_suppliers`: **9/9 valid, 0 error**.
   - `customers`: **7/7 valid, 0 error**.

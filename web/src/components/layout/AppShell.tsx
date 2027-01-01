@@ -279,7 +279,7 @@ export function AppShell({
       >
         <div className="flex h-dvh w-[min(18.5rem,84vw)] flex-col bg-[var(--surface)] border-r border-[var(--border)] shadow-2xl">
           <div className="flex items-center justify-between h-16 px-4 border-b border-[var(--border)]">
-            <BrandLogo size={32} showText subtitle={store?.name || 'TokoLoka POS'} />
+            <BrandLogo size={32} showText subtitle={store?.name || 'SakuToko'} />
             <button
               type="button"
               onClick={() => setMobileOpen(false)}
@@ -335,7 +335,7 @@ export function AppShell({
                 {activeNavLabel}
               </h1>
               <p className="hidden sm:block text-xs text-[var(--ink-subtle)] truncate">
-                {store?.name || 'TokoLoka'}
+                {store?.name || 'SakuToko'}
                 {store?.tagline ? ` | ${store.tagline}` : ''}
               </p>
             </div>
@@ -416,7 +416,7 @@ export function AppShell({
               type="button"
               onClick={() => {
                 const url = `${window.location.origin}${window.location.pathname}#/display`;
-                window.open(url, 'tokoloka-display', 'noopener,width=1024,height=720');
+                window.open(url, 'sakutoko-display', 'noopener,width=1024,height=720');
               }}
               aria-label="Buka Layar Pembeli"
               title="Buka Layar Pembeli (monitor kedua / tab baru)"

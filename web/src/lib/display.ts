@@ -1,5 +1,5 @@
-export const DISPLAY_CHANNEL_NAME = 'tokoloka-display';
-const DISPLAY_STORAGE_KEY = 'tokoloka-display-snapshot';
+export const DISPLAY_CHANNEL_NAME = 'sakutoko-display';
+const DISPLAY_STORAGE_KEY = 'sakutoko-display-snapshot';
 
 export type CustomerDisplayMode = 'idle' | 'cart' | 'paid';
 

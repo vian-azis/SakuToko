@@ -65,7 +65,7 @@ jobs:
           pnpm --dir web exec tsc --noEmit
           pnpm --dir web build
 
-      - name: Build TokoLoka Tauri v2 Windows NSIS Installer
+      - name: Build SakuToko Tauri v2 Windows NSIS Installer
         working-directory: src-tauri
         run: |
           cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
@@ -93,49 +93,49 @@ jobs:
           if (-not $installer) {
             throw "Installer NSIS (.exe) tidak ditemukan setelah build Tauri!"
           }
-          Copy-Item $installer.FullName (Join-Path $outDir "TokoLoka_Setup_x64.exe") -Force
+          Copy-Item $installer.FullName (Join-Path $outDir "SakuToko_Setup_x64.exe") -Force
 
           # 2. Locate compiled application binary for Portable mode
           $exeSearch = @(
-            "target/x86_64-pc-windows-msvc/release/tokoloka.exe",
-            "target/x86_64-pc-windows-msvc/release/TokoLoka.exe",
-            "src-tauri/target/x86_64-pc-windows-msvc/release/tokoloka.exe",
-            "src-tauri/target/x86_64-pc-windows-msvc/release/TokoLoka.exe"
+            "target/x86_64-pc-windows-msvc/release/sakutoko.exe",
+            "target/x86_64-pc-windows-msvc/release/SakuToko.exe",
+            "src-tauri/target/x86_64-pc-windows-msvc/release/sakutoko.exe",
+            "src-tauri/target/x86_64-pc-windows-msvc/release/SakuToko.exe"
           )
           $appExe = $null
           foreach ($candidate in $exeSearch) {
             if (Test-Path $candidate) { $appExe = Get-Item $candidate; break }
           }
           if (-not $appExe) {
-            throw "Binary tokoloka.exe tidak ditemukan untuk paket Portable!"
+            throw "Binary sakutoko.exe tidak ditemukan untuk paket Portable!"
           }
 
           $portableStage = "portable-stage"
           if (Test-Path $portableStage) { Remove-Item $portableStage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
 
-          Copy-Item $appExe.FullName (Join-Path $portableStage "tokoloka.exe") -Force
+          Copy-Item $appExe.FullName (Join-Path $portableStage "sakutoko.exe") -Force
           New-Item -ItemType File -Force -Path (Join-Path $portableStage "portable.flag") | Out-Null
           Copy-Item "web/dist" (Join-Path $portableStage "web-dist") -Recurse -Force
 
           $readmePortable = @'
           ========================================================
-                    TokoLoka POS - Mode Portable (Flashdisk)
+                    SakuToko POS - Mode Portable (Flashdisk)
           ========================================================
 
           Cara Menjalankan:
           1. Ekstrak seluruh isi ZIP ini ke satu folder (misalnya di
-             Flashdisk D:\TokoLoka atau folder Desktop C:\TokoLoka).
+             Flashdisk D:\SakuToko atau folder Desktop C:\SakuToko).
           2. Pastikan file portable.flag DAN folder web-dist\ TETAP
-             berada satu folder dengan tokoloka.exe. Jangan dihapus!
-          3. Klik dua kali tokoloka.exe untuk membuka aplikasi.
+             berada satu folder dengan sakutoko.exe. Jangan dihapus!
+          3. Klik dua kali sakutoko.exe untuk membuka aplikasi.
 
           Penyimpanan Data:
-          - Selama portable.flag ada, seluruh database SQLite,
-            gambar produk WebP, dan backup otomatis disimpan di
-            subfolder ./data/ di sebelah tokoloka.exe.
+          - Selama portable.flag ada, seluruh data toko, foto produk,
+            dan backup otomatis disimpan di subfolder ./data/ di
+            sebelah sakutoko.exe.
           - Folder web-dist\ dipakai server WiFi lokal agar HP dapat
-            membuka Scanner Barcode / Companion PWA tanpa internet.
+            membuka Kasir & Scanner HP tanpa internet.
           - Cukup salin seluruh folder ini untuk pindah komputer!
 
           Jika Muncul Peringatan Windows SmartScreen:
@@ -158,11 +158,11 @@ jobs:
           '@
           Set-Content -Path (Join-Path $portableStage "README_PORTABLE.txt") -Value $readmePortable -Encoding UTF8
 
-          Compress-Archive -Path "$portableStage/*" -DestinationPath (Join-Path $outDir "TokoLoka_Portable_x64.zip") -CompressionLevel Optimal -Force
+          Compress-Archive -Path "$portableStage/*" -DestinationPath (Join-Path $outDir "SakuToko_Portable_x64.zip") -CompressionLevel Optimal -Force
 
           # 3. Generate SHA256SUMS.txt
           $checksumLines = @()
-          foreach ($file in @("TokoLoka_Setup_x64.exe", "TokoLoka_Portable_x64.zip")) {
+          foreach ($file in @("SakuToko_Setup_x64.exe", "SakuToko_Portable_x64.zip")) {
             $full = Join-Path $outDir $file
             $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLower()
             $checksumLines += "$hash  $file"
@@ -176,10 +176,10 @@ jobs:
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: TokoLoka-Windows-x64
+          name: SakuToko-Windows-x64
           path: |
-            dist-release/TokoLoka_Setup_x64.exe
-            dist-release/TokoLoka_Portable_x64.zip
+            dist-release/SakuToko_Setup_x64.exe
+            dist-release/SakuToko_Portable_x64.zip
             dist-release/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -188,22 +188,22 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist-release/TokoLoka_Setup_x64.exe
-            dist-release/TokoLoka_Portable_x64.zip
+            dist-release/SakuToko_Setup_x64.exe
+            dist-release/SakuToko_Portable_x64.zip
             dist-release/SHA256SUMS.txt
           generate_release_notes: true
           body: |
-            ## TokoLoka POS — Rilis Windows (${{ github.ref_name }})
+            ## SakuToko POS - Rilis Windows (${{ github.ref_name }})
 
             ### Unduhan
-            - **`TokoLoka_Setup_x64.exe`** — Installer standar Windows (rekomendasi untuk komputer kasir tetap).
-            - **`TokoLoka_Portable_x64.zip`** — Mode Portable tanpa instalasi (ekstrak ke flashdisk/folder, data otomatis disimpan di `./data/`).
-            - **`SHA256SUMS.txt`** — Checksum SHA-256 untuk memverifikasi integritas file unduhan.
+            - **`SakuToko_Setup_x64.exe`**: Installer standar Windows (rekomendasi untuk komputer kasir tetap).
+            - **`SakuToko_Portable_x64.zip`**: Mode Portable tanpa instalasi (ekstrak ke flashdisk/folder, data otomatis disimpan di `./data/`).
+            - **`SHA256SUMS.txt`**: Checksum SHA-256 untuk memverifikasi integritas file unduhan.
 
             ### Catatan Windows SmartScreen
             Karena installer belum memakai tanda tangan digital komersial (EV Code Signing), Windows dapat menampilkan layar **"Windows protected your PC"**. Klik **"More info"** lalu **"Run anyway"** setelah memastikan hash sesuai dengan `SHA256SUMS.txt`.
 
             ### Cara Verifikasi Checksum (PowerShell)
             ```powershell
-            Get-FileHash .\TokoLoka_Setup_x64.exe -Algorithm SHA256
+            Get-FileHash .\SakuToko_Setup_x64.exe -Algorithm SHA256
             ```

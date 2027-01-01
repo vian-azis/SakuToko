@@ -22,29 +22,22 @@ export function BrandLogo({
         className="shrink-0 rounded-xl shadow-xs"
         aria-hidden="true"
       >
-        <defs>
-          <linearGradient id="tl-brand-grad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-            <stop stopColor="#14b8a6" />
-            <stop offset="1" stopColor="#0f766e" />
-          </linearGradient>
-        </defs>
-        <rect width="64" height="64" rx="16" fill="url(#tl-brand-grad)" />
+        <rect width="64" height="64" rx="16" fill="var(--brand, #2b6b53)" />
         <path
-          d="M16 25h32l-2.6 22a4 4 0 0 1-4 3.5H22.6a4 4 0 0 1-4-3.5L16 25Z"
-          fill="#f0fdfa"
-          fillOpacity="0.96"
+          d="M16.5 22.5 C15.2 22.5 14.4 21.1 15.1 20 L18.9 14.4 C19.5 13.5 20.5 13 21.6 13 H42.4 C43.5 13 44.5 13.5 45.1 14.4 L48.9 20 C49.6 21.1 48.8 22.5 47.5 22.5 Z"
+          fill="#FFFFFF"
+          fillOpacity="0.82"
         />
         <path
-          d="M14 25a4 4 0 0 1 3.7-4h28.6a4 4 0 0 1 3.7 4v1.5a4.5 4.5 0 0 1-9 0 4.5 4.5 0 0 1-9 0 4.5 4.5 0 0 1-9 0 4.5 4.5 0 0 1-9 0V25Z"
-          fill="#ffffff"
+          d="M16 29.5 C16 27.8 17.3 26.5 19 26.5 H45 C46.7 26.5 48 27.8 48 29.5 V39.2 C48 41.8 46.7 44.2 44.5 45.6 L34.2 51.4 C32.8 52.2 31.2 52.2 29.8 51.4 L19.5 45.6 C17.3 44.2 16 41.8 16 39.2 Z"
+          fill="#FFFFFF"
         />
-        <path d="M24 37.5h16M24 43h10" stroke="#0f766e" strokeWidth="3.2" strokeLinecap="round" />
-        <circle cx="44" cy="43" r="3" fill="#14b8a6" />
+        <rect x="24" y="33.2" width="16" height="3.2" rx="1.6" fill="var(--brand, #2b6b53)" />
       </svg>
       {showText && (
         <div className="min-w-0 leading-tight">
           <div className="text-base font-extrabold tracking-tight text-[var(--ink)] truncate">
-            Toko<span className="text-[var(--brand)]">Loka</span>
+            Saku<span className="text-[var(--brand)]">Toko</span>
           </div>
           {subtitle && (
             <div className="text-[11px] font-medium text-[var(--ink-subtle)] truncate">{subtitle}</div>

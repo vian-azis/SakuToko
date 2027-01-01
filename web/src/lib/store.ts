@@ -4,12 +4,21 @@ import type { ToastMessage, ToastTone } from '../components/ui/Feedback';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 
-const SESSION_KEY = 'tokoloka-session';
-const THEME_KEY = 'tokoloka-theme';
-const COLOR_THEME_KEY = 'tokoloka-color-theme';
-const SIDEBAR_KEY = 'tokoloka-sidebar-collapsed';
-const DEVICE_KEY = 'tokoloka-device-token';
-const MOBILE_STAFF_KEY = 'tokoloka-mobile-staff';
+const SESSION_KEY = 'sakutoko-session';
+const THEME_KEY = 'sakutoko-theme';
+const COLOR_THEME_KEY = 'sakutoko-color-theme';
+const SIDEBAR_KEY = 'sakutoko-sidebar-collapsed';
+const DEVICE_KEY = 'sakutoko-device-token';
+const MOBILE_STAFF_KEY = 'sakutoko-mobile-staff';
+
+const LEGACY_KEYS: Record<string, string> = {
+  [SESSION_KEY]: 'tokoloka-session',
+  [THEME_KEY]: 'tokoloka-theme',
+  [COLOR_THEME_KEY]: 'tokoloka-color-theme',
+  [SIDEBAR_KEY]: 'tokoloka-sidebar-collapsed',
+  [DEVICE_KEY]: 'tokoloka-device-token',
+  [MOBILE_STAFF_KEY]: 'tokoloka-mobile-staff',
+};
 
 const VALID_PALETTES: ColorThemeId[] = ['sage', 'rose', 'ocean', 'clay', 'plum'];
 const PALETTE_META_COLOR: Record<ColorThemeId, string> = {
@@ -22,7 +31,10 @@ const PALETTE_META_COLOR: Record<ColorThemeId, string> = {
 
 function readStorage(storage: Storage | undefined, key: string): string | null {
   try {
-    return storage?.getItem(key) ?? null;
+    const val = storage?.getItem(key);
+    if (val !== null && val !== undefined) return val;
+    const legacyKey = LEGACY_KEYS[key];
+    return legacyKey ? storage?.getItem(legacyKey) ?? null : null;
   } catch {
     return null;
   }

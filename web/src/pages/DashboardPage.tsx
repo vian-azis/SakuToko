@@ -136,7 +136,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             Halo, {user?.full_name || user?.username}
           </h2>
           <p className="text-sm text-[var(--ink-muted)] mt-0.5">
-            {store?.name || 'TokoLoka'} · {formatDateIndo(range.date_from)}
+            {store?.name || 'SakuToko'} · {formatDateIndo(range.date_from)}
             {range.date_from !== range.date_to ? ` s.d. ${formatDateIndo(range.date_to)}` : ''}
           </p>
         </div>

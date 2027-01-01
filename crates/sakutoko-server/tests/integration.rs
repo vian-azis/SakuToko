@@ -2,13 +2,13 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
+use sakutoko_core::db::Database;
+use sakutoko_server::WifiServerManager;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
-use tokoloka_core::db::Database;
-use tokoloka_server::WifiServerManager;
 
 async fn spawn_test_server() -> (WifiServerManager, String, String, Client) {
-    let dir = std::env::temp_dir().join(format!("tokoloka-srv-test-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("sakutoko-srv-test-{}", uuid::Uuid::new_v4()));
     let db = Database::open_at_dir(&dir).expect("gagal buka DB test");
     let mgr = WifiServerManager::new(db, None, "127.0.0.1", 0).expect("gagal init manager");
     let status = mgr
@@ -417,7 +417,7 @@ async fn end_to_end_server_pairing_ws_revocation_pos_excel_backup() {
     assert!(bak_bytes.starts_with(b"PK\x03\x04"));
 
     let traversal = client
-        .get(format!("{base}/api/backups/download/..%2Ftokoloka.db"))
+        .get(format!("{base}/api/backups/download/..%2Fsakutoko.db"))
         .bearer_auth(&owner_token)
         .send()
         .await

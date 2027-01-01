@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ekstrak data aktif dari dump SQL MySQL/MariaDB JayaMakmur legacy ke file .xlsx TokoLoka.
+"""Ekstrak data aktif dari dump SQL MySQL/MariaDB JayaMakmur legacy ke file .xlsx SakuToko.
 
 Menggunakan library standar Python saja (tanpa perlu pip install openpyxl),
 sehingga dapat langsung dijalankan di Windows, macOS, maupun Linux.
@@ -7,7 +7,7 @@ sehingga dapat langsung dijalankan di Windows, macOS, maupun Linux.
 Contoh penggunaan:
     python3 scripts/legacy_jayamakmur_to_excel.py \
         --sql /home/antigravity/vian-azis/JayaMakmur/sql/jayw9489_db_jayamakmur.sql \
-        --out migrasi_jayamakmur_tokoloka.xlsx
+        --out migrasi_jayamakmur_sakutoko.xlsx
 """
 
 from __future__ import annotations
@@ -596,11 +596,11 @@ def build_sheets(
                 ],
                 [
                     "Barcode & SKU",
-                    "SQL lama tidak memiliki kolom barcode. SKU otomatis memakai format JM-XXXX dan barcode dikosongkan agar bisa diisi/digenerate di TokoLoka.",
+                    "SQL lama tidak memiliki kolom barcode. SKU otomatis memakai format JM-XXXX dan barcode dikosongkan agar bisa diisi/digenerate di SakuToko.",
                 ],
                 [
-                    "Cara Import ke TokoLoka",
-                    "Buka menu Import / Export Excel di TokoLoka -> unggah file ini untuk jenis import Produk, Kategori & Suplier, atau Pelanggan (nama sheet & header sudah sesuai 100% dengan template resmi).",
+                    "Cara Import ke SakuToko",
+                    "Buka menu Import / Export Excel di SakuToko -> unggah file ini untuk jenis import Produk, Kategori & Suplier, atau Pelanggan (nama sheet & header sudah sesuai 100% dengan template resmi).",
                 ],
             ],
             col_widths=[34, 82],
@@ -625,7 +625,7 @@ def build_sheets(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Konversi dump SQL JayaMakmur legacy ke file Excel (.xlsx) siap import untuk TokoLoka."
+        description="Konversi dump SQL JayaMakmur legacy ke file Excel (.xlsx) siap import untuk SakuToko."
     )
     parser.add_argument(
         "--sql",
@@ -636,7 +636,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path("migrasi_jayamakmur_tokoloka.xlsx"),
+        default=Path("migrasi_jayamakmur_sakutoko.xlsx"),
         help="Path output file .xlsx.",
     )
     parser.add_argument(

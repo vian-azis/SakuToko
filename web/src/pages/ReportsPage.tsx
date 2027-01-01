@@ -323,7 +323,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
     <div className="space-y-5">
       {/* Print-only Letterhead */}
       <div className="print-only mb-4 border-b border-slate-300 pb-3">
-        <h1 className="text-xl font-bold text-black">{store?.name || 'TokoLoka'}</h1>
+        <h1 className="text-xl font-bold text-black">{store?.name || 'SakuToko'}</h1>
         {store?.address && <p className="text-xs text-slate-700">{store.address}</p>}
         <p className="mt-1 text-sm font-semibold text-black">{TAB_TITLES[tab]}</p>
         <p className="text-xs text-slate-600">

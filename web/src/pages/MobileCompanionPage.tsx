@@ -117,7 +117,7 @@ interface MobileCartLine {
   discount_amount: number;
 }
 
-const MOBILE_CART_KEY = 'tokoloka-mobile-cart-v2';
+const MOBILE_CART_KEY = 'sakutoko-mobile-cart-v2';
 
 function computeMobileLinePrice(
   product: Product,
@@ -1361,7 +1361,7 @@ export default function MobileCompanionPage() {
       <header className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)]/95 px-3.5 py-2.5 backdrop-blur-sm">
         <div className="min-w-0">
           <p className="truncate text-sm font-extrabold text-[var(--ink)]">
-            {activeStore?.name || 'TokoLoka Mobile'}
+            {activeStore?.name || 'SakuToko Mobile'}
           </p>
           <p className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] truncate">
             <span

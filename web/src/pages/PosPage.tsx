@@ -255,7 +255,7 @@ function buildShiftZReportHtml(shift: CashierShift, storeName: string): string {
   <div class="row bold"><span>Selisih Kas</span><span>${esc(diffText)}</span></div>
   ${shift.notes ? `<div class="sep"></div><div>Catatan: ${esc(shift.notes)}</div>` : ''}
   <div class="sep"></div>
-  <div class="center">Dicetak dari TokoLoka POS</div>
+  <div class="center">Dicetak dari SakuToko</div>
 </body>
 </html>`;
 }
@@ -1421,7 +1421,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         downloadBlob(blob, `struk-${receiptInvoiceNo || receiptSaleId}.bin`);
         addToast({
           title: 'File raw ESC/POS diunduh',
-          description: 'Untuk cetak USB langsung tanpa download, jalankan lewat aplikasi desktop TokoLoka.',
+          description: 'Untuk cetak USB langsung tanpa download, jalankan lewat aplikasi desktop SakuToko.',
           tone: 'info',
         });
       }
@@ -2612,7 +2612,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 leftIcon={<Printer className="h-4 w-4" />}
                 onClick={() =>
                   printHtmlDocument(
-                    buildShiftZReportHtml(lastClosedShift, store?.name ?? 'TokoLoka'),
+                    buildShiftZReportHtml(lastClosedShift, store?.name ?? 'SakuToko'),
                     store?.receipt_paper_width === '58mm' ? '58mm' : '80mm',
                   )
                 }

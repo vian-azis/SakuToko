@@ -1,22 +1,22 @@
 [package]
-name = "tokoloka-server"
+name = "sakutoko-server"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Local WiFi Companion HTTP + WebSocket server & standalone runner for TokoLoka"
+description = "Local WiFi Companion HTTP + WebSocket server & standalone runner for SakuToko"
 
 [lib]
-name = "tokoloka_server"
+name = "sakutoko_server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "tokoloka-server"
+name = "sakutoko-server"
 path = "src/main.rs"
 
 [dependencies]
-tokoloka-core = { path = "../tokoloka-core" }
+sakutoko-core = { path = "../sakutoko-core" }
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
 tower = "0.5"

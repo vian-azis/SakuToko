@@ -1,4 +1,4 @@
--- TokoLoka WiFi Companion Devices, Pairing Codes, and Extensions
+-- SakuToko WiFi Companion Devices, Pairing Codes, and Extensions
 
 CREATE TABLE IF NOT EXISTS paired_devices (
     id TEXT PRIMARY KEY,

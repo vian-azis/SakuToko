@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Hak akses default untuk jendela utama TokoLoka Desktop",
+  "description": "Hak akses default untuk jendela utama SakuToko Desktop",
   "windows": ["main"],
   "permissions": [
     "core:default",

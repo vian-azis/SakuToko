@@ -116,7 +116,7 @@ fn write_backup_with_prefix(
     is_auto: bool,
 ) -> AppResult<BackupInfo> {
     fs::create_dir_all(dest_dir)?;
-    let tmp_db = make_temp_file_path("tokoloka_vac", "db");
+    let tmp_db = make_temp_file_path("sakutoko_vac", "db");
     let zip_path = unique_backup_path(dest_dir, prefix);
     let tmp_zip = zip_path.with_extension("zip.tmp");
 
@@ -240,9 +240,9 @@ pub fn create_backup(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| db.backups_dir());
     let prefix = if is_auto {
-        "tokoloka_auto"
+        "sakutoko_auto"
     } else {
-        "tokoloka_backup"
+        "sakutoko_backup"
     };
     write_backup_with_prefix(db, &target_dir, prefix, note, is_auto)
 }
@@ -254,9 +254,7 @@ pub fn auto_backup_rotate(db: &Database, keep_count: usize) -> AppResult<Option<
     let backups_dir = db.backups_dir();
 
     let last_date = db.get_kv("last_auto_backup_date")?.unwrap_or_default();
-    let has_any_auto = list_backups(db.data_dir())?
-        .iter()
-        .any(|b| b.file_name.starts_with("tokoloka_auto_"));
+    let has_any_auto = list_backups(db.data_dir())?.iter().any(|b| b.is_auto);
 
     if last_date == today && has_any_auto {
         return Ok(None);
@@ -273,10 +271,10 @@ pub fn auto_backup_rotate(db: &Database, keep_count: usize) -> AppResult<Option<
         Ok(())
     });
 
-    // Rotasi: hanya hapus berkas tokoloka_auto_*.zip melebihi keep_count
+    // Rotasi: hanya hapus berkas auto backup melebihi keep_count
     let mut autos: Vec<BackupInfo> = list_backups(db.data_dir())?
         .into_iter()
-        .filter(|b| b.file_name.starts_with("tokoloka_auto_"))
+        .filter(|b| b.is_auto)
         .collect();
     autos.sort_by(|a, b| b.file_name.cmp(&a.file_name));
 
@@ -342,7 +340,7 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
     }
 
     // Ekstrak database.db sementara dan jalankan PRAGMA integrity_check
-    let tmp_db = make_temp_file_path("tokoloka_verify", "db");
+    let tmp_db = make_temp_file_path("sakutoko_verify", "db");
     let check_res = (|| -> AppResult<()> {
         let mut entry = archive.by_name("database.db").map_err(|_| {
             AppError::Validation("Berkas database.db tidak ditemukan di dalam backup.".to_string())
@@ -373,7 +371,7 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
             .unwrap_or(0);
         if has_migrations == 0 {
             return Err(AppError::Validation(
-                "Database di dalam arsip bukan database TokoLoka yang valid.".to_string(),
+                "Database di dalam arsip bukan database SakuToko yang valid.".to_string(),
             ));
         }
         Ok(())
@@ -403,8 +401,8 @@ pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifes
     )?;
 
     // 3. Ekstrak database.db & media/ ke staging sementara
-    let tmp_db = make_temp_file_path("tokoloka_restore", "db");
-    let stage_media = std::env::temp_dir().join(format!("tokoloka_media_stage_{}", Uuid::new_v4()));
+    let tmp_db = make_temp_file_path("sakutoko_restore", "db");
+    let stage_media = std::env::temp_dir().join(format!("sakutoko_media_stage_{}", Uuid::new_v4()));
     let extract_res = (|| -> AppResult<()> {
         let file = File::open(zip_path)?;
         let mut archive = ZipArchive::new(file)
@@ -525,7 +523,8 @@ pub fn list_backups(data_dir: &Path) -> AppResult<Vec<BackupInfo>> {
         let (created_at, note) =
             read_manifest_meta(&path).unwrap_or_else(|| (String::new(), String::new()));
         let sha256 = sha256_file(&path).ok();
-        let is_auto = file_name.starts_with("tokoloka_auto_");
+        let is_auto =
+            file_name.starts_with("sakutoko_auto_") || file_name.starts_with("tokoloka_auto_");
 
         items.push(BackupInfo {
             file_name,
@@ -719,7 +718,7 @@ mod tests {
         for i in 1..=3 {
             let p = db
                 .backups_dir()
-                .join(format!("tokoloka_auto_2025010{i}_000000.zip"));
+                .join(format!("sakutoko_auto_2025010{i}_000000.zip"));
             fs::write(&p, b"old").expect("seed old");
         }
 
@@ -733,7 +732,7 @@ mod tests {
         let autos: Vec<_> = list_backups(tmp.path())
             .expect("list")
             .into_iter()
-            .filter(|b| b.file_name.starts_with("tokoloka_auto_"))
+            .filter(|b| b.is_auto)
             .collect();
         assert_eq!(autos.len(), 2);
     }
@@ -764,7 +763,7 @@ mod tests {
         let stale_zip = stale_dir
             .path()
             .join("backups")
-            .join("tokoloka_backup_old.zip");
+            .join("sakutoko_backup_old.zip");
         let f = File::create(&stale_zip).expect("create stale");
         let mut zw = ZipWriter::new(f);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);

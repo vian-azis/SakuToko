@@ -1,4 +1,4 @@
--- TokoLoka Phase 2 R&D Migration
+-- SakuToko Phase 2 R&D Migration
 -- Adds: Product Bundling (BOM sederhana), Customer Loyalty Points ledger,
 --       Loyalty settings in app_kv, and SALE_BUNDLE movement type.
 

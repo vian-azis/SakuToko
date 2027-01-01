@@ -1,8 +1,8 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use sakutoko_core::error::AppError;
 use serde::Serialize;
-use tokoloka_core::error::AppError;
 
 #[derive(Debug)]
 pub struct ApiError(pub AppError);

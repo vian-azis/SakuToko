@@ -243,7 +243,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
     setPoExporting(true);
     try {
       const blob = await api.excel.exportReorderPo();
-      downloadBlob(blob, `draft_po_tokoloka_${toIsoDateInput()}.xlsx`);
+      downloadBlob(blob, `draft_po_sakutoko_${toIsoDateInput()}.xlsx`);
       addToast({ title: 'Draft PO Excel diunduh!', description: 'Siap dikirim ke suplier.', tone: 'success' });
     } catch (err) {
       addToast({
@@ -285,7 +285,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
   const buildSupplierPoWaText = (group: SupplierReorderGroup): string => {
     const lines = [
       `Halo ${group.supplier_name},`,
-      `Kami dari *${store?.name || 'TokoLoka'}* ingin memesan barang berikut:`,
+      `Kami dari *${store?.name || 'SakuToko'}* ingin memesan barang berikut:`,
       '',
       ...group.items.map(
         (it, i) =>

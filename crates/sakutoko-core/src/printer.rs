@@ -457,7 +457,7 @@ pub fn build_escpos_receipt(
             push_line(&mut buf, &line);
         }
     }
-    push_line(&mut buf, "Didukung oleh TokoLoka POS");
+    push_line(&mut buf, "Didukung oleh SakuToko");
 
     // Feed 4 lines: ESC d 4
     buf.extend_from_slice(&[0x1B, 0x64, 0x04]);
@@ -519,7 +519,7 @@ pub fn build_escpos_test_page(store: &StoreProfile, paper_width_mm: u32) -> Vec<
     buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
     buf.extend_from_slice(&[0x1B, 0x45, 0x01]);
     buf.extend_from_slice(&[0x1D, 0x21, 0x01]);
-    push_line(&mut buf, "UJI PRINTER TOKOLOKA");
+    push_line(&mut buf, "UJI PRINTER SAKUTOKO");
     buf.extend_from_slice(&[0x1D, 0x21, 0x00]);
     buf.extend_from_slice(&[0x1B, 0x45, 0x00]);
     for line in wrap_text(&store.name, width) {
@@ -553,7 +553,7 @@ pub fn build_escpos_test_page(store: &StoreProfile, paper_width_mm: u32) -> Vec<
 
     // Sample Code128B barcode + QR test
     buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
-    let test_code = "TOKOLOKA-TEST";
+    let test_code = "SAKUTOKO-TEST";
     buf.extend_from_slice(&[0x1D, 0x68, 45]);
     buf.extend_from_slice(&[0x1D, 0x77, 2]);
     buf.extend_from_slice(&[0x1D, 0x48, 2]);
@@ -818,7 +818,7 @@ pub fn render_receipt_html(
     {barcode_html}
     {qr_html}
     <div class="center" style="margin-top:6px;">{footer}</div>
-    <div class="center muted" style="margin-top:4px;">Didukung oleh TokoLoka POS</div>
+    <div class="center muted" style="margin-top:4px;">Didukung oleh SakuToko</div>
   </div>
 </body>
 </html>"#,
@@ -1063,7 +1063,7 @@ pub fn render_invoice_a4_html(
     </div>
 
     <div class="note">
-      {footer} — Faktur ini dicetak secara otomatis oleh TokoLoka POS.
+      {footer} - Faktur ini dicetak otomatis oleh SakuToko.
     </div>
   </div>
 </body>
@@ -1380,7 +1380,7 @@ pub fn render_barcode_labels_html(
 <html lang="id">
 <head>
 <meta charset="utf-8" />
-<title>Cetak Label Barcode — TokoLoka</title>
+<title>Cetak Label Barcode - SakuToko</title>
 <style>
   @page {{ size: A4; margin: 8mm; }}
   * {{ box-sizing: border-box; }}
@@ -1609,7 +1609,7 @@ mod tests {
             receipt_show_cashier: true,
             receipt_show_barcode: true,
             receipt_show_qr: true,
-            receipt_qr_text: "https://tokoloka.id".to_string(),
+            receipt_qr_text: "https://sakutoko.id".to_string(),
             printer_mode: "escpos".to_string(),
             printer_name: "".to_string(),
             open_cash_drawer: true,
@@ -1826,7 +1826,7 @@ mod tests {
         // Diagnostic test page (58mm & 80mm)
         let test58 = build_escpos_test_page(&store, 58);
         assert_eq!(&test58[..2], &[0x1B, 0x40]);
-        assert!(test58.windows(13).any(|w| w == b"TOKOLOKA-TEST"));
+        assert!(test58.windows(13).any(|w| w == b"SAKUTOKO-TEST"));
         assert!(test58.ends_with(&[0x1D, 0x56, 0x42, 0x00]));
         let test80 = build_escpos_test_page(&store, 80);
         assert!(test80.windows(12).any(|w| w == b"80mm (48 kol"));

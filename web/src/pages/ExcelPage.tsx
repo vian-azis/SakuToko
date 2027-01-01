@@ -63,7 +63,7 @@ const TEMPLATES: TemplateMeta[] = [
     title: 'Master Produk & Stok Awal',
     description: 'Import katalog barang lengkap beserta SKU, barcode, kategori, HPP, harga jual, dan stok awal.',
     columnsHint: 'SKU, Barcode, Nama, Kategori, Satuan, HPP, Harga Jual, Stok Awal, Rak, Expired',
-    fileName: 'Template_Produk_TokoLoka.xlsx',
+    fileName: 'Template_Produk_SakuToko.xlsx',
     icon: <Package className="h-5 w-5" aria-hidden="true" />,
     toneClass: 'bg-[var(--brand-soft)] text-[var(--brand)]',
   },
@@ -72,7 +72,7 @@ const TEMPLATES: TemplateMeta[] = [
     title: 'Kategori & Suplier',
     description: 'Isi daftar kategori barang sekaligus data distributor / suplier dalam satu file praktis.',
     columnsHint: 'Tipe (KATEGORI/SUPLIER), Kode, Nama, Kontak, Telepon, Alamat',
-    fileName: 'Template_Kategori_Suplier_TokoLoka.xlsx',
+    fileName: 'Template_Kategori_Suplier_SakuToko.xlsx',
     icon: <Layers className="h-5 w-5" aria-hidden="true" />,
     toneClass: 'bg-[var(--info-soft)] text-[var(--info)]',
   },
@@ -81,7 +81,7 @@ const TEMPLATES: TemplateMeta[] = [
     title: 'Pelanggan & Limit Kasbon',
     description: 'Masukkan daftar pelanggan tetap lengkap dengan nomor HP, alamat, dan batas kredit kasbon.',
     columnsHint: 'Kode, Nama, Telepon, Alamat, Limit Kasbon, Catatan',
-    fileName: 'Template_Pelanggan_TokoLoka.xlsx',
+    fileName: 'Template_Pelanggan_SakuToko.xlsx',
     icon: <Users className="h-5 w-5" aria-hidden="true" />,
     toneClass: 'bg-[var(--success-soft)] text-[var(--success)]',
   },
@@ -90,7 +90,7 @@ const TEMPLATES: TemplateMeta[] = [
     title: 'Lembar Stock Opname',
     description: 'Upload hasil hitung fisik rak dari spreadsheet untuk mempercepat penyesuaian stok.',
     columnsHint: 'SKU/Barcode, Nama Produk, Stok Sistem, Stok Fisik, Catatan',
-    fileName: 'Template_Stock_Opname_TokoLoka.xlsx',
+    fileName: 'Template_Stock_Opname_SakuToko.xlsx',
     icon: <ClipboardCheck className="h-5 w-5" aria-hidden="true" />,
     toneClass: 'bg-[var(--warning-soft)] text-[var(--warning)]',
   },
@@ -845,7 +845,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
                           Penanganan Data Duplikat
                         </legend>
                         <p className="text-xs text-[var(--ink-muted)]">
-                          Jika SKU, barcode, atau kode sudah ada di database TokoLoka:
+                          Jika SKU, barcode, atau kode sudah ada di data SakuToko:
                         </p>
                         <label
                           className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition-colors ${

@@ -1,12 +1,12 @@
-# Panduan Pengguna TokoLoka (Untuk Pemilik Toko & Kasir)
+# Panduan Pengguna SakuToko (Untuk Pemilik Toko & Kasir)
 
-Selamat datang di **TokoLoka**! Panduan ini ditulis dengan bahasa sehari-hari agar mudah diikuti meskipun baru pertama kali memakai aplikasi kasir komputer.
+Selamat datang di **SakuToko**! Panduan ini ditulis dengan bahasa sehari-hari agar mudah diikuti meskipun baru pertama kali memakai aplikasi kasir komputer.
 
 ---
 
-## 1. Pertama Kali Membuka TokoLoka (Selesai dalam 1 Menit)
+## 1. Pertama Kali Membuka SakuToko (Selesai dalam 1 Menit)
 
-Saat TokoLoka dibuka pertama kali, Anda akan dipandu **3 langkah singkat**:
+Saat SakuToko dibuka pertama kali, Anda akan dipandu **3 langkah singkat**:
 1. **Profil Toko:** Isi nama toko, alamat, nomor HP/WhatsApp, dan logo (boleh dilewati dulu).
 2. **Akun Pemilik & PIN:** Buat username, password utama, serta **PIN 6 angka** untuk menyetujui tindakan sensitif (seperti retur, void nota, dan buka kunci cepat).
 3. **Mulai Cepat:**
@@ -26,7 +26,7 @@ Saat TokoLoka dibuka pertama kali, Anda akan dipandu **3 langkah singkat**:
 ### Tutup Shift (Sore / Ganti Kasir)
 - Klik indikator **Shift Aktif** di bagian atas atau tombol **Tutup Shift**.
 - Hitung uang tunai fisik di laci lalu masukkan angkanya.
-- TokoLoka otomatis menghitung **Kas Seharusnya** dan **Selisih Kas** (lebih `+` atau kurang `-`).
+- SakuToko otomatis menghitung **Kas Seharusnya** dan **Selisih Kas** (lebih `+` atau kurang `-`).
 - Simpan dan cetak laporan tutup shift (Z-Report) jika diperlukan.
 
 ---
@@ -48,7 +48,7 @@ Pilih cara yang paling nyaman:
 ### Pembayaran (`F8`)
 - **Tunai:** Tekan tombol cepat (*Uang Pas*, *10rb*, *20rb*, *50rb*, *100rb*) atau ketik nominal uang pelanggan — kembalian tampil besar dan jelas.
 - **Transfer / QRIS Toko:** Pilih metode lalu catat nomor referensi bila perlu.
-- **Kasbon (Piutang):** Pilih nama pelanggan. TokoLoka memberi peringatan bila total melewati batas limit kasbon.
+- **Kasbon (Piutang):** Pilih nama pelanggan. SakuToko memberi peringatan bila total melewati batas limit kasbon.
 - **Split Payment (Bayar Campuran):** Contoh — total `Rp150.000`, dibayar Tunai `Rp100.000` + QRIS `Rp50.000`.
 
 ### Tombol Pintas Keyboard Kasir
@@ -109,8 +109,8 @@ Pilih cara yang paling nyaman:
 2. Untuk memasukkan banyak barang sekaligus:
    - Unduh template **Master Produk**.
    - Isi di Excel / LibreOffice / Google Sheets, simpan sebagai `.xlsx` atau `.csv`.
-   - Unggah kembali ke TokoLoka.
-   - TokoLoka akan memeriksa setiap baris dan menampilkan kesalahan secara jelas (contoh: *"Baris 14: Harga jual tidak boleh negatif"*).
+   - Unggah kembali ke SakuToko.
+   - SakuToko akan memeriksa setiap baris dan menampilkan kesalahan secara jelas (contoh: *"Baris 14: Harga jual tidak boleh negatif"*).
    - Perbaiki bila ada error, lalu klik **Simpan / Import**.
 3. Untuk laporan bulanan atau arsip akuntan, buka tab **Export Excel**, pilih rentang tanggal, lalu klik tombol unduh.
 
@@ -128,9 +128,9 @@ Buka **Pengaturan → Struk & Printer**:
 ## 9. Backup Rutin (Wajib agar Data Toko Selalu Aman!)
 
 Kebiasaan terbaik pemilik toko:
-- TokoLoka otomatis mencadangkan data setiap hari di folder `backups/` (menyimpan 14 hari terakhir).
+- SakuToko otomatis mencadangkan data setiap hari di folder `backups/` (menyimpan 14 hari terakhir).
 - **Seminggu sekali**, buka **Pengaturan → Backup & Restore → Backup Sekarang**, lalu salin file `.zip`-nya ke **flashdisk cadangan** atau penyimpanan awan.
-- Saat harus memulihkan data lama, gunakan tombol **Restore Aman** — TokoLoka otomatis memverifikasi keutuhan file dan menyimpan cadangan kondisi saat ini terlebih dahulu.
+- Saat harus memulihkan data lama, gunakan tombol **Restore Aman** — SakuToko otomatis memverifikasi keutuhan file dan menyimpan cadangan kondisi saat ini terlebih dahulu.
 
 ---
 
@@ -152,7 +152,7 @@ Kebiasaan terbaik pemilik toko:
 - Di **Kategori & Relasi → Pelanggan & Kasbon**, klik **Tagih Kasbon via WA** untuk mengirim pengingat ramah berisi daftar nota belum lunas & totalnya.
 
 ### Saran Restock PO Otomatis
-- Di **Stok & Pembelian → Pembelian**, buka kartu **Saran Restock Otomatis (PO)**. TokoLoka mengelompokkan barang stok menipis per suplier lengkap dengan tombol **Muat ke Form Pembelian** dan **Export Draft PO (.xlsx)**.
+- Di **Stok & Pembelian → Pembelian**, buka kartu **Saran Restock Otomatis (PO)**. SakuToko mengelompokkan barang stok menipis per suplier lengkap dengan tombol **Muat ke Form Pembelian** dan **Export Draft PO (.xlsx)**.
 
 ### Kesehatan Backup & Optimasi Database
 - Di **Pengaturan → Backup & Restore**, indikator **Kesehatan Backup** memperingatkan bila sudah > 24 jam belum backup.
@@ -163,7 +163,7 @@ Kebiasaan terbaik pemilik toko:
 ## 11. Tanya Jawab Singkat (FAQ)
 
 - **Apakah butuh internet?** Tidak. Semua fitur kasir, laporan, Excel, printer, dan bahkan scanner HP via WiFi bekerja 100% tanpa internet.
-- **Bagaimana kalau listrik tiba-tiba padam?** Database SQLite TokoLoka memakai mode WAL sehingga transaksi yang sudah selesai tetap aman.
+- **Bagaimana kalau listrik tiba-tiba padam?** Database SQLite SakuToko memakai mode WAL sehingga transaksi yang sudah selesai tetap aman.
 - **Kenapa kasir tidak bisa melihat harga beli (HPP)?** Demi kerahasiaan keuntungan toko, hanya akun **OWNER** dan **MANAGER** yang dapat melihat HPP & laporan laba rugi.
 - **Lupa PIN / Password Kasir?** Minta akun **OWNER** meresetnya di **Pengaturan → Pengguna & Hak Akses**.
 - **Muncul "Windows protected your PC" saat instal?** Klik **More info → Run anyway** (lihat panduan di `README.md`).

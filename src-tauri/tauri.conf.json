@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "TokoLoka",
+  "productName": "SakuToko",
   "version": "1.0.0",
-  "identifier": "id.tokoloka.pos",
+  "identifier": "id.sakutoko.pos",
   "build": {
     "beforeDevCommand": "pnpm --dir ../web dev",
     "devUrl": "http://localhost:5173",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "TokoLoka — Aplikasi Kasir & Manajemen Toko",
+        "title": "SakuToko - Aplikasi Kasir & Manajemen Toko",
         "width": 1280,
         "height": 800,
         "minWidth": 1024,
@@ -40,8 +40,8 @@
       "../web/dist/": "web-dist/"
     },
     "shortDescription": "Aplikasi Kasir (POS) & Manajemen Toko Offline-First",
-    "longDescription": "TokoLoka adalah aplikasi kasir (POS), manajemen stok, multi-satuan, harga grosir, hutang-piutang, laporan laba rugi, import/export Excel, dan companion scanner barcode WiFi lokal berbasis Rust, Tauri v2, dan SQLite.",
-    "copyright": "Copyright © 2026 Vian Azis / TokoLoka Contributors",
+    "longDescription": "SakuToko adalah aplikasi kasir (POS), manajemen stok, multi-satuan, harga grosir, hutang-piutang, laporan laba rugi, import/export Excel, dan pendamping HP lewat WiFi lokal yang berjalan 100% offline.",
+    "copyright": "Copyright © 2026 Vian Azis / SakuToko Contributors",
     "category": "Business",
     "windows": {
       "webviewInstallMode": {

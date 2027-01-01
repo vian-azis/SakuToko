@@ -83,7 +83,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
         <div className="relative z-10 flex items-center gap-3">
           <BrandLogo size={42} />
           <div>
-            <div className="text-xl font-extrabold tracking-tight">TokoLoka</div>
+            <div className="text-xl font-extrabold tracking-tight">SakuToko</div>
             <div className="text-xs opacity-85">Kasir &amp; Stok Toko</div>
           </div>
         </div>
@@ -113,7 +113,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
         </div>
 
         <div className="relative z-10 text-xs opacity-75">
-          TokoLoka
+          SakuToko
         </div>
       </div>
 
@@ -132,7 +132,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
           <div className="w-full max-w-md space-y-5">
             <div className="text-center lg:text-left">
               <p className="text-xs font-bold uppercase tracking-wider text-[var(--brand)]">
-                {storeName || 'TokoLoka'}
+                {storeName || 'SakuToko'}
               </p>
               <h1 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[var(--ink)] tracking-tight">
                 Masuk

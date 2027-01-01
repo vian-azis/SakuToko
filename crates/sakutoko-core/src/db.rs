@@ -30,7 +30,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     ),
 ];
 
-/// Lokasi direktori data TokoLoka beserta status mode portabel.
+/// Lokasi direktori data SakuToko beserta status mode portabel.
 #[derive(Debug, Clone)]
 pub struct ResolvedDataDir {
     pub path: PathBuf,
@@ -47,12 +47,14 @@ pub struct DatabaseOpenOutcome {
 }
 
 /// Menentukan folder data secara otomatis:
-/// 1. Override env `TOKOLOKA_DATA_DIR` (berguna untuk Linux/CI/pengujian).
+/// 1. Override env `SAKUTOKO_DATA_DIR` (atau legacy `TOKOLOKA_DATA_DIR` untuk kompatibilitas).
 /// 2. Mode Portable jika terdapat berkas `portable.flag` di samping binary `.exe`.
-/// 3. Windows default: `%APPDATA%\TokoLoka\`.
-/// 4. Linux/macOS default: `$XDG_DATA_HOME/tokoloka` atau `$HOME/.local/share/tokoloka`.
+/// 3. Windows default: `%APPDATA%\SakuToko\` (auto-migrasi dari `%APPDATA%\TokoLoka\` bila ada).
+/// 4. Linux/macOS default: `$XDG_DATA_HOME/sakutoko` atau `$HOME/.local/share/sakutoko`.
 pub fn resolve_data_dir() -> AppResult<ResolvedDataDir> {
-    if let Some(env_dir) = std::env::var_os("TOKOLOKA_DATA_DIR") {
+    if let Some(env_dir) =
+        std::env::var_os("SAKUTOKO_DATA_DIR").or_else(|| std::env::var_os("TOKOLOKA_DATA_DIR"))
+    {
         let p = PathBuf::from(env_dir);
         if !p.as_os_str().is_empty() {
             return Ok(ResolvedDataDir {
@@ -77,8 +79,18 @@ pub fn resolve_data_dir() -> AppResult<ResolvedDataDir> {
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
+            let base = PathBuf::from(appdata);
+            let target = base.join("SakuToko");
+            let legacy = base.join("TokoLoka");
+            if !target.exists() && legacy.exists() {
+                let _ = fs::rename(&legacy, &target);
+            }
             return Ok(ResolvedDataDir {
-                path: PathBuf::from(appdata).join("TokoLoka"),
+                path: if target.exists() || !legacy.exists() {
+                    target
+                } else {
+                    legacy
+                },
                 portable_mode: false,
             });
         }
@@ -89,18 +101,34 @@ pub fn resolve_data_dir() -> AppResult<ResolvedDataDir> {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             let p = PathBuf::from(xdg);
             if !p.as_os_str().is_empty() {
+                let target = p.join("sakutoko");
+                let legacy = p.join("tokoloka");
+                if !target.exists() && legacy.exists() {
+                    let _ = fs::rename(&legacy, &target);
+                }
                 return Ok(ResolvedDataDir {
-                    path: p.join("tokoloka"),
+                    path: if target.exists() || !legacy.exists() {
+                        target
+                    } else {
+                        legacy
+                    },
                     portable_mode: false,
                 });
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
+            let share = PathBuf::from(home).join(".local").join("share");
+            let target = share.join("sakutoko");
+            let legacy = share.join("tokoloka");
+            if !target.exists() && legacy.exists() {
+                let _ = fs::rename(&legacy, &target);
+            }
             return Ok(ResolvedDataDir {
-                path: PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("tokoloka"),
+                path: if target.exists() || !legacy.exists() {
+                    target
+                } else {
+                    legacy
+                },
                 portable_mode: false,
             });
         }
@@ -129,7 +157,7 @@ impl Database {
 
     /// Membuka database secara tangguh agar aplikasi desktop selalu dapat dibuka:
     /// 1. Jika folder target read-only / tidak dapat ditulis (mis. flashdisk terkunci / Program Files),
-    ///    otomatis fallback ke folder lokal pengguna (%LOCALAPPDATA%\TokoLoka atau temp).
+    ///    otomatis fallback ke folder lokal pengguna (%LOCALAPPDATA%\SakuToko-Recovery atau temp).
     /// 2. Jika berkas SQLite korup akibat mati lampu, karantina berkas lama (.corrupt.<ts>),
     ///    coba pulihkan otomatis dari backup terverifikasi terbaru, atau buat DB baru yang bersih.
     pub fn open_resilient() -> AppResult<DatabaseOpenOutcome> {
@@ -220,17 +248,17 @@ impl Database {
         mut notices: Vec<String>,
     ) -> AppResult<DatabaseOpenOutcome> {
         let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
-        let db_path = dir.join("tokoloka.db");
-        let quarantine_name = format!("tokoloka.db.corrupt.{stamp}");
+        let db_path = dir.join("sakutoko.db");
+        let quarantine_name = format!("sakutoko.db.corrupt.{stamp}");
         if db_path.exists() {
             let _ = fs::rename(&db_path, dir.join(&quarantine_name));
         }
         for suffix in ["-wal", "-shm"] {
-            let side = dir.join(format!("tokoloka.db{suffix}"));
+            let side = dir.join(format!("sakutoko.db{suffix}"));
             if side.exists() {
                 let _ = fs::rename(
                     &side,
-                    dir.join(format!("tokoloka.db{suffix}.corrupt.{stamp}")),
+                    dir.join(format!("sakutoko.db{suffix}.corrupt.{stamp}")),
                 );
             }
         }
@@ -300,7 +328,7 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         apply_pragmas(&conn, true)?;
         run_migrations(&conn)?;
-        let temp_dir = std::env::temp_dir().join(format!("tokoloka-mem-{}", Uuid::new_v4()));
+        let temp_dir = std::env::temp_dir().join(format!("sakutoko-mem-{}", Uuid::new_v4()));
         fs::create_dir_all(temp_dir.join("media").join("products"))?;
         fs::create_dir_all(temp_dir.join("backups"))?;
         Ok(Self {
@@ -317,15 +345,30 @@ impl Database {
         fs::create_dir_all(data_dir.join("media").join("store"))?;
         fs::create_dir_all(data_dir.join("backups"))?;
 
-        let db_path = data_dir.join("tokoloka.db");
-        let conn = Connection::open(&db_path)?;
+        let db_path = data_dir.join("sakutoko.db");
+        let legacy_db = data_dir.join("tokoloka.db");
+        if !db_path.exists() && legacy_db.exists() && fs::rename(&legacy_db, &db_path).is_ok() {
+            for suffix in ["-wal", "-shm"] {
+                let old_side = data_dir.join(format!("tokoloka.db{suffix}"));
+                let new_side = data_dir.join(format!("sakutoko.db{suffix}"));
+                if old_side.exists() && !new_side.exists() {
+                    let _ = fs::rename(&old_side, &new_side);
+                }
+            }
+        }
+        let active_db_path = if db_path.exists() || !legacy_db.exists() {
+            db_path
+        } else {
+            legacy_db
+        };
+        let conn = Connection::open(&active_db_path)?;
         apply_pragmas(&conn, false)?;
         run_migrations(&conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             data_dir: data_dir.to_path_buf(),
-            db_path,
+            db_path: active_db_path,
             portable_mode,
         })
     }
@@ -412,7 +455,7 @@ impl Database {
 
     pub fn storage_stats(&self) -> AppResult<StorageStats> {
         let db_bytes = file_len_or_zero(&self.db_path);
-        let wal_path = self.data_dir.join("tokoloka.db-wal");
+        let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
         let wal_bytes = file_len_or_zero(&wal_path);
         let (media_files, media_bytes) = dir_stats(&self.media_dir());
         let (backup_files, backup_bytes) = dir_stats(&self.backups_dir());
@@ -632,7 +675,7 @@ pub fn round_qty(q: f64) -> f64 {
 /// Menjalankan optimasi database lengkap (`PRAGMA optimize`, `ANALYZE`,
 /// `wal_checkpoint(TRUNCATE)`, `VACUUM`, `integrity_check`) serta diagnostik kesehatan.
 pub fn optimize_database(db: &Database) -> AppResult<DbDiagnostics> {
-    let wal_path = db.data_dir().join("tokoloka.db-wal");
+    let wal_path = PathBuf::from(format!("{}-wal", db.db_path().display()));
     let is_file_db = db.db_path().file_name().is_some_and(|n| n != ":memory:");
     let size_before_bytes = if is_file_db {
         file_len_or_zero(db.db_path()) + file_len_or_zero(&wal_path)
@@ -773,7 +816,7 @@ fn dir_stats(root: &Path) -> (usize, u64) {
 
 fn probe_writable_dir(dir: &Path) -> AppResult<()> {
     fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".tokoloka_write_probe_{}", Uuid::new_v4()));
+    let probe = dir.join(format!(".sakutoko_write_probe_{}", Uuid::new_v4()));
     fs::write(&probe, b"ok")?;
     let _ = fs::remove_file(&probe);
     Ok(())
@@ -783,10 +826,10 @@ fn resolve_fallback_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local_app).join("TokoLoka-Recovery");
+            return PathBuf::from(local_app).join("SakuToko-Recovery");
         }
     }
-    std::env::temp_dir().join("TokoLoka-Recovery")
+    std::env::temp_dir().join("SakuToko-Recovery")
 }
 
 fn is_sqlite_corruption_error(err: &AppError) -> bool {
@@ -802,9 +845,15 @@ fn extract_db_from_backup_zip(zip_path: &Path, target_db: &Path) -> AppResult<()
     let file = fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| AppError::Io(format!("Gagal membaca arsip backup: {e}")))?;
+    let entry_name = ["database.db", "sakutoko.db", "tokoloka.db"]
+        .into_iter()
+        .find(|name| archive.by_name(name).is_ok())
+        .ok_or_else(|| {
+            AppError::Io("Berkas database tidak ditemukan di dalam arsip backup.".to_string())
+        })?;
     let mut entry = archive
-        .by_name("tokoloka.db")
-        .map_err(|e| AppError::Io(format!("Berkas tokoloka.db tidak ada di backup: {e}")))?;
+        .by_name(entry_name)
+        .map_err(|e| AppError::Io(format!("Gagal membaca {entry_name} di backup: {e}")))?;
     let mut out = fs::File::create(target_db)?;
     std::io::copy(&mut entry, &mut out)?;
     Ok(())
@@ -816,9 +865,9 @@ mod resilience_tests {
 
     #[test]
     fn open_resilient_quarantines_corrupt_db_and_recovers() {
-        let dir = std::env::temp_dir().join(format!("tokoloka-corrupt-test-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("sakutoko-corrupt-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let db_file = dir.join("tokoloka.db");
+        let db_file = dir.join("sakutoko.db");
         fs::write(&db_file, b"NOT_A_VALID_SQLITE_FILE_CORRUPTED_BYTES").unwrap();
 
         let outcome = Database::open_resilient_at(&dir, false).expect("harus tetap terbuka");

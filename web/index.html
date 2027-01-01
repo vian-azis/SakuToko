@@ -10,8 +10,8 @@
         var stored = null;
         var palette = 'sage';
         try {
-          stored = localStorage.getItem('tokoloka-theme');
-          var p = localStorage.getItem('tokoloka-color-theme');
+          stored = localStorage.getItem('sakutoko-theme') || localStorage.getItem('tokoloka-theme');
+          var p = localStorage.getItem('sakutoko-color-theme') || localStorage.getItem('tokoloka-color-theme');
           if (p === 'sage' || p === 'rose' || p === 'ocean' || p === 'clay' || p === 'plum') {
             palette = p;
           }
@@ -29,14 +29,14 @@
       })();
     </script>
     <meta name="theme-color" content="#2b6b53" />
-    <meta name="description" content="TokoLoka: Aplikasi Kasir POS, Stok, Laporan, dan Pendamping WiFi Lokal untuk Toko Retail & UMKM Indonesia. 100% Offline, Cepat, Aman." />
+    <meta name="description" content="SakuToko: Aplikasi Kasir POS, Stok, Laporan, dan Kasir HP WiFi Lokal untuk Toko Retail & UMKM Indonesia. Offline, Cepat, Aman." />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <meta name="apple-mobile-web-app-title" content="TokoLoka" />
+    <meta name="apple-mobile-web-app-title" content="SakuToko" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="apple-touch-icon" href="./icon-192.svg" />
     <link rel="manifest" href="./manifest.json" />
-    <title>TokoLoka: Kasir POS & Manajemen Toko Offline</title>
+    <title>SakuToko: Kasir POS & Manajemen Toko Offline</title>
   </head>
   <body>
     <div id="root"></div>

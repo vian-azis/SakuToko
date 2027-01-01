@@ -37,10 +37,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy on core & server
-        run: cargo clippy -p tokoloka-core -p tokoloka-server --all-targets -- -D warnings
+        run: cargo clippy -p sakutoko-core -p sakutoko-server --all-targets -- -D warnings
 
       - name: Run unit & integration tests
-        run: cargo test -p tokoloka-core -p tokoloka-server --all-targets
+        run: cargo test -p sakutoko-core -p sakutoko-server --all-targets
 
   web:
     name: Web Frontend (tsc, build)

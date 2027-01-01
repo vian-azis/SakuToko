@@ -1,4 +1,4 @@
--- TokoLoka Core Schema v1
+-- SakuToko Core Schema v1
 -- Uses UTC ISO-8601 timestamps (TEXT), Rupiah integer amounts (INTEGER),
 -- and floating-point quantities (REAL) to support kg/liter/gram retail sales.
 

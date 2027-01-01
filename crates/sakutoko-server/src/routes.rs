@@ -8,14 +8,14 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use serde::Deserialize;
-use serde_json::{json, Value};
-use tokoloka_core::db::now_iso;
-use tokoloka_core::error::AppError;
-use tokoloka_core::models::*;
-use tokoloka_core::{
+use sakutoko_core::db::now_iso;
+use sakutoko_core::error::AppError;
+use sakutoko_core::models::*;
+use sakutoko_core::{
     auth, backup, excel, inventory, media, printer, products, reports, sales, store,
 };
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -309,7 +309,7 @@ async fn static_or_spa_handler(State(state): State<AppState>, req: Request<Body>
     let Some(web_dist) = state.web_dist.as_ref() else {
         return (
             StatusCode::OK,
-            Html("<h1>TokoLoka API Server</h1><p>Server aktif. Bangun frontend di <code>web/dist</code> untuk membuka antarmuka web.</p>"),
+            Html("<h1>SakuToko API Server</h1><p>Server aktif. Bangun frontend di <code>web/dist</code> untuk membuka antarmuka web.</p>"),
         )
             .into_response();
     };
@@ -1445,7 +1445,7 @@ async fn excel_template_handler(
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
     let kind = parse_template_kind(&kind_str)?;
     let bytes = excel::generate_template(kind)?;
-    let fname = format!("template_tokoloka_{kind_str}.xlsx");
+    let fname = format!("template_sakutoko_{kind_str}.xlsx");
     Ok((
         StatusCode::OK,
         [
@@ -1516,7 +1516,7 @@ async fn excel_export_handler(
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
     let kind = parse_export_kind(&kind_str)?;
     let bytes = excel::export_excel(&state.db, kind, &filter)?;
-    let fname = format!("export_tokoloka_{kind_str}.xlsx");
+    let fname = format!("export_sakutoko_{kind_str}.xlsx");
     Ok((
         StatusCode::OK,
         [
@@ -2120,7 +2120,7 @@ async fn optimize_db_handler(
     Caller(caller): Caller,
 ) -> ApiResult<Json<DbDiagnostics>> {
     require_role(&caller, &[UserRole::Owner])?;
-    Ok(Json(tokoloka_core::db::optimize_database(&state.db)?))
+    Ok(Json(sakutoko_core::db::optimize_database(&state.db)?))
 }
 
 async fn reorder_suggestions_handler(
@@ -2145,7 +2145,7 @@ async fn excel_export_reorder_po_handler(
             (header::CONTENT_TYPE, XLSX_MIME.to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"draft_po_tokoloka.xlsx\"".to_string(),
+                "attachment; filename=\"draft_po_sakutoko.xlsx\"".to_string(),
             ),
         ],
         bytes,
@@ -2274,7 +2274,7 @@ async fn remote_print_sale_handler(
         &detail.payments,
         &cfg,
     );
-    let doc_name = format!("TokoLoka {}", detail.sale.invoice_no);
+    let doc_name = format!("SakuToko {}", detail.sale.invoice_no);
     match state.invoke_remote_print(&store_profile.printer_name, &doc_name, &bytes) {
         Some(Ok(result)) => Ok(Json(result)),
         Some(Err(err_msg)) => Err(ApiError::bad_request(err_msg)),
@@ -2282,7 +2282,7 @@ async fn remote_print_sale_handler(
             "sent": false,
             "bytes_written": bytes.len(),
             "printer_name": store_profile.printer_name,
-            "message": "Cetak langsung ke printer kasir hanya tersedia saat aplikasi desktop TokoLoka (.exe) berjalan di Windows dengan printer thermal terhubung.",
+            "message": "Cetak langsung ke printer kasir hanya tersedia saat aplikasi desktop SakuToko (.exe) berjalan di Windows dengan printer thermal terhubung.",
         }))),
     }
 }
@@ -2377,7 +2377,7 @@ async fn wifi_diagnostics_handler(
         .count();
     let store_profile = store::get_store_profile(&state.db)?;
     let firewall_cmd = format!(
-        "New-NetFirewallRule -DisplayName 'TokoLoka WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
+        "New-NetFirewallRule -DisplayName 'SakuToko WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
         rt.port
     );
 

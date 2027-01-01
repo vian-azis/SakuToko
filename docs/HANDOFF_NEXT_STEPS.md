@@ -1,14 +1,14 @@
-# TokoLoka — Handoff & Langkah Lanjutan
+# SakuToko — Handoff & Langkah Lanjutan
 
-Dokumen ini untuk developer/model AI berikutnya yang melanjutkan pengembangan TokoLoka.
+Dokumen ini untuk developer/model AI berikutnya yang melanjutkan pengembangan SakuToko.
 Baca juga: [ARSITEKTUR.md](ARSITEKTUR.md), [INDEXING_DAN_PERFORMA.md](INDEXING_DAN_PERFORMA.md), [PANDUAN_PENGGUNA.md](PANDUAN_PENGGUNA.md).
 
 ## 1. Ringkasan Arsitektur
 
 | Bagian | Lokasi | Keterangan |
 |---|---|---|
-| Core (logika bisnis + SQLite) | `crates/tokoloka-core` | rusqlite (bundled), migrasi `001`–`004` (schema v4), modul: auth, store, products, sales, inventory, reports, excel, media, printer, backup |
-| Server LAN (WiFi companion) | `crates/tokoloka-server` | Axum REST + `/ws`, pairing QR / kode 6 digit (HMAC), bisa jalan standalone: `--host --port --data-dir --web-dist` |
+| Core (logika bisnis + SQLite) | `crates/sakutoko-core` | rusqlite (bundled), migrasi `001`–`004` (schema v4), modul: auth, store, products, sales, inventory, reports, excel, media, printer, backup |
+| Server LAN (WiFi companion) | `crates/sakutoko-server` | Axum REST + `/ws`, pairing QR / kode 6 digit (HMAC), bisa jalan standalone: `--host --port --data-dir --web-dist` |
 | Desktop app | `src-tauri` | Tauri v2, ±95 command, NSIS installer + Portable, `printer_win.rs` (RAW print Windows). **Punya `[workspace]` sendiri**, tidak ikut root workspace (VM Linux tidak punya webkit2gtk) |
 | Frontend | `web/` | React 19 + Vite + Tailwind v4 + TanStack Query + Zustand. Satu codebase untuk desktop (Tauri invoke), HP (REST via WiFi), dan Customer Display (`/display`) |
 | CI | `.github/workflows/ci.yml`, `release-windows.yml` | CI: fmt, clippy, test, web build. Release: build `.exe` + Portable `.zip` + `SHA256SUMS.txt` di runner Windows |
@@ -22,10 +22,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm --dir web install && pnpm --dir web exec tsc --noEmit && pnpm --dir web build
 # Smoke test server lokal (tanpa Tauri):
-cargo run -p tokoloka-server -- --host 127.0.0.1 --port 8787 --data-dir /tmp/tk --web-dist ./web/dist
+cargo run -p sakutoko-server -- --host 127.0.0.1 --port 8787 --data-dir /tmp/tk --web-dist ./web/dist
 ```
 
-Build `.exe` hanya di Windows: `gh workflow run release-windows.yml --ref main` lalu unduh artifact `TokoLoka-Windows-x64`.
+Build `.exe` hanya di Windows: `gh workflow run release-windows.yml --ref main` lalu unduh artifact `SakuToko-Windows-x64`.
 
 ## 3. Yang Sudah Selesai
 
@@ -66,9 +66,9 @@ Build `.exe` hanya di Windows: `gh workflow run release-windows.yml --ref main` 
 8. **Batch & kedaluwarsa (FEFO)** untuk toko obat/sembako.
 
 ### P2
-9. **Sinkronisasi multi-PC di LAN** (satu PC master SQLite, PC lain sebagai client lewat tokoloka-server; hindari multi-writer SQLite lewat network share).
+9. **Sinkronisasi multi-PC di LAN** (satu PC master SQLite, PC lain sebagai client lewat sakutoko-server; hindari multi-writer SQLite lewat network share).
 10. **PWA offline cache** untuk companion HP.
-11. **Test otomatis**: unit test frontend (Vitest) + e2e Playwright memakai `tokoloka-server` standalone.
+11. **Test otomatis**: unit test frontend (Vitest) + e2e Playwright memakai `sakutoko-server` standalone.
 12. **i18n** (ID default, EN).
 
 ## 5. Risiko & Catatan Penting

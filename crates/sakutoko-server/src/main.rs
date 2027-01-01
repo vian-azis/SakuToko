@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use tokoloka_core::db::Database;
-use tokoloka_server::state::detect_lan_ips;
-use tokoloka_server::{ServerConfig, WifiServerManager};
+use sakutoko_core::db::Database;
+use sakutoko_server::state::detect_lan_ips;
+use sakutoko_server::{ServerConfig, WifiServerManager};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -10,7 +10,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("tokoloka_server=info,tower_http=info")),
+                .unwrap_or_else(|_| EnvFilter::new("sakutoko_server=info,tower_http=info")),
         )
         .init();
 
@@ -22,7 +22,7 @@ async fn main() {
     let db = match db {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Gagal membuka database TokoLoka: {e}");
+            eprintln!("Gagal membuka database SakuToko: {e}");
             std::process::exit(1);
         }
     };
@@ -31,7 +31,7 @@ async fn main() {
     let manager = match WifiServerManager::new(db, web_dist.clone(), cfg.host.clone(), cfg.port) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("Gagal menginisialisasi server TokoLoka: {e}");
+            eprintln!("Gagal menginisialisasi server SakuToko: {e}");
             std::process::exit(1);
         }
     };
@@ -40,7 +40,7 @@ async fn main() {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
-                "Gagal menjalankan server pada {}:{} — {e}",
+                "Gagal menjalankan server pada {}:{} - {e}",
                 cfg.host, cfg.port
             );
             std::process::exit(1);
@@ -49,7 +49,7 @@ async fn main() {
 
     let lan_ips = detect_lan_ips();
     println!("╔══════════════════════════════════════════════════════════╗");
-    println!("║              TokoLoka Server Siap Digunakan              ║");
+    println!("║              SakuToko Server Siap Digunakan              ║");
     println!("╠══════════════════════════════════════════════════════════╣");
     println!("║ Lokal   : http://127.0.0.1:{:<29} ║", status.port);
     for ip in &lan_ips {
@@ -66,14 +66,14 @@ async fn main() {
             truncate_display(&dist.to_string_lossy(), 46)
         );
     } else {
-        println!("║ Web Dist: (API saja — gunakan --web-dist untuk UI)       ║");
+        println!("║ Web Dist: (API saja - gunakan --web-dist untuk UI)       ║");
     }
     println!("╚══════════════════════════════════════════════════════════╝");
     println!("Tekan Ctrl+C untuk menghentikan server dengan aman.");
 
     shutdown_signal().await;
     let _ = manager.stop().await;
-    println!("Server TokoLoka berhenti dengan aman.");
+    println!("Server SakuToko berhenti dengan aman.");
 }
 
 struct CliArgs {
@@ -84,13 +84,18 @@ struct CliArgs {
 }
 
 fn parse_args() -> CliArgs {
-    let mut host = std::env::var("TOKOLOKA_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
-    let mut port: u16 = std::env::var("TOKOLOKA_PORT")
+    let mut host = std::env::var("SAKUTOKO_HOST")
+        .or_else(|_| std::env::var("TOKOLOKA_HOST"))
+        .unwrap_or_else(|_| "0.0.0.0".to_string());
+    let mut port: u16 = std::env::var("SAKUTOKO_PORT")
+        .or_else(|_| std::env::var("TOKOLOKA_PORT"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8787);
     let mut data_dir = None;
-    let mut web_dist = std::env::var_os("TOKOLOKA_WEB_DIST").map(PathBuf::from);
+    let mut web_dist = std::env::var_os("SAKUTOKO_WEB_DIST")
+        .or_else(|| std::env::var_os("TOKOLOKA_WEB_DIST"))
+        .map(PathBuf::from);
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -128,7 +133,7 @@ fn parse_args() -> CliArgs {
             "--help" | "-h" => {
                 let defaults = ServerConfig::default();
                 println!(
-                    "Pemakaian: tokoloka-server [--host {}] [--port {}] [--data-dir PATH] [--web-dist PATH]",
+                    "Pemakaian: sakutoko-server [--host {}] [--port {}] [--data-dir PATH] [--web-dist PATH]",
                     defaults.host, defaults.port
                 );
                 std::process::exit(0);

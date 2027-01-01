@@ -461,7 +461,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
   const onlineCount = activeDevices.filter((d) => d.online).length;
   const totalScans = activeDevices.reduce((sum, d) => sum + (d.scan_count || 0), 0);
   const currentPort = status?.port || Number(portInput) || 8787;
-  const firewallCmd = `netsh advfirewall firewall add rule name="TokoLoka LAN (${currentPort})" dir=in action=allow protocol=TCP localport=${currentPort} profile=private`;
+  const firewallCmd = `netsh advfirewall firewall add rule name="SakuToko LAN (${currentPort})" dir=in action=allow protocol=TCP localport=${currentPort} profile=private`;
 
   const mins = String(Math.floor(remainingSecs / 60)).padStart(2, '0');
   const secs = String(remainingSecs % 60).padStart(2, '0');
@@ -897,7 +897,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
       <Card>
         <CardHeader
           title="Panduan Jika HP Tidak Bisa Membuka Alamat (Windows Firewall)"
-          subtitle="Izinkan port TokoLoka di jaringan Private/WiFi toko hanya sekali"
+          subtitle="Izinkan port SakuToko di jaringan Private/WiFi toko hanya sekali"
         />
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <ol className="list-decimal list-inside space-y-1.5 text-sm text-[var(--ink-muted)]">
