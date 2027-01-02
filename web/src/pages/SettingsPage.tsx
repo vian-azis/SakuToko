@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Database,
   Download,
   Eye,
@@ -9,14 +11,19 @@ import {
   HardDrive,
   History,
   KeyRound,
+  Landmark,
+  Maximize2,
   Plus,
+  Power,
   Printer,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Save,
   Settings,
   ShieldCheck,
   Sparkles,
+  Star,
   Store,
   Trash2,
   Upload,
@@ -45,6 +52,7 @@ import type {
   MediaSaveResult,
   NavRoute,
   StorageStats,
+  StoreBankAccount,
   StoreProfile,
   User,
   UserRole,
@@ -70,7 +78,7 @@ import {
   Textarea,
 } from '../components/ui';
 
-type SettingsTab = 'profile' | 'printer' | 'users' | 'audit' | 'backup';
+type SettingsTab = 'profile' | 'payment' | 'printer' | 'users' | 'audit' | 'backup';
 
 const RBAC_MATRIX = [
   { feature: 'Transaksi Kasir & Parkir Nota', owner: true, manager: true, cashier: true },
@@ -116,7 +124,18 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   const isOwner = currentUser?.role === 'OWNER';
   const isCashier = currentUser?.role === 'CASHIER';
 
-  const [tab, setTab] = useState<SettingsTab>('profile');
+  const [tab, setTab] = useState<SettingsTab>(() => {
+    try {
+      const requested = window.sessionStorage.getItem('sakutoko-settings-tab');
+      if (requested === 'payment' && !isCashier) {
+        window.sessionStorage.removeItem('sakutoko-settings-tab');
+        return 'payment';
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 'profile';
+  });
   const [profileLoading, setProfileLoading] = useState(true);
   const [savingStore, setSavingStore] = useState(false);
 
@@ -125,6 +144,32 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   const [logoUploadStats, setLogoUploadStats] = useState<MediaSaveResult | null>(null);
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Rekening & QRIS State
+  const [qrisUploadStats, setQrisUploadStats] = useState<MediaSaveResult | null>(null);
+  const [uploadingQris, setUploadingQris] = useState(false);
+  const [deletingQris, setDeletingQris] = useState(false);
+  const [confirmDeleteQris, setConfirmDeleteQris] = useState(false);
+  const [qrisZoomOpen, setQrisZoomOpen] = useState(false);
+  const qrisInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [bankAccounts, setBankAccounts] = useState<StoreBankAccount[]>([]);
+  const [bankAccountsLoading, setBankAccountsLoading] = useState(false);
+  const [bankDialogOpen, setBankDialogOpen] = useState(false);
+  const [editingBank, setEditingBank] = useState<StoreBankAccount | null>(null);
+  const [bankForm, setBankForm] = useState({
+    bank_name: '',
+    account_number: '',
+    account_holder: '',
+    notes: '',
+    is_default: false,
+    is_active: true,
+  });
+  const [savingBank, setSavingBank] = useState(false);
+  const [togglingBankId, setTogglingBankId] = useState<string | null>(null);
+  const [deleteBankTarget, setDeleteBankTarget] = useState<StoreBankAccount | null>(null);
+  const [deletingBank, setDeletingBank] = useState(false);
+  const [copiedBankId, setCopiedBankId] = useState<string | null>(null);
 
   // Users State
   const [users, setUsers] = useState<User[]>([]);
@@ -374,11 +419,28 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     }
   };
 
+  const loadBankAccounts = useCallback(async () => {
+    if (isCashier) return;
+    setBankAccountsLoading(true);
+    try {
+      setBankAccounts(await api.bankAccounts.list(true));
+    } catch (err) {
+      addToast({
+        title: 'Gagal memuat rekening toko',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setBankAccountsLoading(false);
+    }
+  }, [isCashier, addToast]);
+
   useEffect(() => {
+    if (tab === 'payment') void loadBankAccounts();
     if (tab === 'users') void loadUsers();
     if (tab === 'audit') void loadAudit();
     if (tab === 'backup') void loadBackups();
-  }, [tab, loadUsers, loadAudit, loadBackups]);
+  }, [tab, loadBankAccounts, loadUsers, loadAudit, loadBackups]);
 
   const handleSaveStore = async (subsetLabel = 'Pengaturan toko') => {
     if (!form.name?.trim()) {
@@ -394,6 +456,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         phone: form.phone,
         npwp: form.npwp,
         logo_path: form.logo_path,
+        qris_image_path: form.qris_image_path ?? undefined,
         tax_enabled: form.tax_enabled,
         tax_percent: Math.min(100, Math.max(0, Number(form.tax_percent ?? 0) || 0)),
         receipt_header: form.receipt_header,
@@ -451,6 +514,221 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     } finally {
       setUploadingLogo(false);
       if (logoInputRef.current) logoInputRef.current.value = '';
+    }
+  };
+
+  const handleUploadQris = async (file: File | null | undefined) => {
+    if (!file) return;
+    setUploadingQris(true);
+    try {
+      const res = await api.store.uploadQrisImage(file);
+      setQrisUploadStats(res);
+      const refreshed = await api.store.get().catch(() => null);
+      if (refreshed) {
+        setForm(refreshed);
+        setStoreGlobal(refreshed);
+      } else {
+        setForm((prev) => ({ ...prev, qris_image_path: res.relative_path }));
+        const cur = useAppStore.getState().store;
+        if (cur) setStoreGlobal({ ...cur, qris_image_path: res.relative_path });
+      }
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+      addToast({
+        title: 'Gambar QRIS toko tersimpan',
+        description: `Ukuran diperkecil ${res.saved_percent.toFixed(0)}%. Siap digunakan di kasir & layar pembeli.`,
+        tone: 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengunggah gambar QRIS',
+        description: err instanceof ApiError ? err.message : 'Gunakan gambar JPG/PNG/WebP maks 10 MB.',
+        tone: 'error',
+      });
+    } finally {
+      setUploadingQris(false);
+      if (qrisInputRef.current) qrisInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteQris = async () => {
+    setDeletingQris(true);
+    try {
+      const updated = await api.store.deleteQrisImage();
+      setForm(updated);
+      setStoreGlobal(updated);
+      setQrisUploadStats(null);
+      setConfirmDeleteQris(false);
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+      addToast({ title: 'Gambar QRIS toko dihapus', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menghapus gambar QRIS',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setDeletingQris(false);
+    }
+  };
+
+  const openCreateBankDialog = () => {
+    setEditingBank(null);
+    setBankForm({
+      bank_name: '',
+      account_number: '',
+      account_holder: form.name ?? '',
+      notes: '',
+      is_default: bankAccounts.filter((a) => a.is_active).length === 0,
+      is_active: true,
+    });
+    setBankDialogOpen(true);
+  };
+
+  const openEditBankDialog = (acc: StoreBankAccount) => {
+    setEditingBank(acc);
+    setBankForm({
+      bank_name: acc.bank_name,
+      account_number: acc.account_number,
+      account_holder: acc.account_holder,
+      notes: acc.notes ?? '',
+      is_default: acc.is_default,
+      is_active: acc.is_active,
+    });
+    setBankDialogOpen(true);
+  };
+
+  const handleSaveBankAccount = async () => {
+    const bankName = bankForm.bank_name.trim();
+    const accountNumber = bankForm.account_number.trim();
+    const accountHolder = bankForm.account_holder.trim();
+    if (!bankName || !accountNumber || !accountHolder) {
+      addToast({
+        title: 'Lengkapi data rekening',
+        description: 'Nama bank/e-wallet, nomor rekening, dan atas nama wajib diisi.',
+        tone: 'warning',
+      });
+      return;
+    }
+    setSavingBank(true);
+    try {
+      const payload = {
+        bank_name: bankName,
+        account_number: accountNumber,
+        account_holder: accountHolder,
+        notes: bankForm.notes.trim(),
+        is_default: bankForm.is_active ? bankForm.is_default : false,
+        is_active: bankForm.is_active,
+        sort_order: editingBank?.sort_order ?? bankAccounts.length,
+      };
+      if (editingBank) {
+        await api.bankAccounts.update(editingBank.id, payload);
+        addToast({ title: 'Rekening toko diperbarui', tone: 'success' });
+      } else {
+        await api.bankAccounts.create(payload);
+        addToast({ title: 'Rekening toko ditambahkan', tone: 'success' });
+      }
+      setBankDialogOpen(false);
+      await loadBankAccounts();
+      void queryClient.invalidateQueries({ queryKey: ['bank-accounts'] });
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menyimpan rekening',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setSavingBank(false);
+    }
+  };
+
+  const handleSetDefaultBank = async (acc: StoreBankAccount) => {
+    setTogglingBankId(acc.id);
+    try {
+      await api.bankAccounts.update(acc.id, {
+        bank_name: acc.bank_name,
+        account_number: acc.account_number,
+        account_holder: acc.account_holder,
+        notes: acc.notes,
+        is_default: true,
+        is_active: true,
+        sort_order: acc.sort_order,
+      });
+      await loadBankAccounts();
+      void queryClient.invalidateQueries({ queryKey: ['bank-accounts'] });
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+      addToast({ title: `${acc.bank_name} dijadikan rekening utama`, tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengubah rekening utama',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setTogglingBankId(null);
+    }
+  };
+
+  const handleToggleActiveBank = async (acc: StoreBankAccount) => {
+    setTogglingBankId(acc.id);
+    try {
+      const nextActive = !acc.is_active;
+      await api.bankAccounts.update(acc.id, {
+        bank_name: acc.bank_name,
+        account_number: acc.account_number,
+        account_holder: acc.account_holder,
+        notes: acc.notes,
+        is_default: nextActive ? acc.is_default : false,
+        is_active: nextActive,
+        sort_order: acc.sort_order,
+      });
+      await loadBankAccounts();
+      void queryClient.invalidateQueries({ queryKey: ['bank-accounts'] });
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+      addToast({
+        title: nextActive ? 'Rekening diaktifkan' : 'Rekening dinonaktifkan',
+        tone: 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengubah status rekening',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setTogglingBankId(null);
+    }
+  };
+
+  const handleDeleteBankAccount = async () => {
+    if (!deleteBankTarget) return;
+    setDeletingBank(true);
+    try {
+      await api.bankAccounts.remove(deleteBankTarget.id);
+      setDeleteBankTarget(null);
+      await loadBankAccounts();
+      void queryClient.invalidateQueries({ queryKey: ['bank-accounts'] });
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+      addToast({ title: 'Rekening toko dihapus', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menghapus rekening',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setDeletingBank(false);
+    }
+  };
+
+  const handleCopyAccountNumber = async (acc: StoreBankAccount) => {
+    try {
+      await navigator.clipboard.writeText(acc.account_number);
+      setCopiedBankId(acc.id);
+      setTimeout(() => setCopiedBankId((cur) => (cur === acc.id ? null : cur)), 1800);
+      addToast({ title: 'Nomor rekening disalin', description: `${acc.bank_name} ${acc.account_number}`, tone: 'info' });
+    } catch {
+      addToast({ title: 'Gagal menyalin nomor rekening', tone: 'warning' });
     }
   };
 
@@ -655,6 +933,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   };
 
   const logoUrl = resolveMediaUrl(form.logo_path);
+  const qrisImageUrl = resolveMediaUrl(form.qris_image_path);
   const paperWidth = form.receipt_paper_width === '58mm' ? '58mm' : '80mm';
   const taxSample = form.tax_enabled ? Math.round((142000 * Number(form.tax_percent ?? 0)) / 100) : 0;
 
@@ -666,7 +945,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           Pengaturan
         </h1>
         <p className="mt-1 text-sm text-[var(--ink-muted)]">
-          Profil toko, tema, printer, akun pengguna, dan backup data.
+          Profil toko, rekening &amp; QRIS, tema, printer, akun pengguna, dan backup data.
         </p>
       </div>
 
@@ -676,6 +955,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         onChange={setTab}
         tabs={[
           { id: 'profile', label: 'Profil Toko', icon: <Store className="h-4 w-4" aria-hidden="true" /> },
+          { id: 'payment', label: 'Rekening & QRIS', icon: <Landmark className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
           { id: 'printer', label: 'Struk & Printer', icon: <Printer className="h-4 w-4" aria-hidden="true" /> },
           { id: 'users', label: 'Pengguna & Hak Akses', icon: <Users className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
           { id: 'audit', label: 'Riwayat Aktivitas', icon: <History className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
@@ -906,7 +1186,283 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         )
       )}
 
-      {/* TAB 2: STRUK & PRINTER */}
+      {/* TAB 2: REKENING & QRIS */}
+      {tab === 'payment' && !isCashier && (
+        profileLoading ? <Skeleton className="h-64" /> : (
+          <div className="space-y-5">
+            {/* Card 1: Gambar QRIS Toko */}
+            <Card>
+              <CardHeader
+                title="Gambar QRIS Toko"
+                subtitle="Unggah gambar QRIS resmi toko Anda agar langsung tampil saat kasir memilih metode QRIS maupun di Layar Pembeli"
+                action={
+                  <Badge tone={qrisImageUrl ? 'success' : 'neutral'} dot>
+                    {qrisImageUrl ? 'Gambar Terpasang' : 'Belum Unggah Gambar'}
+                  </Badge>
+                }
+              />
+
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+                <div className="lg:col-span-5 flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/50 p-5 text-center gap-3">
+                  {qrisImageUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => setQrisZoomOpen(true)}
+                      className="group relative rounded-2xl bg-white p-3.5 border border-[var(--border)] shadow-xs cursor-zoom-in transition-transform hover:scale-[1.01]"
+                      title="Klik untuk memperbesar gambar QRIS"
+                    >
+                      <img
+                        src={qrisImageUrl}
+                        alt="Gambar QRIS Toko"
+                        className="max-h-56 w-auto rounded-lg object-contain"
+                      />
+                      <span className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600">
+                        <Maximize2 className="h-3 w-3" aria-hidden="true" />
+                        Klik gambar untuk memperbesar
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="flex flex-col items-center gap-2 py-6 px-3">
+                      <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)]">
+                        <QrCode className="h-10 w-10" aria-hidden="true" />
+                      </div>
+                      <p className="text-sm font-semibold text-[var(--ink)]">Belum ada gambar QRIS toko</p>
+                      <p className="text-xs text-[var(--ink-muted)] max-w-xs">
+                        Unggah foto atau tangkapan layar QRIS resmi dari bank / e-wallet toko agar pelanggan bisa langsung scan.
+                      </p>
+                    </div>
+                  )}
+
+                  <input
+                    ref={qrisInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="sr-only"
+                    onChange={(e) => void handleUploadQris(e.target.files?.[0])}
+                  />
+
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={uploadingQris}
+                      leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => qrisInputRef.current?.click()}
+                    >
+                      {qrisImageUrl ? 'Ganti Gambar QRIS' : 'Unggah Gambar QRIS'}
+                    </Button>
+                    {qrisImageUrl && (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          leftIcon={<Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => setQrisZoomOpen(true)}
+                        >
+                          Perbesar
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="text-[var(--danger)] border-[var(--danger)]/30 hover:bg-[var(--danger-soft)]"
+                          leftIcon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => setConfirmDeleteQris(true)}
+                        >
+                          Hapus Gambar
+                        </Button>
+                      </>
+                    )}
+                  </div>
+
+                  {qrisUploadStats && (
+                    <Badge tone="success">
+                      Hemat {qrisUploadStats.saved_percent.toFixed(0)}%: {formatBytes(qrisUploadStats.original_bytes)} → {formatBytes(qrisUploadStats.compressed_bytes)}
+                    </Badge>
+                  )}
+                  <p className="text-[11px] text-[var(--ink-subtle)]">
+                    Mendukung JPG, PNG, WebP (maks 10 MB). Kualitas tetap tajam untuk scan kamera.
+                  </p>
+                </div>
+
+                <div className="lg:col-span-7 space-y-4">
+                  <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-4 space-y-3">
+                    <Input
+                      label="Kode / Teks QRIS (Cadangan jika belum unggah gambar)"
+                      placeholder="Contoh: 00020101021126... atau tautan pembayaran toko"
+                      value={form.receipt_qr_text ?? ''}
+                      onChange={(e) => setForm({ ...form, receipt_qr_text: e.target.value })}
+                      hint="Opsional. Jika belum mengunggah gambar QRIS di samping, teks ini otomatis diubah menjadi QR code saat pembayaran di Kasir Desktop, Kasir HP, dan Layar Pembeli."
+                    />
+                    <div className="flex justify-end">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        loading={savingStore}
+                        leftIcon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
+                        onClick={() => void handleSaveStore('Teks QRIS cadangan')}
+                      >
+                        Simpan Teks QRIS
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[var(--info)]/30 bg-[var(--info-soft)]/50 p-3.5 text-xs text-[var(--ink-muted)] space-y-1">
+                    <p className="font-bold text-[var(--ink)]">Tips agar QRIS mudah discan pelanggan:</p>
+                    <p>Gunakan gambar QRIS resmi yang bersih, tidak buram, dan memiliki tepi putih. Saat kasir memilih metode QRIS, gambar ini langsung muncul di modal bayar dan Layar Pembeli.</p>
+                  </div>
+                </div>
+              </div>
+            </Card>
+
+            {/* Card 2: Rekening Bank & E-Wallet Toko */}
+            <Card>
+              <CardHeader
+                title="Rekening Bank &amp; E-Wallet Toko"
+                subtitle="Rekening milik toko untuk menerima transfer pelanggan. Kasir cukup memilih rekening tujuan tanpa mengetik ulang nomor rekening."
+                action={
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    leftIcon={<Plus className="h-4 w-4" aria-hidden="true" />}
+                    onClick={openCreateBankDialog}
+                  >
+                    Tambah Rekening
+                  </Button>
+                }
+              />
+
+              {bankAccountsLoading ? (
+                <Skeleton className="h-40" />
+              ) : bankAccounts.length === 0 ? (
+                <EmptyState
+                  icon={<Landmark className="h-8 w-8" aria-hidden="true" />}
+                  title="Belum ada rekening toko"
+                  description="Tambahkan rekening bank atau e-wallet milik toko (BCA, BRI, Mandiri, Dana, dll.) agar langsung bisa dipilih saat transaksi Transfer dan tampil di Layar Pembeli."
+                  action={
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      leftIcon={<Plus className="h-4 w-4" aria-hidden="true" />}
+                      onClick={openCreateBankDialog}
+                    >
+                      Tambah Rekening Pertama
+                    </Button>
+                  }
+                />
+              ) : (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {bankAccounts.map((acc) => {
+                    const isBusy = togglingBankId === acc.id;
+                    return (
+                      <div
+                        key={acc.id}
+                        className={`rounded-2xl border p-4 transition-colors ${
+                          acc.is_active
+                            ? acc.is_default
+                              ? 'border-[var(--brand)] bg-[var(--brand-soft)]/35'
+                              : 'border-[var(--border)] bg-[var(--surface)]'
+                            : 'border-[var(--border)] bg-[var(--surface-muted)]/60 opacity-75'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-base font-extrabold text-[var(--ink)]">
+                                {acc.bank_name}
+                              </span>
+                              {acc.is_default && (
+                                <Badge tone="brand" dot>
+                                  Rekening Utama
+                                </Badge>
+                              )}
+                              <Badge tone={acc.is_active ? 'success' : 'neutral'}>
+                                {acc.is_active ? 'Aktif' : 'Nonaktif'}
+                              </Badge>
+                            </div>
+                            <div className="mt-2 flex items-center gap-2">
+                              <span className="font-mono text-base font-extrabold tracking-wider text-[var(--ink)] select-all">
+                                {acc.account_number}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyAccountNumber(acc)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                                title="Salin nomor rekening"
+                              >
+                                {copiedBankId === acc.id ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-[var(--success)]" aria-hidden="true" />
+                                    Tersalin
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" aria-hidden="true" />
+                                    Salin
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <p className="mt-1 text-xs font-medium text-[var(--ink-muted)]">
+                              a.n. <strong className="text-[var(--ink)]">{acc.account_holder}</strong>
+                            </p>
+                            {acc.notes && (
+                              <p className="mt-1 text-xs text-[var(--ink-subtle)]">{acc.notes}</p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="mt-3 pt-3 border-t border-[var(--border)] flex flex-wrap items-center gap-1.5">
+                          {!acc.is_default && acc.is_active && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={isBusy}
+                              leftIcon={<Star className="h-3.5 w-3.5" aria-hidden="true" />}
+                              onClick={() => void handleSetDefaultBank(acc)}
+                            >
+                              Jadikan Utama
+                            </Button>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={isBusy}
+                            leftIcon={<Power className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={() => void handleToggleActiveBank(acc)}
+                          >
+                            {acc.is_active ? 'Nonaktifkan' : 'Aktifkan'}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={isBusy}
+                            leftIcon={<Edit3 className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={() => openEditBankDialog(acc)}
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={isBusy}
+                            className="text-[var(--danger)] hover:bg-[var(--danger-soft)] ml-auto"
+                            leftIcon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={() => setDeleteBankTarget(acc)}
+                          >
+                            Hapus
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </Card>
+          </div>
+        )
+      )}
+
+      {/* TAB 3: STRUK & PRINTER */}
       {tab === 'printer' && (
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-5">
           <Card className="xl:col-span-3 space-y-5">
@@ -1857,6 +2413,158 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           </div>
         )}
       </Dialog>
+
+      {/* Zoom Gambar QRIS Dialog */}
+      <Dialog
+        open={qrisZoomOpen}
+        onClose={() => setQrisZoomOpen(false)}
+        title="Pratinjau Gambar QRIS Toko"
+        description={form.name ? `QRIS resmi ${form.name}` : undefined}
+        size="md"
+        footer={
+          <Button variant="primary" onClick={() => setQrisZoomOpen(false)}>
+            Tutup
+          </Button>
+        }
+      >
+        <div className="flex flex-col items-center justify-center py-2 gap-3">
+          {qrisImageUrl && (
+            <div className="rounded-2xl bg-white p-4 border border-[var(--border)] shadow-sm">
+              <img
+                src={qrisImageUrl}
+                alt="Gambar QRIS Toko ukuran besar"
+                className="max-h-[65vh] w-auto object-contain"
+              />
+            </div>
+          )}
+          <p className="text-xs text-[var(--ink-muted)] text-center">
+            Pastikan kode QR terlihat jelas dan tajam agar mudah dipindai pelanggan.
+          </p>
+        </div>
+      </Dialog>
+
+      {/* Tambah / Edit Rekening Toko Dialog */}
+      <Dialog
+        open={bankDialogOpen}
+        onClose={() => setBankDialogOpen(false)}
+        title={editingBank ? 'Edit Rekening Toko' : 'Tambah Rekening Toko'}
+        description="Masukkan detail rekening bank atau e-wallet milik toko untuk menerima transfer dari pelanggan."
+        size="md"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setBankDialogOpen(false)} disabled={savingBank}>
+              Batal
+            </Button>
+            <Button
+              variant="primary"
+              loading={savingBank}
+              leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
+              onClick={() => void handleSaveBankAccount()}
+            >
+              Simpan Rekening
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Input
+            label="Nama Bank / E-Wallet"
+            required
+            placeholder="Contoh: BCA, BRI, Mandiri, BNI, Dana, OVO, GoPay"
+            value={bankForm.bank_name}
+            onChange={(e) => setBankForm((prev) => ({ ...prev, bank_name: e.target.value }))}
+          />
+          <Input
+            label="Nomor Rekening"
+            required
+            placeholder="Contoh: 1234567890"
+            value={bankForm.account_number}
+            onChange={(e) => setBankForm((prev) => ({ ...prev, account_number: e.target.value }))}
+            className="font-mono"
+          />
+          <Input
+            label="Atas Nama Pemilik Rekening"
+            required
+            placeholder="Contoh: Toko Berkah Jaya / Budi Santoso"
+            value={bankForm.account_holder}
+            onChange={(e) => setBankForm((prev) => ({ ...prev, account_holder: e.target.value }))}
+          />
+          <Input
+            label="Catatan (opsional)"
+            placeholder="Contoh: Cabang Sudirman / Khusus transfer grosir"
+            value={bankForm.notes}
+            onChange={(e) => setBankForm((prev) => ({ ...prev, notes: e.target.value }))}
+          />
+          <div className="space-y-2 pt-1">
+            <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bankForm.is_default}
+                onChange={(e) =>
+                  setBankForm((prev) => ({
+                    ...prev,
+                    is_default: e.target.checked,
+                    is_active: e.target.checked ? true : prev.is_active,
+                  }))
+                }
+                className="h-4 w-4"
+              />
+              <div>
+                <p className="text-sm font-semibold text-[var(--ink)]">Jadikan Rekening Utama</p>
+                <p className="text-xs text-[var(--ink-muted)]">
+                  Otomatis terpilih pertama kali saat kasir memilih metode Transfer.
+                </p>
+              </div>
+            </label>
+            {editingBank && (
+              <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bankForm.is_active}
+                  onChange={(e) =>
+                    setBankForm((prev) => ({
+                      ...prev,
+                      is_active: e.target.checked,
+                      is_default: e.target.checked ? prev.is_default : false,
+                    }))
+                  }
+                  className="h-4 w-4"
+                />
+                <div>
+                  <p className="text-sm font-semibold text-[var(--ink)]">Rekening Aktif</p>
+                  <p className="text-xs text-[var(--ink-muted)]">
+                    Hanya rekening aktif yang ditampilkan di Kasir dan Layar Pembeli.
+                  </p>
+                </div>
+              </label>
+            )}
+          </div>
+        </div>
+      </Dialog>
+
+      {/* Confirm Hapus Gambar QRIS */}
+      <ConfirmDialog
+        open={confirmDeleteQris}
+        onClose={() => setConfirmDeleteQris(false)}
+        onConfirm={() => void handleDeleteQris()}
+        title="Hapus Gambar QRIS Toko?"
+        description="Gambar QRIS akan dihapus dari profil toko. Anda dapat mengunggah gambar baru kapan saja."
+        confirmLabel="Ya, Hapus Gambar"
+        tone="danger"
+        loading={deletingQris}
+      />
+
+      {/* Confirm Hapus Rekening Toko */}
+      <ConfirmDialog
+        open={Boolean(deleteBankTarget)}
+        onClose={() => setDeleteBankTarget(null)}
+        onConfirm={() => void handleDeleteBankAccount()}
+        title="Hapus Rekening Toko?"
+        description={`Rekening ${deleteBankTarget?.bank_name ?? ''} (${deleteBankTarget?.account_number ?? ''}) akan dihapus dari daftar pilihan kasir. Riwayat transaksi lama tetap tersimpan.`}
+        confirmLabel="Ya, Hapus Rekening"
+        tone="danger"
+        loading={deletingBank}
+      />
 
       {/* Restore Aman Confirm Dialog */}
       <ConfirmDialog

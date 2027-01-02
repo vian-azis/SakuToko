@@ -24,6 +24,7 @@ const MAX_MEDIA_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
 
 const CORE_TABLES: &[&str] = &[
     "store_profile",
+    "store_bank_accounts",
     "users",
     "categories",
     "suppliers",
@@ -538,7 +539,7 @@ pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifes
     // 5. Ganti folder media secara aman
     let media_dir = db.media_dir();
     fs::create_dir_all(&media_dir)?;
-    for sub in ["products", "store"] {
+    for sub in ["products", "store", "qris"] {
         let target_sub = media_dir.join(sub);
         if target_sub.exists() {
             let _ = fs::remove_dir_all(&target_sub);

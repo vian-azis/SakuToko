@@ -375,11 +375,13 @@ mod tests {
                         method: PaymentMethod::Cash,
                         amount: 100_000,
                         reference: String::new(),
+                        bank_account_id: None,
                     },
                     CheckoutPaymentInput {
                         method: PaymentMethod::Debt,
                         amount: 50_000,
                         reference: String::new(),
+                        bank_account_id: None,
                     },
                 ],
                 customer_id: Some(cust.id.clone()),
@@ -428,6 +430,7 @@ mod tests {
                     method: PaymentMethod::Debt,
                     amount: 160_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: Some(cust.id.clone()),
                 cart_discount_type: DiscountType::Amount,
@@ -914,6 +917,7 @@ mod tests {
                     method: PaymentMethod::Cash,
                     amount: 170_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: None,
                 cart_discount_type: DiscountType::Amount,
@@ -1091,6 +1095,7 @@ mod tests {
                     method: PaymentMethod::Cash,
                     amount: 50_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: Some(cust.id.clone()),
                 cart_discount_type: DiscountType::Amount,
@@ -1124,6 +1129,7 @@ mod tests {
                     method: PaymentMethod::Cash,
                     amount: 48_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: Some(cust.id.clone()),
                 cart_discount_type: DiscountType::Amount,
@@ -1492,6 +1498,7 @@ mod tests {
                     method: PaymentMethod::Debt,
                     amount: 25_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: Some(cust1.id.clone()),
                 cart_discount_type: DiscountType::Amount,
@@ -1523,6 +1530,7 @@ mod tests {
                     method: PaymentMethod::Cash,
                     amount: 100_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: Some(cust1.id.clone()),
                 cart_discount_type: DiscountType::Amount,
@@ -1638,6 +1646,7 @@ mod tests {
                     method: PaymentMethod::Debt,
                     amount: 30_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: Some(cust1.id.clone()),
                 cart_discount_type: DiscountType::Amount,
@@ -1667,6 +1676,7 @@ mod tests {
                     method: PaymentMethod::Debt,
                     amount: 50_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: Some(cust1.id.clone()),
                 cart_discount_type: DiscountType::Amount,
@@ -1810,6 +1820,7 @@ mod tests {
                     method: PaymentMethod::Cash,
                     amount: 50_000,
                     reference: String::new(),
+                    bank_account_id: None,
                 }],
                 customer_id: None,
                 cart_discount_type: DiscountType::Amount,
@@ -2320,5 +2331,337 @@ mod tests {
         eprintln!(
             "[scale-perf 2500p/1200s] list_products(100)={list_ms}ms ({list_queries} SQL), list_held(40)={held_ms}ms ({held_queries} SQL), reorder(200)={reorder_ms}ms ({reorder_queries} SQL), fts={fts_ms}ms, barcode={bc_ms}ms, dashboard={dash_ms}ms, pl={pl_ms}ms"
         );
+    }
+
+    #[test]
+    fn migration_v6_bank_accounts_qris_and_checkout_separation() {
+        // 1. Upgrade path test: build a v5 DB first, then run_migrations() to v6
+        let v5_conn = rusqlite::Connection::open_in_memory().expect("open mem");
+        db::apply_pragmas(&v5_conn, true).expect("pragmas");
+        v5_conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                );",
+            )
+            .expect("schema_migrations");
+        let v1_to_v5: &[(i64, &str, &str)] = &[
+            (1, "001_init", include_str!("../migrations/001_init.sql")),
+            (
+                2,
+                "002_fts_and_indexes",
+                include_str!("../migrations/002_fts_and_indexes.sql"),
+            ),
+            (
+                3,
+                "003_wifi_and_extensions",
+                include_str!("../migrations/003_wifi_and_extensions.sql"),
+            ),
+            (
+                4,
+                "004_rnd_phase2",
+                include_str!("../migrations/004_rnd_phase2.sql"),
+            ),
+            (
+                5,
+                "005_performance_indexes",
+                include_str!("../migrations/005_performance_indexes.sql"),
+            ),
+        ];
+        for (ver, name, sql) in v1_to_v5 {
+            v5_conn.execute_batch(sql).expect("apply v1..v5");
+            v5_conn
+                .execute(
+                    "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",
+                    rusqlite::params![ver, name],
+                )
+                .expect("record v1..v5");
+        }
+        db::run_migrations(&v5_conn).expect("upgrade v5 -> v6");
+        let upgraded_ver: i64 = v5_conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("max ver");
+        assert_eq!(upgraded_ver, 6);
+
+        // 2. Fresh DB on TempDir for bank accounts, QRIS, checkout, and backup/restore
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open_at_dir(tmp.path()).expect("open v6 db");
+        assert_eq!(db.schema_version().unwrap(), 6);
+
+        let ob = auth::complete_onboarding(
+            &db,
+            &OnboardingRequest {
+                store_name: "Toko Sumber Makmur".to_string(),
+                tagline: "Lengkap & Murah".to_string(),
+                address: "Jl. Raya No. 1".to_string(),
+                phone: "08123456789".to_string(),
+                owner_username: "owner".to_string(),
+                owner_name: "Vian Azis".to_string(),
+                owner_password: "Password123!".to_string(),
+                owner_pin: Some("123456".to_string()),
+                seed_demo: false,
+            },
+        )
+        .expect("onboarding");
+        let owner = ob.context;
+
+        // Validation rejects empty required bank account fields
+        assert!(store::create_bank_account(
+            &db,
+            &owner,
+            &UpsertBankAccountRequest {
+                bank_name: "  ".to_string(),
+                account_number: "123".to_string(),
+                account_holder: "Vian".to_string(),
+                notes: String::new(),
+                is_default: false,
+                is_active: true,
+                sort_order: 0,
+            }
+        )
+        .is_err());
+
+        // First active account auto-defaults to is_default = true
+        let bca = store::create_bank_account(
+            &db,
+            &owner,
+            &UpsertBankAccountRequest {
+                bank_name: "BCA".to_string(),
+                account_number: "1234567890".to_string(),
+                account_holder: "Toko Sumber Makmur".to_string(),
+                notes: "Rekening utama".to_string(),
+                is_default: false,
+                is_active: true,
+                sort_order: 1,
+            },
+        )
+        .expect("create bca");
+        assert!(bca.is_default);
+
+        // Second account with is_default = true clears previous default atomically
+        let bri = store::create_bank_account(
+            &db,
+            &owner,
+            &UpsertBankAccountRequest {
+                bank_name: "BRI".to_string(),
+                account_number: "9876543210".to_string(),
+                account_holder: "Vian Azis".to_string(),
+                notes: String::new(),
+                is_default: true,
+                is_active: true,
+                sort_order: 2,
+            },
+        )
+        .expect("create bri");
+        assert!(bri.is_default);
+        assert!(!store::get_bank_account(&db, &bca.id).unwrap().is_default);
+
+        // Deactivating default promotes next active account (BCA)
+        let bri_inactive = store::update_bank_account(
+            &db,
+            &owner,
+            &bri.id,
+            &UpsertBankAccountRequest {
+                bank_name: "BRI".to_string(),
+                account_number: "9876543210".to_string(),
+                account_holder: "Vian Azis".to_string(),
+                notes: String::new(),
+                is_default: true,
+                is_active: false,
+                sort_order: 2,
+            },
+        )
+        .expect("deactivate bri");
+        assert!(!bri_inactive.is_active);
+        assert!(!bri_inactive.is_default);
+        assert!(store::get_bank_account(&db, &bca.id).unwrap().is_default);
+
+        // Re-activate BRI and add Mandiri, then delete default BCA -> promotes BRI
+        let bri_active = store::update_bank_account(
+            &db,
+            &owner,
+            &bri.id,
+            &UpsertBankAccountRequest {
+                bank_name: "BRI".to_string(),
+                account_number: "9876543210".to_string(),
+                account_holder: "Vian Azis".to_string(),
+                notes: String::new(),
+                is_default: false,
+                is_active: true,
+                sort_order: 2,
+            },
+        )
+        .expect("reactivate bri");
+        assert!(bri_active.is_active);
+
+        // Create product and checkout with Transfer referencing BCA + customer reference
+        let prod = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("SKU-PAY-1".to_string()),
+                barcode: None,
+                name: "Beras Premium 10kg".to_string(),
+                category_id: None,
+                base_unit: "Sak".to_string(),
+                buy_price_avg: 140_000,
+                buy_price_last: Some(140_000),
+                sell_price: 172_000,
+                stock_qty: 10.0,
+                min_stock: 1.0,
+                rack_location: String::new(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_active: true,
+                is_bundle: false,
+                units: None,
+                price_tiers: None,
+                bundle_items: None,
+            },
+        )
+        .expect("create product");
+
+        // Checkout rejects unknown bank_account_id
+        assert!(sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Transfer,
+                    amount: 172_000,
+                    reference: "Ref-Invalid".to_string(),
+                    bank_account_id: Some("missing-id".to_string()),
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .is_err());
+
+        // Checkout persists bank_account_id + immutable bank_account_label separately from reference
+        let sale = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Transfer,
+                    amount: 172_000,
+                    reference: "Budi-TF-9981".to_string(),
+                    bank_account_id: Some(bca.id.clone()),
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("checkout with bank account");
+        assert_eq!(sale.payments.len(), 1);
+        assert_eq!(
+            sale.payments[0].bank_account_id.as_deref(),
+            Some(bca.id.as_str())
+        );
+        assert_eq!(
+            sale.payments[0].bank_account_label,
+            "BCA - 1234567890 (a.n. Toko Sumber Makmur)"
+        );
+        assert_eq!(sale.payments[0].reference, "Budi-TF-9981");
+
+        // Deleting default BCA promotes BRI AND leaves historical sale snapshot intact!
+        store::delete_bank_account(&db, &owner, &bca.id).expect("delete bca");
+        assert!(store::get_bank_account(&db, &bri.id).unwrap().is_default);
+        let reloaded_sale = sales::get_sale_detail(&db, &sale.sale.id).expect("reload sale");
+        assert_eq!(
+            reloaded_sale.payments[0].bank_account_label,
+            "BCA - 1234567890 (a.n. Toko Sumber Makmur)"
+        );
+        assert_eq!(reloaded_sale.payments[0].reference, "Budi-TF-9981");
+
+        // QRIS image + backup & restore keeps media/qris/ and store_bank_accounts intact
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            320,
+            320,
+            image::Rgba([20, 40, 80, 255]),
+        ));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        let saved_qris =
+            media::save_qris_image(db.data_dir(), &png_bytes.into_inner()).expect("save qris");
+        let prof =
+            store::set_store_qris_image(&db, &owner, &saved_qris.relative_path).expect("set qris");
+        assert_eq!(
+            prof.qris_image_path.as_deref(),
+            Some(saved_qris.relative_path.as_str())
+        );
+
+        let bkp = backup::create_backup(&db, None, "Test QRIS & Bank", false).expect("backup");
+        let bkp_path = std::path::PathBuf::from(&bkp.file_path);
+        let manifest = backup::verify_backup(&bkp_path).expect("verify backup");
+        assert!(manifest
+            .files
+            .keys()
+            .any(|k| k == &format!("media/{}", saved_qris.relative_path)));
+        assert_eq!(manifest.row_counts.get("store_bank_accounts"), Some(&1));
+
+        // Clear QRIS then restore backup -> QRIS image file & DB path restored!
+        let cleared = store::clear_store_qris_image(&db, &owner).expect("clear qris");
+        assert!(cleared.qris_image_path.is_none());
+        let _ = media::delete_orphan_media(&db).expect("orphan cleanup after clear");
+        assert!(media::read_media_bytes(db.data_dir(), &saved_qris.relative_path).is_err());
+
+        backup::restore_backup(&db, &bkp_path).expect("restore backup");
+        assert_eq!(
+            store::get_store_profile(&db)
+                .unwrap()
+                .qris_image_path
+                .as_deref(),
+            Some(saved_qris.relative_path.as_str())
+        );
+        assert!(media::read_media_bytes(db.data_dir(), &saved_qris.relative_path).is_ok());
+
+        // Display payment info returns non-sensitive public store + QRIS + active banks only
+        let disp = store::get_display_payment_info(&db).expect("display payment info");
+        assert_eq!(disp.store_name, "Toko Sumber Makmur");
+        assert_eq!(
+            disp.qris_image_path.as_deref(),
+            Some(saved_qris.relative_path.as_str())
+        );
+        assert_eq!(disp.bank_accounts.len(), 1);
+        assert_eq!(disp.bank_accounts[0].bank_name, "BRI");
     }
 }

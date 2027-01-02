@@ -216,8 +216,56 @@ fn update_store_profile(
     state: State<'_, DesktopState>,
     req: UpdateStoreProfileRequest,
 ) -> Result<StoreProfile, String> {
-    let actor = state.require_role(&[UserRole::Owner])?;
+    let actor = if req.is_qris_only_update() {
+        state.require_role(&[UserRole::Owner, UserRole::Manager])?
+    } else {
+        state.require_role(&[UserRole::Owner])?
+    };
     store::update_store_profile(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn clear_store_qris_image(state: State<'_, DesktopState>) -> Result<StoreProfile, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::clear_store_qris_image(&state.db, &actor).map_err(err_str)
+}
+
+#[tauri::command]
+fn list_bank_accounts(
+    state: State<'_, DesktopState>,
+    include_inactive: Option<bool>,
+) -> Result<Vec<StoreBankAccount>, String> {
+    let _ = state.require_actor()?;
+    store::list_bank_accounts(&state.db, include_inactive.unwrap_or(false)).map_err(err_str)
+}
+
+#[tauri::command]
+fn create_bank_account(
+    state: State<'_, DesktopState>,
+    req: UpsertBankAccountRequest,
+) -> Result<StoreBankAccount, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::create_bank_account(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_bank_account(
+    state: State<'_, DesktopState>,
+    id: String,
+    req: UpsertBankAccountRequest,
+) -> Result<StoreBankAccount, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::update_bank_account(&state.db, &actor, &id, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn delete_bank_account(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    store::delete_bank_account(&state.db, &actor, &id).map_err(err_str)?;
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 #[tauri::command]
@@ -1329,6 +1377,11 @@ fn get_display_info(state: State<'_, DesktopState>) -> Result<serde_json::Value,
 }
 
 #[tauri::command]
+fn get_display_payment_info(state: State<'_, DesktopState>) -> Result<DisplayPaymentInfo, String> {
+    store::get_display_payment_info(&state.db).map_err(err_str)
+}
+
+#[tauri::command]
 fn publish_display_snapshot(
     state: State<'_, DesktopState>,
     snapshot: serde_json::Value,
@@ -1564,6 +1617,11 @@ pub fn run() {
             seed_demo_data,
             get_store_profile,
             update_store_profile,
+            clear_store_qris_image,
+            list_bank_accounts,
+            create_bank_account,
+            update_bank_account,
+            delete_bank_account,
             list_users,
             get_user,
             create_user,
@@ -1648,6 +1706,7 @@ pub fn run() {
             print_raw_escpos_test_page,
             open_cash_drawer,
             get_display_info,
+            get_display_payment_info,
             publish_display_snapshot,
         ])
         .run(tauri::generate_context!())

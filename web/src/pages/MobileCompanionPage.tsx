@@ -6,13 +6,17 @@ import {
   Calendar,
   Camera,
   CameraOff,
+  Check,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
   Flashlight,
   FlashlightOff,
   KeyRound,
+  Landmark,
   LogOut,
   MapPin,
+  Maximize2,
   MessageCircle,
   Minus,
   Package,
@@ -64,6 +68,7 @@ import type {
   Sale,
   SaleDetail,
   StockOpname,
+  StoreBankAccount,
   StoreProfile,
 } from '../types';
 import {
@@ -927,6 +932,10 @@ export default function MobileCompanionPage() {
   const [buyerNote, setBuyerNote] = useState('');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('CASH');
   const [cashReceivedRp, setCashReceivedRp] = useState<number>(0);
+  const [bankAccounts, setBankAccounts] = useState<StoreBankAccount[]>([]);
+  const [selectedBankAccountId, setSelectedBankAccountId] = useState<string>('');
+  const [paymentRef, setPaymentRef] = useState<string>('');
+  const [copiedBankId, setCopiedBankId] = useState<string | null>(null);
   const [checkingOut, setCheckingOut] = useState(false);
   const [holdingCart, setHoldingCart] = useState(false);
   const [remotePrintingId, setRemotePrintingId] = useState<string | null>(null);
@@ -1167,6 +1176,16 @@ export default function MobileCompanionPage() {
         .getLoyaltySettings(true)
         .then(setLoyaltyCfg)
         .catch(() => undefined);
+      api.bankAccounts
+        .list(false, true)
+        .then((accounts) => {
+          setBankAccounts(accounts);
+          setSelectedBankAccountId((prev) => {
+            if (prev && accounts.some((a) => a.id === prev)) return prev;
+            return accounts.find((a) => a.is_default)?.id ?? accounts[0]?.id ?? '';
+          });
+        })
+        .catch(() => undefined);
     }
   }, [isPairedReady, canPos, mobileStaffUser?.id]);
 
@@ -1208,18 +1227,51 @@ export default function MobileCompanionPage() {
     return () => clearTimeout(timer);
   }, [isPairedReady, canViewStock, mode, lookupQuery]);
 
-  // Generate QRIS image when QRIS modal opens
+  // Resolve uploaded Store QRIS image or fallback auto-generated QR from receipt_qr_text
   const activeStore = remoteStore ?? store;
+  const storeQrisImageUrl = resolveMediaUrl(activeStore?.qris_image_path ?? null);
   useEffect(() => {
     const qrText = activeStore?.receipt_qr_text?.trim();
-    if (!qrisModalOpen || !qrText) {
+    if (storeQrisImageUrl || !qrText || (payMethod !== 'QRIS' && !qrisModalOpen)) {
       setQrisImgUrl('');
       return;
     }
-    QRCode.toDataURL(qrText, { width: 280, margin: 2 })
-      .then(setQrisImgUrl)
-      .catch(() => setQrisImgUrl(''));
-  }, [qrisModalOpen, activeStore?.receipt_qr_text]);
+    let active = true;
+    QRCode.toDataURL(qrText, { width: 320, margin: 2 })
+      .then((url) => {
+        if (active) setQrisImgUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrisImgUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [storeQrisImageUrl, qrisModalOpen, payMethod, activeStore?.receipt_qr_text]);
+
+  const effectiveQrisSrc = storeQrisImageUrl || qrisImgUrl || null;
+  const defaultBankAccountId = useMemo(
+    () => bankAccounts.find((a) => a.is_default)?.id ?? bankAccounts[0]?.id ?? '',
+    [bankAccounts],
+  );
+
+  const handleCopyMobileBank = useCallback(
+    async (acc: StoreBankAccount) => {
+      try {
+        await navigator.clipboard.writeText(acc.account_number);
+        setCopiedBankId(acc.id);
+        setTimeout(() => setCopiedBankId((cur) => (cur === acc.id ? null : cur)), 1800);
+        addToast({
+          title: 'Nomor rekening disalin',
+          description: `${acc.bank_name} ${acc.account_number}`,
+          tone: 'info',
+        });
+      } catch {
+        addToast({ title: 'Gagal menyalin nomor rekening', tone: 'warning' });
+      }
+    },
+    [addToast],
+  );
 
   // Load history + parked orders (+ owner summary if OWNER/MANAGER) when entering history tab
   const loadMobileHistory = useCallback(async () => {
@@ -1699,6 +1751,8 @@ export default function MobileCompanionPage() {
     setBuyerNote('');
     setSelectedCustomerId('');
     setPayMethod('CASH');
+    setPaymentRef('');
+    setSelectedBankAccountId(defaultBankAccountId);
   };
 
   const handleMobileHoldToDesktop = async () => {
@@ -1775,7 +1829,18 @@ export default function MobileCompanionPage() {
             qty: l.qty,
             discount_amount: l.discount_amount || 0,
           })),
-          payments: [{ method: payMethod, amount: paidAmount }],
+          payments: [
+            {
+              method: payMethod,
+              amount: paidAmount,
+              reference:
+                payMethod === 'QRIS' || payMethod === 'TRANSFER'
+                  ? paymentRef.trim() || undefined
+                  : undefined,
+              bank_account_id:
+                payMethod === 'TRANSFER' ? selectedBankAccountId || null : null,
+            },
+          ],
         },
         true,
       );
@@ -2798,23 +2863,157 @@ export default function MobileCompanionPage() {
                             className="min-h-11"
                             disabled={m === 'DEBT' && !selectedCustomerId}
                             variant={payMethod === m ? 'primary' : 'outline'}
-                            onClick={() => setPayMethod(m)}
+                            onClick={() => {
+                              setPayMethod(m);
+                              if (m === 'TRANSFER' && !selectedBankAccountId && defaultBankAccountId) {
+                                setSelectedBankAccountId(defaultBankAccountId);
+                              }
+                            }}
                           >
-                            {m === 'CASH' ? 'Tunai' : m === 'DEBT' ? 'Kasbon' : m}
+                            {m === 'CASH' ? 'Tunai' : m === 'DEBT' ? 'Kasbon' : m === 'TRANSFER' ? 'Transfer' : 'QRIS'}
                           </Button>
                         ))}
                       </div>
 
-                      {payMethod === 'QRIS' && activeStore?.receipt_qr_text?.trim() && (
-                        <Button
-                          variant="secondary"
-                          size="md"
-                          className="w-full min-h-11"
-                          leftIcon={<QrCode className="h-4 w-4" aria-hidden="true" />}
-                          onClick={() => setQrisModalOpen(true)}
-                        >
-                          Tampilkan QRIS Toko di Layar HP
-                        </Button>
+                      {payMethod === 'QRIS' && (
+                        <div className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-3.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
+                              <QrCode className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                              QRIS Toko
+                            </span>
+                            {effectiveQrisSrc && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                leftIcon={<Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                                onClick={() => setQrisModalOpen(true)}
+                              >
+                                Perbesar QRIS
+                              </Button>
+                            )}
+                          </div>
+
+                          {effectiveQrisSrc ? (
+                            <div className="flex flex-col items-center">
+                              <button
+                                type="button"
+                                onClick={() => setQrisModalOpen(true)}
+                                className="rounded-2xl bg-white p-3 border border-[var(--border)] shadow-xs cursor-zoom-in"
+                              >
+                                <img
+                                  src={effectiveQrisSrc}
+                                  alt="QRIS Pembayaran Toko"
+                                  className="max-h-56 w-auto object-contain rounded-lg"
+                                />
+                              </button>
+                              <p className="mt-1.5 text-[11px] text-[var(--ink-muted)] text-center">
+                                Minta pembeli scan QRIS di atas, lalu tekan Bayar.
+                              </p>
+                            </div>
+                          ) : (
+                            <p className="text-xs text-[var(--ink-muted)] text-center py-2">
+                              QRIS toko belum diatur. Unggah di Pengaturan &gt; Rekening &amp; QRIS pada komputer kasir.
+                            </p>
+                          )}
+
+                          <Input
+                            label="No. Referensi / Bukti Bayar Pelanggan (opsional)"
+                            placeholder="Contoh: Nama pengirim atau kode transaksi QRIS"
+                            value={paymentRef}
+                            onChange={(e) => setPaymentRef(e.target.value)}
+                          />
+                        </div>
+                      )}
+
+                      {payMethod === 'TRANSFER' && (
+                        <div className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-3.5">
+                          <div className="space-y-2">
+                            <p className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
+                              <Landmark className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                              Transfer ke Rekening Toko
+                            </p>
+                            {bankAccounts.length > 0 ? (
+                              <div className="space-y-2">
+                                {bankAccounts.map((acc) => {
+                                  const selected = selectedBankAccountId === acc.id;
+                                  return (
+                                    <div
+                                      key={acc.id}
+                                      role="button"
+                                      tabIndex={0}
+                                      onClick={() => setSelectedBankAccountId(acc.id)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault();
+                                          setSelectedBankAccountId(acc.id);
+                                        }
+                                      }}
+                                      className={`rounded-xl border p-3 transition-all cursor-pointer ${
+                                        selected
+                                          ? 'border-[var(--brand)] bg-[var(--brand-soft)]/55 ring-1 ring-[var(--brand)]'
+                                          : 'border-[var(--border)] bg-[var(--surface)]'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          <span className="text-sm font-extrabold text-[var(--ink)] truncate">
+                                            {acc.bank_name}
+                                          </span>
+                                          {acc.is_default && (
+                                            <Badge tone="brand">Utama</Badge>
+                                          )}
+                                        </div>
+                                        {selected && (
+                                          <CheckCircle2 className="h-4 w-4 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                                        )}
+                                      </div>
+                                      <div className="mt-1 flex items-center justify-between gap-2">
+                                        <span className="font-mono text-sm font-bold tracking-wider text-[var(--ink)] select-all">
+                                          {acc.account_number}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void handleCopyMobileBank(acc);
+                                          }}
+                                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-muted)] cursor-pointer shrink-0"
+                                        >
+                                          {copiedBankId === acc.id ? (
+                                            <>
+                                              <Check className="h-3 w-3 text-[var(--success)]" aria-hidden="true" />
+                                              Tersalin
+                                            </>
+                                          ) : (
+                                            <>
+                                              <Copy className="h-3 w-3" aria-hidden="true" />
+                                              Salin
+                                            </>
+                                          )}
+                                        </button>
+                                      </div>
+                                      <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                                        a.n. <strong className="text-[var(--ink)]">{acc.account_holder}</strong>
+                                      </p>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <p className="text-xs text-[var(--ink-muted)]">
+                                Belum ada rekening toko. Tambahkan di Pengaturan &gt; Rekening &amp; QRIS pada komputer kasir.
+                              </p>
+                            )}
+                          </div>
+
+                          <Input
+                            label="No. Referensi / Bukti Transfer Pelanggan (opsional)"
+                            placeholder="Contoh: Nama pengirim atau kode mutasi transfer"
+                            value={paymentRef}
+                            onChange={(e) => setPaymentRef(e.target.value)}
+                          />
+                        </div>
                       )}
 
                       {payMethod === 'CASH' && (
@@ -3072,7 +3271,7 @@ export default function MobileCompanionPage() {
       <Dialog
         open={qrisModalOpen}
         onClose={() => setQrisModalOpen(false)}
-        title="QRIS Pembayaran"
+        title="QRIS Pembayaran Toko"
         description={`Total: ${formatRupiah(cartTotal)}`}
         size="sm"
       >
@@ -3080,15 +3279,17 @@ export default function MobileCompanionPage() {
           <div className="text-lg font-extrabold text-[var(--brand)] tabular-nums">
             {formatRupiah(cartTotal)}
           </div>
-          {qrisImgUrl ? (
-            <img
-              src={qrisImgUrl}
-              alt="QRIS Pembayaran Toko"
-              className="h-64 w-64 rounded-2xl border border-[var(--border)] bg-white p-3"
-            />
+          {effectiveQrisSrc ? (
+            <div className="rounded-2xl border border-[var(--border)] bg-white p-3.5 shadow-sm">
+              <img
+                src={effectiveQrisSrc}
+                alt="QRIS Pembayaran Toko"
+                className="max-h-72 w-auto object-contain rounded-lg"
+              />
+            </div>
           ) : (
             <p className="text-xs text-[var(--ink-muted)]">
-              Atur kode QRIS dulu di Pengaturan &gt; Struk &amp; Printer.
+              Atur gambar QRIS dulu di Pengaturan &gt; Rekening &amp; QRIS pada komputer kasir.
             </p>
           )}
           <p className="text-xs text-[var(--ink-muted)]">

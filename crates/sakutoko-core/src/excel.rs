@@ -4054,6 +4054,7 @@ BRS-1;;Duplikat Dalam File;Sembako;Zak;60000;70000;2;1;;;;\n";
             phone: "081234567890".to_string(),
             npwp: String::new(),
             logo_path: None,
+            qris_image_path: None,
             currency: "IDR".to_string(),
             tax_enabled: false,
             tax_percent: 0.0,

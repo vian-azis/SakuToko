@@ -2112,3 +2112,401 @@ async fn security_rbac_hpp_scrub_uploads_traversal_cors_and_deactivation() {
 
     let _ = mgr.stop().await;
 }
+
+#[tokio::test]
+async fn store_bank_accounts_qris_upload_and_display_payment_info_e2e() {
+    let (mgr, base, _ws_base, client) = spawn_test_server().await;
+
+    let ob: Value = client
+        .post(format!("{base}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko Integrasi",
+            "tagline": "Lengkap & Murah",
+            "address": "Jl. Merdeka No. 1",
+            "phone": "08123456789",
+            "owner_username": "owner_pay",
+            "owner_name": "Pemilik Toko",
+            "owner_password": "Password123!",
+            "owner_pin": "123456",
+            "seed_demo": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token = ob["token"].as_str().unwrap().to_string();
+
+    // Create Manager & Cashier accounts for RBAC verification
+    for (username, role) in [("manajer_pay", "MANAGER"), ("kasir_pay", "CASHIER")] {
+        let resp = client
+            .post(format!("{base}/api/users"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "username": username,
+                "full_name": username,
+                "role": role,
+                "password": "Password123!"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let mgr_login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({ "username": "manajer_pay", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manager_token = mgr_login["token"].as_str().unwrap().to_string();
+
+    let cashier_login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({ "username": "kasir_pay", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cashier_token = cashier_login["token"].as_str().unwrap().to_string();
+
+    // Pair a mobile_pos phone device
+    let pair_code_resp: Value = client
+        .post(format!("{base}/api/wifi/pairing-code"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "role": "CASHIER", "permissions": ["mobile_pos"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pair_code = pair_code_resp["pairing_code"].as_str().unwrap();
+    let paired: Value = client
+        .post(format!("{base}/api/wifi/pair"))
+        .json(&json!({ "pairing_code": pair_code, "device_name": "HP Kasir Payment" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mobile_token = paired["token"].as_str().unwrap().to_string();
+
+    // 1. Upload QRIS image (valid 1x1 RGBA PNG via multipart) as Manager -> allowed; Cashier & Mobile -> 403
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    for bad_tok in [&cashier_token, &mobile_token] {
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(png_bytes.clone())
+                .file_name("qris.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+        let resp = client
+            .post(format!("{base}/api/store/qris-image"))
+            .bearer_auth(bad_tok)
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(png_bytes.clone())
+            .file_name("qris.png")
+            .mime_str("image/png")
+            .unwrap(),
+    );
+    let qris_http = client
+        .post(format!("{base}/api/store/qris-image"))
+        .bearer_auth(&manager_token)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(qris_http.status(), StatusCode::OK);
+    let qris_res: Value = qris_http.json().await.unwrap();
+    let qris_rel = qris_res["relative_path"].as_str().unwrap().to_string();
+    assert!(qris_rel.starts_with("qris/"));
+    assert!(qris_rel.ends_with(".webp"));
+
+    // Public media route serves QRIS image as image/webp
+    let media_resp = client
+        .get(format!("{base}/api/media/{qris_rel}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(media_resp.status(), StatusCode::OK);
+    assert_eq!(
+        media_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+
+    // Orphan cleanup preserves active store QRIS image
+    let cleanup_resp = client
+        .post(format!("{base}/api/media/cleanup"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleanup_resp.status(), StatusCode::OK);
+    assert_eq!(
+        client
+            .get(format!("{base}/api/media/{qris_rel}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. Bank Accounts CRUD + RBAC
+    // Cashier & mobile_pos cannot create
+    for bad_tok in [&cashier_token, &mobile_token] {
+        assert_eq!(
+            client
+                .post(format!("{base}/api/bank-accounts"))
+                .bearer_auth(bad_tok)
+                .json(&json!({
+                    "bank_name": "BCA",
+                    "account_number": "111",
+                    "account_holder": "Hack"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // Owner creates BCA (auto-default) + Manager creates BRI + inactive Mandiri
+    let bca: Value = client
+        .post(format!("{base}/api/bank-accounts"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "bank_name": "BCA",
+            "account_number": "1234567890",
+            "account_holder": "Toko Integrasi",
+            "notes": "Rekening utama"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bca_id = bca["id"].as_str().unwrap().to_string();
+    assert_eq!(bca["is_default"], true);
+
+    let bri: Value = client
+        .post(format!("{base}/api/bank-accounts"))
+        .bearer_auth(&manager_token)
+        .json(&json!({
+            "bank_name": "BRI",
+            "account_number": "9876543210",
+            "account_holder": "Vian Azis",
+            "is_default": false,
+            "is_active": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bri_id = bri["id"].as_str().unwrap().to_string();
+
+    let inactive_resp = client
+        .post(format!("{base}/api/bank-accounts"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "bank_name": "Mandiri",
+            "account_number": "55556666",
+            "account_holder": "Arsip",
+            "is_active": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inactive_resp.status(), StatusCode::OK);
+
+    // Desktop with include_inactive=true sees 3 accounts; Mobile POS sees only 2 active accounts
+    let all_banks: Vec<Value> = client
+        .get(format!("{base}/api/bank-accounts?include_inactive=true"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_banks.len(), 3);
+
+    let mobile_banks: Vec<Value> = client
+        .get(format!("{base}/api/bank-accounts?include_inactive=true"))
+        .bearer_auth(&mobile_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mobile_banks.len(), 2);
+    assert_eq!(mobile_banks[0]["bank_name"], "BCA");
+
+    // 3. Checkout from Mobile POS with bank_account_id + customer reference stored separately
+    let prod_resp = client
+        .post(format!("{base}/api/products"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "sku": "PAY-001",
+            "name": "Minyak Goreng 2L",
+            "base_unit": "Botol",
+            "buy_price_avg": 28000,
+            "sell_price": 35000,
+            "stock_qty": 20.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prod_resp.status(), StatusCode::OK);
+    let prod: Value = prod_resp.json().await.unwrap();
+    let prod_id = prod["id"]
+        .as_str()
+        .or_else(|| prod["product"]["id"].as_str())
+        .unwrap();
+
+    let sale: Value = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&mobile_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 2.0 }],
+            "payments": [{
+                "method": "TRANSFER",
+                "amount": 70000,
+                "bank_account_id": bri_id,
+                "reference": "Budi-TF-9981"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sale["payments"][0]["bank_account_id"], bri_id);
+    assert_eq!(
+        sale["payments"][0]["bank_account_label"],
+        "BRI - 9876543210 (a.n. Vian Azis)"
+    );
+    assert_eq!(sale["payments"][0]["reference"], "Budi-TF-9981");
+
+    // 4. Customer Display public payment-info endpoint
+    // Unauthenticated rejected (401)
+    assert_eq!(
+        client
+            .get(format!("{base}/api/display/payment-info"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Fetch display token and call with ?token=...
+    let disp_meta: Value = client
+        .get(format!("{base}/api/wifi/display-info"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_token = disp_meta["display_token"].as_str().unwrap();
+
+    let disp_pay: Value = client
+        .get(format!(
+            "{base}/api/display/payment-info?token={disp_token}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disp_pay["store_name"], "Toko Integrasi");
+    assert_eq!(disp_pay["qris_image_path"], qris_rel);
+    assert_eq!(disp_pay["bank_accounts"].as_array().unwrap().len(), 2);
+    assert!(disp_pay.get("hpp_method").is_none());
+
+    // Also works with desktop bearer token
+    assert_eq!(
+        client
+            .get(format!("{base}/api/display/payment-info"))
+            .bearer_auth(&cashier_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 5. Delete default bank account & clear QRIS image
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/bank-accounts/{bca_id}"))
+            .bearer_auth(&manager_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let after_del: Vec<Value> = client
+        .get(format!("{base}/api/bank-accounts"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_del.len(), 1);
+    assert_eq!(after_del[0]["bank_name"], "BRI");
+    assert_eq!(after_del[0]["is_default"], true);
+
+    let cleared_store: Value = client
+        .delete(format!("{base}/api/store/qris-image"))
+        .bearer_auth(&manager_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared_store["qris_image_path"].is_null());
+
+    let _ = mgr.stop().await;
+}

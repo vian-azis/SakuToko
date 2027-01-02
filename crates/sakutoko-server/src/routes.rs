@@ -24,8 +24,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth_mw::{
-    require_desktop, require_desktop_or_device_perm, require_role, resolve_sale_actor,
-    scrub_dashboard_cost_if_needed, scrub_opname_cost_if_needed,
+    require_desktop, require_desktop_or_device_perm, require_role, resolve_auth_context,
+    resolve_sale_actor, scrub_dashboard_cost_if_needed, scrub_opname_cost_if_needed,
     scrub_opname_detail_cost_if_needed, scrub_product_detail_cost_always,
     scrub_product_detail_cost_if_needed, scrub_sale_cost_if_needed,
     scrub_sale_detail_cost_if_needed, scrub_sale_return_detail_cost_if_needed,
@@ -76,9 +76,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/verify-pin", post(verify_pin_handler))
         .route("/wifi/pair", post(wifi_pair_handler))
         .route("/media/{*path}", get(serve_media_handler))
-        // Store, Loyalty, Users, Audit, System
+        .route("/display/payment-info", get(display_payment_info_handler))
+        // Store, Bank Accounts, Loyalty, Users, Audit, System
         .route("/store", get(get_store_handler).put(update_store_handler))
         .route("/store/logo", post(upload_store_logo_handler))
+        .route(
+            "/store/qris-image",
+            post(upload_store_qris_handler).delete(delete_store_qris_handler),
+        )
+        .route(
+            "/bank-accounts",
+            get(list_bank_accounts_handler).post(create_bank_account_handler),
+        )
+        .route(
+            "/bank-accounts/{id}",
+            put(update_bank_account_handler).delete(delete_bank_account_handler),
+        )
         .route("/store/seed-demo", post(seed_demo_handler))
         .route(
             "/store/loyalty",
@@ -610,7 +623,11 @@ async fn update_store_handler(
     Caller(caller): Caller,
     Json(req): Json<UpdateStoreProfileRequest>,
 ) -> ApiResult<Json<StoreProfile>> {
-    require_role(&caller, &[UserRole::Owner])?;
+    if req.is_qris_only_update() {
+        require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    } else {
+        require_role(&caller, &[UserRole::Owner])?;
+    }
     Ok(Json(store::update_store_profile(&state.db, &caller, &req)?))
 }
 
@@ -632,6 +649,120 @@ async fn upload_store_logo_handler(
         },
     )?;
     Ok(Json(saved))
+}
+
+async fn upload_store_qris_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    multipart: Multipart,
+) -> ApiResult<Json<MediaSaveResult>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    let bytes = extract_multipart_file(multipart, "file", MAX_IMAGE_UPLOAD_BYTES).await?;
+    validate_image_magic_bytes(&bytes)?;
+    let saved = media::save_qris_image(state.db.data_dir(), &bytes)?;
+    let _ = store::set_store_qris_image(&state.db, &caller, &saved.relative_path)?;
+    Ok(Json(saved))
+}
+
+async fn delete_store_qris_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<StoreProfile>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::clear_store_qris_image(&state.db, &caller)?))
+}
+
+async fn list_bank_accounts_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Query(q): Query<IncludeInactiveQuery>,
+) -> ApiResult<Json<Vec<StoreBankAccount>>> {
+    require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
+    let include_inactive = caller.device_id.is_none() && q.include_inactive.unwrap_or(false);
+    Ok(Json(store::list_bank_accounts(
+        &state.db,
+        include_inactive,
+    )?))
+}
+
+async fn create_bank_account_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Json(req): Json<UpsertBankAccountRequest>,
+) -> ApiResult<Json<StoreBankAccount>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::create_bank_account(&state.db, &caller, &req)?))
+}
+
+async fn update_bank_account_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertBankAccountRequest>,
+) -> ApiResult<Json<StoreBankAccount>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    Ok(Json(store::update_bank_account(
+        &state.db, &caller, &id, &req,
+    )?))
+}
+
+async fn delete_bank_account_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
+    store::delete_bank_account(&state.db, &caller, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DisplayTokenQuery {
+    token: Option<String>,
+}
+
+/// Endpoint publik aman untuk Layar Pembeli (Customer Display).
+/// Menerima `?token=<display_token>`, `?token=<bearer_token>`, atau header `Authorization: Bearer <token>`.
+/// Hanya mengembalikan info pembayaran non-sensitif (nama toko, logo, QRIS, rekening aktif).
+async fn display_payment_info_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DisplayTokenQuery>,
+) -> ApiResult<Json<DisplayPaymentInfo>> {
+    let mut authorized = false;
+
+    if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if state.is_valid_display_token(tok) || resolve_auth_context(&state, tok).is_ok() {
+            authorized = true;
+        }
+    }
+
+    if !authorized {
+        if let Some(raw_auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = raw_auth.trim();
+            if let Some(tok) = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if state.is_valid_display_token(tok) || resolve_auth_context(&state, tok).is_ok() {
+                    authorized = true;
+                }
+            }
+        }
+    }
+
+    if !authorized {
+        return Err(ApiError::unauthorized(
+            "Token layar pembeli tidak valid atau belum terautentikasi.",
+        ));
+    }
+
+    Ok(Json(store::get_display_payment_info(&state.db)?))
 }
 
 async fn seed_demo_handler(

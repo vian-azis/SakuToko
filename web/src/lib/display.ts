@@ -13,13 +13,34 @@ export interface CustomerDisplayItem {
   tier_applied?: string | null;
 }
 
+export interface CustomerDisplayBankAccount {
+  id: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  notes?: string;
+  is_default: boolean;
+}
+
+export interface CustomerDisplayActivePayment {
+  method: 'CASH' | 'TRANSFER' | 'QRIS' | 'DEBT';
+  bankAccountId?: string | null;
+  payableAmount: number;
+}
+
 export interface CustomerDisplaySnapshot {
   mode: CustomerDisplayMode;
   store_name?: string;
   store_tagline?: string;
+  storeTagline?: string;
   store_logo_path?: string | null;
+  logoPath?: string | null;
   promo_text?: string;
   qris_text?: string;
+  qrisText?: string | null;
+  qrisImagePath?: string | null;
+  bankAccounts?: CustomerDisplayBankAccount[];
+  activePayment?: CustomerDisplayActivePayment | null;
   cashier_name?: string;
   customer_name?: string | null;
   customer_points?: number | null;

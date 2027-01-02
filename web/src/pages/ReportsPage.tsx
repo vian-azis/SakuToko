@@ -1283,12 +1283,26 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
               </tbody>
             </TableContainer>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="rounded-xl bg-[var(--surface-muted)] p-3 text-xs space-y-1">
-                <p className="font-bold text-[var(--ink)] mb-1">Pembayaran</p>
+              <div className="rounded-xl bg-[var(--surface-muted)] p-3 text-xs space-y-2">
+                <p className="font-bold text-[var(--ink)]">Pembayaran</p>
                 {saleDetail.payments.map((p) => (
-                  <div key={p.id} className="flex justify-between">
-                    <span>{paymentMethodLabel(p.method)}</span>
-                    <span className="tabular-nums font-semibold">{formatRupiah(p.amount)}</span>
+                  <div key={p.id} className="space-y-0.5 border-b border-[var(--border)]/60 pb-1.5 last:border-b-0 last:pb-0">
+                    <div className="flex justify-between">
+                      <span className="font-semibold text-[var(--ink)]">{paymentMethodLabel(p.method)}</span>
+                      <span className="tabular-nums font-bold text-[var(--ink)]">{formatRupiah(p.amount)}</span>
+                    </div>
+                    {p.bank_account_label && (
+                      <div className="flex justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                        <span>Rekening Tujuan Toko</span>
+                        <span className="font-semibold text-[var(--ink)] text-right">{p.bank_account_label}</span>
+                      </div>
+                    )}
+                    {p.reference && (
+                      <div className="flex justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
+                        <span>No. Referensi Pelanggan</span>
+                        <span className="font-mono text-[var(--ink)] text-right break-all">{p.reference}</span>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

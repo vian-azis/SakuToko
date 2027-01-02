@@ -134,6 +134,7 @@ export interface StoreProfile {
   phone: string;
   npwp: string;
   logo_path: string | null;
+  qris_image_path: string | null;
   currency: string;
   tax_enabled: boolean;
   tax_percent: number;
@@ -167,6 +168,8 @@ export interface UpdateStoreProfileRequest {
   phone?: string;
   npwp?: string;
   logo_path?: string | null;
+  qris_image_path?: string | null;
+  clear_qris_image?: boolean;
   tax_enabled?: boolean;
   tax_percent?: number;
   receipt_header?: string;
@@ -466,7 +469,41 @@ export interface SalePayment {
   method: PaymentMethod | string;
   amount: number;
   reference: string;
+  bank_account_id?: string | null;
+  bank_account_label?: string;
   created_at: string;
+}
+
+export interface StoreBankAccount {
+  id: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  notes: string;
+  is_default: boolean;
+  is_active: boolean;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertBankAccountRequest {
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  notes?: string;
+  is_default?: boolean;
+  is_active?: boolean;
+  sort_order?: number;
+}
+
+export interface DisplayPaymentInfo {
+  store_name: string;
+  store_tagline: string;
+  logo_path: string | null;
+  qris_image_path: string | null;
+  receipt_qr_text: string;
+  bank_accounts: StoreBankAccount[];
 }
 
 export interface SaleDetail {
@@ -488,6 +525,7 @@ export interface CheckoutPaymentInput {
   method: PaymentMethod;
   amount: number;
   reference?: string;
+  bank_account_id?: string | null;
 }
 
 export interface CheckoutRequest {

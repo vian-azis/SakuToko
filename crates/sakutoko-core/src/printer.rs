@@ -417,6 +417,18 @@ pub fn build_escpos_receipt(
                 width,
             ),
         );
+        let bank_lbl = pay.bank_account_label.trim();
+        if !bank_lbl.is_empty() {
+            for line in wrap_text(&format!("  Rekening Toko: {bank_lbl}"), width) {
+                push_line(&mut buf, &line);
+            }
+        }
+        let ref_txt = pay.reference.trim();
+        if !ref_txt.is_empty() {
+            for line in wrap_text(&format!("  Ref Pelanggan: {ref_txt}"), width) {
+                push_line(&mut buf, &line);
+            }
+        }
     }
     if sale.change_amount > 0 {
         push_line(
@@ -651,6 +663,22 @@ pub fn render_receipt_html(
             payment_method_label(&p.method),
             format_rupiah_html(p.amount)
         );
+        let bank_lbl = p.bank_account_label.trim();
+        if !bank_lbl.is_empty() {
+            let _ = write!(
+                pay_rows,
+                r#"<div class="muted" style="padding-left:6px;margin-bottom:2px">Rekening Toko: {}</div>"#,
+                escape_html(bank_lbl)
+            );
+        }
+        let ref_txt = p.reference.trim();
+        if !ref_txt.is_empty() {
+            let _ = write!(
+                pay_rows,
+                r#"<div class="muted" style="padding-left:6px;margin-bottom:2px">Ref Pelanggan: {}</div>"#,
+                escape_html(ref_txt)
+            );
+        }
     }
 
     let total_disc = sale.item_discount_total + sale.cart_discount_amount;
@@ -939,10 +967,28 @@ pub fn render_invoice_a4_html(
 
     let mut pay_rows = String::new();
     for p in payments {
+        let mut meta = String::new();
+        let bank_lbl = p.bank_account_label.trim();
+        if !bank_lbl.is_empty() {
+            let _ = write!(
+                meta,
+                r#"<div style="font-size:11px;color:#475569;margin-top:2px">Rekening Toko: {}</div>"#,
+                escape_html(bank_lbl)
+            );
+        }
+        let ref_txt = p.reference.trim();
+        if !ref_txt.is_empty() {
+            let _ = write!(
+                meta,
+                r#"<div style="font-size:11px;color:#475569;margin-top:2px">Ref Pelanggan: {}</div>"#,
+                escape_html(ref_txt)
+            );
+        }
         let _ = write!(
             pay_rows,
-            r#"<tr><td>{}</td><td class="r">{}</td></tr>"#,
+            r#"<tr><td><div>{}</div>{}</td><td class="r">{}</td></tr>"#,
             payment_method_label(&p.method),
+            meta,
             format_rupiah(p.amount)
         );
     }
@@ -1519,6 +1565,14 @@ pub fn format_whatsapp_receipt(
                 payment_method_label(&p.method),
                 format_rupiah(p.amount)
             );
+            let bank_lbl = p.bank_account_label.trim();
+            if !bank_lbl.is_empty() {
+                let _ = writeln!(out, "  Rekening Toko: {bank_lbl}");
+            }
+            let ref_txt = p.reference.trim();
+            if !ref_txt.is_empty() {
+                let _ = writeln!(out, "  Ref Pelanggan: {ref_txt}");
+            }
         }
     }
     if sale.change_amount > 0 {
@@ -1638,6 +1692,7 @@ mod tests {
             phone: "08123456789".to_string(),
             npwp: "01.234.567.8-901.000".to_string(),
             logo_path: None,
+            qris_image_path: None,
             currency: "IDR".to_string(),
             tax_enabled: false,
             tax_percent: 0.0,
@@ -1744,6 +1799,8 @@ mod tests {
             method: "CASH".to_string(),
             amount: 200000,
             reference: String::new(),
+            bank_account_id: None,
+            bank_account_label: String::new(),
             created_at: "2026-12-31T10:15:00Z".to_string(),
         }];
         (sale, items, payments)
@@ -1900,5 +1957,40 @@ mod tests {
         assert!(reminder.contains("INV-20261231-0001"));
         assert!(reminder.contains("Rp 125.000"));
         assert!(reminder.contains("2027-01-15"));
+    }
+
+    #[test]
+    fn receipts_render_bank_account_and_customer_reference_separately() {
+        let store = sample_store();
+        let (sale, items, _) = sample_sale();
+        let payments = vec![SalePayment {
+            id: "pay-tf".to_string(),
+            sale_id: sale.id.clone(),
+            method: "TRANSFER".to_string(),
+            amount: 160_000,
+            reference: "Budi-TF-9981".to_string(),
+            bank_account_id: Some("bank-bri".to_string()),
+            bank_account_label: "BRI - 9876543210 (a.n. Vian Azis)".to_string(),
+            created_at: "2026-12-31T10:15:00Z".to_string(),
+        }];
+        let cfg = ReceiptConfig::from(&store);
+
+        let html = render_receipt_html(&store, &sale, &items, &payments, &cfg);
+        assert!(html.contains("Rekening Toko: BRI - 9876543210 (a.n. Vian Azis)"));
+        assert!(html.contains("Ref Pelanggan: Budi-TF-9981"));
+
+        let inv = render_invoice_a4_html(&store, &sale, &items, &payments);
+        assert!(inv.contains("Rekening Toko: BRI - 9876543210 (a.n. Vian Azis)"));
+        assert!(inv.contains("Ref Pelanggan: Budi-TF-9981"));
+
+        let esc = build_escpos_receipt(&store, &sale, &items, &payments, &cfg);
+        let esc_str = String::from_utf8_lossy(&esc);
+        assert!(esc_str.contains("Rekening Toko:"));
+        assert!(esc_str.contains("9876543210"));
+        assert!(esc_str.contains("Ref Pelanggan: Budi-TF-9981"));
+
+        let wa = format_whatsapp_receipt(&store, &sale, &items, &payments);
+        assert!(wa.contains("Rekening Toko: BRI - 9876543210 (a.n. Vian Azis)"));
+        assert!(wa.contains("Ref Pelanggan: Budi-TF-9981"));
     }
 }

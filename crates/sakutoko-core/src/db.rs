@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::models::{AuthContext, DbDiagnostics, DbTableCount, StorageStats};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "001_init", include_str!("../migrations/001_init.sql")),
@@ -34,6 +34,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         5,
         "005_performance_indexes",
         include_str!("../migrations/005_performance_indexes.sql"),
+    ),
+    (
+        6,
+        "006_payment_accounts_and_qris",
+        include_str!("../migrations/006_payment_accounts_and_qris.sql"),
     ),
 ];
 
@@ -337,6 +342,8 @@ impl Database {
         run_migrations(&conn)?;
         let temp_dir = std::env::temp_dir().join(format!("sakutoko-mem-{}", Uuid::new_v4()));
         fs::create_dir_all(temp_dir.join("media").join("products"))?;
+        fs::create_dir_all(temp_dir.join("media").join("store"))?;
+        fs::create_dir_all(temp_dir.join("media").join("qris"))?;
         fs::create_dir_all(temp_dir.join("backups"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -350,6 +357,7 @@ impl Database {
         fs::create_dir_all(data_dir)?;
         fs::create_dir_all(data_dir.join("media").join("products"))?;
         fs::create_dir_all(data_dir.join("media").join("store"))?;
+        fs::create_dir_all(data_dir.join("media").join("qris"))?;
         fs::create_dir_all(data_dir.join("backups"))?;
 
         let db_path = data_dir.join("sakutoko.db");
@@ -758,6 +766,7 @@ pub fn optimize_database(db: &Database) -> AppResult<DbDiagnostics> {
 
         const KEY_TABLES: &[&str] = &[
             "store_profile",
+            "store_bank_accounts",
             "users",
             "categories",
             "suppliers",

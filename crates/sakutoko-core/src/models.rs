@@ -268,6 +268,7 @@ pub struct StoreProfile {
     pub phone: String,
     pub npwp: String,
     pub logo_path: Option<String>,
+    pub qris_image_path: Option<String>,
     pub currency: String,
     pub tax_enabled: bool,
     pub tax_percent: f64,
@@ -302,6 +303,9 @@ pub struct UpdateStoreProfileRequest {
     pub phone: Option<String>,
     pub npwp: Option<String>,
     pub logo_path: Option<String>,
+    pub qris_image_path: Option<String>,
+    #[serde(default)]
+    pub clear_qris_image: Option<bool>,
     pub tax_enabled: Option<bool>,
     pub tax_percent: Option<f64>,
     pub receipt_header: Option<String>,
@@ -322,6 +326,80 @@ pub struct UpdateStoreProfileRequest {
     pub purchase_prefix: Option<String>,
     pub return_prefix: Option<String>,
     pub opname_prefix: Option<String>,
+}
+
+impl UpdateStoreProfileRequest {
+    /// True apabila perubahan hanya menyentuh pengaturan QRIS (diizinkan juga bagi Manajer).
+    pub fn is_qris_only_update(&self) -> bool {
+        self.name.is_none()
+            && self.tagline.is_none()
+            && self.address.is_none()
+            && self.phone.is_none()
+            && self.npwp.is_none()
+            && self.logo_path.is_none()
+            && self.tax_enabled.is_none()
+            && self.tax_percent.is_none()
+            && self.receipt_header.is_none()
+            && self.receipt_footer.is_none()
+            && self.receipt_paper_width.is_none()
+            && self.receipt_show_logo.is_none()
+            && self.receipt_show_cashier.is_none()
+            && self.receipt_show_barcode.is_none()
+            && self.receipt_show_qr.is_none()
+            && self.printer_mode.is_none()
+            && self.printer_name.is_none()
+            && self.open_cash_drawer.is_none()
+            && self.auto_backup_enabled.is_none()
+            && self.auto_backup_keep.is_none()
+            && self.hpp_method.is_none()
+            && self.invoice_prefix.is_none()
+            && self.purchase_prefix.is_none()
+            && self.return_prefix.is_none()
+            && self.opname_prefix.is_none()
+            && (self.qris_image_path.is_some()
+                || self.clear_qris_image.is_some()
+                || self.receipt_qr_text.is_some())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreBankAccount {
+    pub id: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+    pub notes: String,
+    pub is_default: bool,
+    pub is_active: bool,
+    pub sort_order: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertBankAccountRequest {
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+/// Informasi pembayaran publik non-sensitif untuk Layar Pembeli (Customer Display).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayPaymentInfo {
+    pub store_name: String,
+    pub store_tagline: String,
+    pub logo_path: Option<String>,
+    pub qris_image_path: Option<String>,
+    pub receipt_qr_text: String,
+    pub bank_accounts: Vec<StoreBankAccount>,
 }
 
 // ---------------------------------------------------------------------------
@@ -754,6 +832,10 @@ pub struct SalePayment {
     pub method: String,
     pub amount: i64,
     pub reference: String,
+    #[serde(default)]
+    pub bank_account_id: Option<String>,
+    #[serde(default)]
+    pub bank_account_label: String,
     pub created_at: String,
 }
 
@@ -784,6 +866,8 @@ pub struct CheckoutPaymentInput {
     pub amount: i64,
     #[serde(default)]
     pub reference: String,
+    #[serde(default)]
+    pub bank_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

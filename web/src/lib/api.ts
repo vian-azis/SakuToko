@@ -28,6 +28,7 @@ import type {
   DebtPayment,
   DebtSummaryReport,
   DisplayInfoResponse,
+  DisplayPaymentInfo,
   ExportKind,
   HoldSaleRequest,
   ImportCommitRequest,
@@ -71,12 +72,14 @@ import type {
   StockOpname,
   StockOpnameDetail,
   StorageStats,
+  StoreBankAccount,
   StoreProfile,
   Supplier,
   SupplierReorderGroup,
   TemplateKind,
   UpdateStoreProfileRequest,
   UpdateUserRequest,
+  UpsertBankAccountRequest,
   UpsertCategoryRequest,
   UpsertCustomerRequest,
   UpsertOpnameCountRequest,
@@ -435,6 +438,19 @@ export const api = {
         body: fd,
       });
     },
+    uploadQrisImage: (file: File) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      return request<MediaSaveResult>('/api/store/qris-image', {
+        method: 'POST',
+        body: fd,
+      });
+    },
+    deleteQrisImage: () =>
+      request<StoreProfile>('/api/store/qris-image', {
+        method: 'DELETE',
+        tauriCmd: 'clear_store_qris_image',
+      }),
     seedDemo: () =>
       request<Record<string, unknown>>('/api/store/seed-demo', {
         method: 'POST',
@@ -451,6 +467,37 @@ export const api = {
         body: data,
         tauriCmd: 'update_loyalty_settings',
         tauriArgs: { req: data },
+      }),
+  },
+
+  // Store Bank Accounts (rekening toko untuk menerima transfer)
+  bankAccounts: {
+    list: (includeInactive = false, preferDeviceToken = false) =>
+      request<StoreBankAccount[]>('/api/bank-accounts', {
+        query: includeInactive ? { include_inactive: true } : undefined,
+        preferDeviceToken,
+        tauriCmd: 'list_bank_accounts',
+        tauriArgs: { includeInactive },
+      }),
+    create: (data: UpsertBankAccountRequest) =>
+      request<StoreBankAccount>('/api/bank-accounts', {
+        method: 'POST',
+        body: data,
+        tauriCmd: 'create_bank_account',
+        tauriArgs: { req: data },
+      }),
+    update: (id: string, data: UpsertBankAccountRequest) =>
+      request<StoreBankAccount>(`/api/bank-accounts/${id}`, {
+        method: 'PUT',
+        body: data,
+        tauriCmd: 'update_bank_account',
+        tauriArgs: { id, req: data },
+      }),
+    remove: (id: string) =>
+      request<{ ok: boolean }>(`/api/bank-accounts/${id}`, {
+        method: 'DELETE',
+        tauriCmd: 'delete_bank_account',
+        tauriArgs: { id },
       }),
   },
 
@@ -1104,6 +1151,12 @@ export const api = {
     displayInfo: () =>
       request<DisplayInfoResponse>('/api/wifi/display-info', {
         tauriCmd: 'get_display_info',
+      }),
+    displayPaymentInfo: (token?: string | null) =>
+      request<DisplayPaymentInfo>('/api/display/payment-info', {
+        query: token ? { token } : undefined,
+        skipAuth: Boolean(token),
+        tauriCmd: 'get_display_payment_info',
       }),
     publishDisplay: (snapshot: CustomerDisplaySnapshot) =>
       request<{ ok: boolean }>('/api/wifi/display', {

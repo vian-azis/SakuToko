@@ -16,6 +16,7 @@ const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const PRODUCT_MAIN_MAX: u32 = 600;
 const PRODUCT_THUMB_MAX: u32 = 240;
 const LOGO_MAX: u32 = 400;
+const QRIS_MAX: u32 = 1200;
 const MAX_IMAGE_DIM: u32 = 8192;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -197,6 +198,49 @@ pub fn save_store_logo(data_dir: &Path, bytes: &[u8]) -> AppResult<MediaSaveResu
     })
 }
 
+/// Menyimpan gambar QRIS toko: validasi magic byte (<=10MB), auto-resize max 1200x1200
+/// agar QRIS tetap tajam dan mudah dipindai, encode WebP, deduplikasi SHA-256.
+pub fn save_qris_image(data_dir: &Path, bytes: &[u8]) -> AppResult<MediaSaveResult> {
+    let original_bytes = bytes.len();
+    let decoded = decode_validated_image(bytes)?;
+    let qris_img = resize_down(&decoded, QRIS_MAX);
+    let width = qris_img.width();
+    let height = qris_img.height();
+
+    let webp = encode_webp(&qris_img)?;
+    let hash = sha256_hex(&webp);
+
+    let qris_dir = data_dir.join("media").join("qris");
+    fs::create_dir_all(&qris_dir)?;
+
+    let target = qris_dir.join(format!("{hash}.webp"));
+    let deduplicated = target.exists();
+    if !deduplicated {
+        atomic_write(&target, &webp)?;
+    }
+
+    let compressed_bytes = webp.len();
+    let saved_percent = if original_bytes > 0 {
+        let pct = (1.0 - (compressed_bytes as f64 / original_bytes as f64)) * 100.0;
+        (pct * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    Ok(MediaSaveResult {
+        relative_path: format!("qris/{hash}.webp"),
+        thumb_path: None,
+        sha256: hash,
+        original_bytes,
+        compressed_bytes,
+        thumb_bytes: 0,
+        saved_percent,
+        width,
+        height,
+        deduplicated,
+    })
+}
+
 fn normalize_rel_media_path(raw: &str) -> AppResult<PathBuf> {
     if raw.contains('\0') {
         return Err(AppError::BadRequest("Path media tidak valid.".to_string()));
@@ -250,7 +294,7 @@ pub fn read_media_bytes(data_dir: &Path, relative_path: &str) -> AppResult<Vec<u
     fs::read(&canon_target).map_err(Into::into)
 }
 
-/// Menghapus berkas gambar di `media/products` dan `media/store` yang sudah tidak direferensikan DB.
+/// Menghapus berkas gambar di `media/products`, `media/store`, dan `media/qris` yang sudah tidak direferensikan DB.
 pub fn delete_orphan_media(db: &Database) -> AppResult<usize> {
     let referenced: HashSet<String> = db.with_conn(|conn| {
         let mut set = HashSet::new();
@@ -273,15 +317,18 @@ pub fn delete_orphan_media(db: &Database) -> AppResult<usize> {
                 set.insert(canonical_key(&p));
             }
         }
-        let logo: Option<String> = conn
+        let store_media: (Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT logo_path FROM store_profile WHERE id = 1",
+                "SELECT logo_path, qris_image_path FROM store_profile WHERE id = 1",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(None);
-        if let Some(l) = logo {
+            .unwrap_or((None, None));
+        if let Some(l) = store_media.0 {
             set.insert(canonical_key(&l));
+        }
+        if let Some(q) = store_media.1 {
+            set.insert(canonical_key(&q));
         }
         Ok(set)
     })?;
@@ -289,7 +336,7 @@ pub fn delete_orphan_media(db: &Database) -> AppResult<usize> {
     let media_dir = db.media_dir();
     let mut removed = 0usize;
 
-    for sub in ["products", "store"] {
+    for sub in ["products", "store", "qris"] {
         let dir = media_dir.join(sub);
         if !dir.exists() {
             continue;
@@ -419,5 +466,41 @@ mod tests {
         assert!(read_media_bytes(tmp.path(), &img_keep.relative_path).is_ok());
         assert!(read_media_bytes(tmp.path(), &logo.relative_path).is_ok());
         assert!(read_media_bytes(tmp.path(), &img_drop.relative_path).is_err());
+    }
+
+    #[test]
+    fn qris_image_resizes_to_1200_deduplicates_and_survives_orphan_cleanup() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_at_dir(tmp.path()).expect("open db");
+
+        let large_png = make_synthetic_png(2000, 1600, 7);
+        let qris_active = save_qris_image(tmp.path(), &large_png).expect("save active qris");
+        assert_eq!(qris_active.width, 1200);
+        assert_eq!(qris_active.height, 960);
+        assert!(!qris_active.deduplicated);
+        assert!(qris_active.relative_path.starts_with("qris/"));
+        assert!(qris_active.relative_path.ends_with(".webp"));
+        assert!(qris_active.thumb_path.is_none());
+
+        let qris_dup = save_qris_image(tmp.path(), &large_png).expect("save duplicate qris");
+        assert!(qris_dup.deduplicated);
+        assert_eq!(qris_active.sha256, qris_dup.sha256);
+
+        let qris_unused =
+            save_qris_image(tmp.path(), &make_synthetic_png(800, 800, 88)).expect("save unused");
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE store_profile SET qris_image_path = ?1 WHERE id = 1",
+                rusqlite::params![qris_active.relative_path],
+            )?;
+            Ok(())
+        })
+        .expect("set qris_image_path");
+
+        let deleted = delete_orphan_media(&db).expect("delete orphans");
+        assert_eq!(deleted, 1); // only qris_unused removed
+        assert!(read_media_bytes(tmp.path(), &qris_active.relative_path).is_ok());
+        assert!(read_media_bytes(tmp.path(), &qris_unused.relative_path).is_err());
     }
 }

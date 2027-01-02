@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Archive,
   ArrowRight,
   Banknote,
   Calculator,
+  Check,
   CheckCircle2,
   Clock,
   Copy,
@@ -14,7 +16,9 @@ import {
   Gift,
   History,
   Keyboard,
+  Landmark,
   Layers,
+  Maximize2,
   MessageCircle,
   Minus,
   Package,
@@ -25,6 +29,7 @@ import {
   Receipt,
   RotateCcw,
   Search,
+  Settings,
   ShoppingCart,
   Smartphone,
   Sparkles,
@@ -89,6 +94,7 @@ import type {
   RealtimeEvent,
   Sale,
   SaleDetail,
+  StoreBankAccount,
 } from '../types';
 
 type CartLine = PosCartLine;
@@ -98,6 +104,7 @@ interface PaymentDraft {
   method: PaymentMethod;
   amount: number;
   reference: string;
+  bankAccountId?: string;
 }
 
 function resolveCartLinePrice(line: CartLine): {
@@ -244,7 +251,8 @@ function buildShiftZReportHtml(shift: CashierShift, storeName: string): string {
 export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
   const queryClient = useQueryClient();
   const user = useAppStore((s) => s.user);
-  const store = useAppStore((s) => s.store);
+  const storeFromApp = useAppStore((s) => s.store);
+  const setStoreGlobal = useAppStore((s) => s.setStore);
   const activeShift = useAppStore((s) => s.activeShift);
   const setActiveShift = useAppStore((s) => s.setActiveShift);
   const addToast = useAppStore((s) => s.addToast);
@@ -253,6 +261,42 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const posDraft = useAppStore((s) => s.posDraft);
   const setPosDraft = useAppStore((s) => s.setPosDraft);
   const resetPosDraft = useAppStore((s) => s.resetPosDraft);
+  const isOwnerOrManager = user?.role === 'OWNER' || user?.role === 'MANAGER';
+
+  const storeProfileQuery = useQuery({
+    queryKey: ['store-profile'],
+    queryFn: () => api.store.get(),
+    staleTime: 60_000,
+  });
+  const store = storeProfileQuery.data ?? storeFromApp;
+  useEffect(() => {
+    if (storeProfileQuery.data) {
+      setStoreGlobal(storeProfileQuery.data);
+    }
+  }, [storeProfileQuery.data, setStoreGlobal]);
+
+  const bankAccountsQuery = useQuery({
+    queryKey: ['bank-accounts'],
+    queryFn: () => api.bankAccounts.list(false),
+    staleTime: 60_000,
+  });
+  const activeBankAccounts = useMemo(() => bankAccountsQuery.data ?? [], [bankAccountsQuery.data]);
+  const defaultBankAccountId = useMemo(
+    () => activeBankAccounts.find((a) => a.is_default)?.id ?? activeBankAccounts[0]?.id ?? '',
+    [activeBankAccounts],
+  );
+  const displayBankAccounts = useMemo(
+    () =>
+      activeBankAccounts.map((a) => ({
+        id: a.id,
+        bank_name: a.bank_name,
+        account_number: a.account_number,
+        account_holder: a.account_holder,
+        notes: a.notes || undefined,
+        is_default: a.is_default,
+      })),
+    [activeBankAccounts],
+  );
 
   // Catalog & filter state
   const [search, setSearch] = useState('');
@@ -335,6 +379,11 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const [singleMethod, setSingleMethod] = useState<PaymentMethod>('CASH');
   const [singleAmountInput, setSingleAmountInput] = useState('');
   const [singleRef, setSingleRef] = useState('');
+  const [singleBankAccountId, setSingleBankAccountId] = useState('');
+  const [copiedBankId, setCopiedBankId] = useState<string | null>(null);
+  const [qrisZoomOpen, setQrisZoomOpen] = useState(false);
+  const [qrisZoomAmount, setQrisZoomAmount] = useState<number | null>(null);
+  const [generatedQrisDataUrl, setGeneratedQrisDataUrl] = useState('');
   const [debtDueDate, setDebtDueDate] = useState('');
   const [splitPayments, setSplitPayments] = useState<PaymentDraft[]>([]);
   const [checkingOut, setCheckingOut] = useState(false);
@@ -535,61 +584,68 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     void api.wifi.publishDisplay(snapshot).catch(() => undefined);
   }, []);
 
+  // Store QRIS image + fallback generated QR from receipt_qr_text
+  const storeQrisImageUrl = resolveMediaUrl(store?.qris_image_path ?? null);
+  const fallbackQrisText = store?.receipt_qr_text?.trim() ?? '';
   useEffect(() => {
-    if (cartSummary.computedLines.length === 0 && Date.now() < paidDisplayUntilRef.current) {
+    if (storeQrisImageUrl || !fallbackQrisText || (!checkoutOpen && !qrisZoomOpen)) {
+      setGeneratedQrisDataUrl('');
       return;
     }
-    const timer = setTimeout(() => {
-      if (cartSummary.computedLines.length === 0) {
-        emitDisplaySnapshot(
-          createIdleDisplaySnapshot({
-            store_name: store?.name,
-            store_tagline: store?.tagline,
-            store_logo_path: store?.logo_path,
-            qris_text: store?.receipt_qr_text,
-            cashier_name: user?.full_name,
-          }),
-        );
-        return;
-      }
-      paidDisplayUntilRef.current = 0;
-      emitDisplaySnapshot({
-        mode: 'cart',
-        store_name: store?.name,
-        store_tagline: store?.tagline,
-        store_logo_path: store?.logo_path,
-        qris_text: store?.receipt_qr_text,
-        cashier_name: user?.full_name,
-        customer_name: selectedCustomer?.name ?? null,
-        customer_points: selectedCustomer?.points ?? null,
-        items: cartSummary.computedLines.map(({ line, calc }) => ({
-          name: line.name,
-          unit_name: line.unitName,
-          qty: line.qty,
-          unit_price: calc.resolvedPrice,
-          discount_amount: line.discountAmount > 0 ? line.discountAmount : undefined,
-          line_total: calc.lineTotal,
-          tier_applied: calc.tierLabel,
-        })),
-        subtotal: cartSummary.subtotal,
-        discount_total: cartSummary.itemDiscountTotal + cartSummary.cartDiscountAmount,
-        tax_amount: cartSummary.taxAmount,
-        grand_total: cartSummary.grandTotal,
-        updated_at: new Date().toISOString(),
+    let active = true;
+    QRCode.toDataURL(fallbackQrisText, { width: 320, margin: 2 })
+      .then((url) => {
+        if (active) setGeneratedQrisDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setGeneratedQrisDataUrl('');
       });
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [
-    cartSummary,
-    emitDisplaySnapshot,
-    store?.name,
-    store?.tagline,
-    store?.logo_path,
-    store?.receipt_qr_text,
-    user?.full_name,
-    selectedCustomer?.name,
-    selectedCustomer?.points,
-  ]);
+    return () => {
+      active = false;
+    };
+  }, [storeQrisImageUrl, fallbackQrisText, checkoutOpen, qrisZoomOpen]);
+
+  const effectiveQrisSrc = storeQrisImageUrl || generatedQrisDataUrl || null;
+
+  // Auto-select default store bank account when accounts load or current selection becomes invalid
+  useEffect(() => {
+    if (!activeBankAccounts.length) {
+      if (singleBankAccountId) setSingleBankAccountId('');
+      return;
+    }
+    if (!singleBankAccountId || !activeBankAccounts.some((a) => a.id === singleBankAccountId)) {
+      setSingleBankAccountId(defaultBankAccountId);
+    }
+  }, [activeBankAccounts, defaultBankAccountId, singleBankAccountId]);
+
+  const handleCopyBankNumber = useCallback(
+    async (acc: StoreBankAccount) => {
+      try {
+        await navigator.clipboard.writeText(acc.account_number);
+        setCopiedBankId(acc.id);
+        setTimeout(() => setCopiedBankId((cur) => (cur === acc.id ? null : cur)), 1800);
+        addToast({
+          title: 'Nomor rekening disalin',
+          description: `${acc.bank_name} ${acc.account_number}`,
+          tone: 'info',
+        });
+      } catch {
+        addToast({ title: 'Gagal menyalin nomor rekening', tone: 'warning' });
+      }
+    },
+    [addToast],
+  );
+
+  const openPaymentSettings = useCallback(() => {
+    try {
+      window.sessionStorage.setItem('sakutoko-settings-tab', 'payment');
+    } catch {
+      // Ignore storage errors
+    }
+    setCheckoutOpen(false);
+    setQrisZoomOpen(false);
+    onNavigate?.('settings');
+  }, [onNavigate]);
 
   // Add product detail to cart
   const addDetailToCart = useCallback(
@@ -744,6 +800,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     openShiftModal ||
     closeShiftModal ||
     checkoutOpen ||
+    qrisZoomOpen ||
     holdModalOpen ||
     heldListOpen ||
     historyOpen ||
@@ -769,6 +826,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     setRedeemPoints(0);
     setSingleAmountInput(String(cartSummary.grandTotal));
     setSingleRef('');
+    setSingleBankAccountId(defaultBankAccountId);
     const d = new Date();
     d.setDate(d.getDate() + 14);
     setDebtDueDate(toIsoDateInput(d));
@@ -781,7 +839,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       },
     ]);
     setCheckoutOpen(true);
-  }, [cart.length, activeShift, addToast, cartSummary.grandTotal]);
+  }, [cart.length, activeShift, addToast, cartSummary.grandTotal, defaultBankAccountId]);
 
   const handleReprintLast = useCallback(async () => {
     if (lastSaleId) {
@@ -1043,12 +1101,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             method: p.method,
             amount: Math.round(p.amount),
             reference: p.reference.trim() || undefined,
+            bank_account_id: p.method === 'TRANSFER' ? p.bankAccountId || null : null,
           }))
       : [
           {
             method: singleMethod,
             amount: singleMethod === 'CASH' ? parseCurrencyInput(singleAmountInput) : total,
             reference: singleRef.trim() || undefined,
+            bank_account_id: singleMethod === 'TRANSFER' ? singleBankAccountId || null : null,
           },
         ];
 
@@ -1082,7 +1142,113 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       projectedCustomerDebt,
       exceedsCreditLimit,
     };
-  }, [loyaltyCalc.netPayable, splitMode, splitPayments, singleMethod, singleAmountInput, singleRef, selectedCustomer]);
+  }, [
+    loyaltyCalc.netPayable,
+    splitMode,
+    splitPayments,
+    singleMethod,
+    singleAmountInput,
+    singleRef,
+    singleBankAccountId,
+    selectedCustomer,
+  ]);
+
+  // Active checkout payment preview synced to Customer Display (Layar Pembeli)
+  const activeDisplayPayment = useMemo(() => {
+    if (!checkoutOpen) return null;
+    if (!splitMode) {
+      if (singleMethod === 'QRIS' || singleMethod === 'TRANSFER') {
+        return {
+          method: singleMethod,
+          bankAccountId: singleMethod === 'TRANSFER' ? singleBankAccountId || null : null,
+          payableAmount: loyaltyCalc.netPayable,
+        };
+      }
+      return null;
+    }
+    const nonCashRow = splitPayments.find(
+      (p) => (p.method === 'QRIS' || p.method === 'TRANSFER') && p.amount > 0,
+    );
+    if (!nonCashRow) return null;
+    return {
+      method: nonCashRow.method,
+      bankAccountId: nonCashRow.method === 'TRANSFER' ? nonCashRow.bankAccountId || null : null,
+      payableAmount: Math.round(nonCashRow.amount) || loyaltyCalc.netPayable,
+    };
+  }, [checkoutOpen, splitMode, singleMethod, singleBankAccountId, splitPayments, loyaltyCalc.netPayable]);
+
+  useEffect(() => {
+    if (cartSummary.computedLines.length === 0 && Date.now() < paidDisplayUntilRef.current) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (cartSummary.computedLines.length === 0) {
+        emitDisplaySnapshot(
+          createIdleDisplaySnapshot({
+            store_name: store?.name,
+            store_tagline: store?.tagline,
+            storeTagline: store?.tagline,
+            store_logo_path: store?.logo_path,
+            logoPath: store?.logo_path ?? null,
+            qris_text: store?.receipt_qr_text,
+            qrisText: store?.receipt_qr_text ?? null,
+            qrisImagePath: store?.qris_image_path ?? null,
+            bankAccounts: displayBankAccounts,
+            activePayment: null,
+            cashier_name: user?.full_name,
+          }),
+        );
+        return;
+      }
+      paidDisplayUntilRef.current = 0;
+      emitDisplaySnapshot({
+        mode: 'cart',
+        store_name: store?.name,
+        store_tagline: store?.tagline,
+        storeTagline: store?.tagline,
+        store_logo_path: store?.logo_path,
+        logoPath: store?.logo_path ?? null,
+        qris_text: store?.receipt_qr_text,
+        qrisText: store?.receipt_qr_text ?? null,
+        qrisImagePath: store?.qris_image_path ?? null,
+        bankAccounts: displayBankAccounts,
+        activePayment: activeDisplayPayment,
+        cashier_name: user?.full_name,
+        customer_name: selectedCustomer?.name ?? null,
+        customer_points: selectedCustomer?.points ?? null,
+        items: cartSummary.computedLines.map(({ line, calc }) => ({
+          name: line.name,
+          unit_name: line.unitName,
+          qty: line.qty,
+          unit_price: calc.resolvedPrice,
+          discount_amount: line.discountAmount > 0 ? line.discountAmount : undefined,
+          line_total: calc.lineTotal,
+          tier_applied: calc.tierLabel,
+        })),
+        subtotal: cartSummary.subtotal,
+        discount_total: cartSummary.itemDiscountTotal + cartSummary.cartDiscountAmount + loyaltyCalc.discountAmount,
+        tax_amount: cartSummary.taxAmount,
+        grand_total: loyaltyCalc.netPayable,
+        updated_at: new Date().toISOString(),
+      });
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [
+    cartSummary,
+    loyaltyCalc.discountAmount,
+    loyaltyCalc.netPayable,
+    activeDisplayPayment,
+    displayBankAccounts,
+    emitDisplaySnapshot,
+    store?.name,
+    store?.tagline,
+    store?.logo_path,
+    store?.qris_image_path,
+    store?.receipt_qr_text,
+    user?.full_name,
+    selectedCustomer?.name,
+    selectedCustomer?.points,
+  ]);
 
   const handleCheckoutSubmit = async () => {
     if (cart.length === 0) return;
@@ -1142,8 +1308,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         mode: 'paid',
         store_name: store?.name,
         store_tagline: store?.tagline,
+        storeTagline: store?.tagline,
         store_logo_path: store?.logo_path,
+        logoPath: store?.logo_path ?? null,
         qris_text: store?.receipt_qr_text,
+        qrisText: store?.receipt_qr_text ?? null,
+        qrisImagePath: store?.qris_image_path ?? null,
+        bankAccounts: displayBankAccounts,
+        activePayment: null,
         cashier_name: user?.full_name,
         customer_name: detail.sale.customer_name || null,
         customer_points: selectedCustomer
@@ -1175,8 +1347,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             createIdleDisplaySnapshot({
               store_name: store?.name,
               store_tagline: store?.tagline,
+              storeTagline: store?.tagline,
               store_logo_path: store?.logo_path,
+              logoPath: store?.logo_path ?? null,
               qris_text: store?.receipt_qr_text,
+              qrisText: store?.receipt_qr_text ?? null,
+              qrisImagePath: store?.qris_image_path ?? null,
+              bankAccounts: displayBankAccounts,
+              activePayment: null,
               cashier_name: user?.full_name,
             }),
           );
@@ -2418,6 +2596,9 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                       if (m.id === 'CASH' || m.id === 'DEBT') {
                         setSingleAmountInput(String(loyaltyCalc.netPayable));
                       }
+                      if (m.id === 'TRANSFER' && !singleBankAccountId && defaultBankAccountId) {
+                        setSingleBankAccountId(defaultBankAccountId);
+                      }
                     }}
                     className={cn(
                       'flex flex-col items-center justify-center gap-1.5 rounded-xl border p-3 text-xs font-bold cursor-pointer transition-all min-h-[72px]',
@@ -2479,19 +2660,200 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 </div>
               )}
 
-              {(singleMethod === 'TRANSFER' || singleMethod === 'QRIS') && (
-                <Input
-                  label={singleMethod === 'QRIS' ? 'Nomor Referensi QRIS (opsional)' : 'Bank / No. Referensi Transfer (opsional)'}
-                  value={singleRef}
-                  onChange={(e) => setSingleRef(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
-                      e.preventDefault();
-                      void handleCheckoutSubmit();
-                    }
-                  }}
-                  placeholder="Contoh: BCA 1234 / Ref 09218"
-                />
+              {singleMethod === 'QRIS' && (
+                <div className="space-y-3.5">
+                  <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <QrCode className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                        <span className="text-sm font-bold text-[var(--ink)]">QRIS Toko</span>
+                      </div>
+                      {effectiveQrisSrc && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          leftIcon={<Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => {
+                            setQrisZoomAmount(loyaltyCalc.netPayable);
+                            setQrisZoomOpen(true);
+                          }}
+                        >
+                          Perbesar QRIS
+                        </Button>
+                      )}
+                    </div>
+
+                    {effectiveQrisSrc ? (
+                      <div className="flex flex-col items-center justify-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQrisZoomAmount(loyaltyCalc.netPayable);
+                            setQrisZoomOpen(true);
+                          }}
+                          className="rounded-2xl bg-white p-3.5 border border-[var(--border)] shadow-xs cursor-zoom-in transition-transform hover:scale-[1.01]"
+                          title="Klik untuk memperbesar QRIS"
+                        >
+                          <img
+                            src={effectiveQrisSrc}
+                            alt="QRIS Pembayaran Toko"
+                            className="max-h-64 w-auto object-contain rounded-lg"
+                          />
+                        </button>
+                        <p className="mt-2 text-xs text-[var(--ink-muted)] text-center">
+                          {storeQrisImageUrl
+                            ? 'Minta pelanggan memindai gambar QRIS toko di atas untuk membayar.'
+                            : 'QR otomatis dari teks QRIS cadangan toko.'}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col items-center text-center gap-2 py-4 px-2">
+                        <p className="text-xs font-medium text-[var(--ink-muted)]">
+                          Gambar QRIS toko belum diatur. Anda tetap bisa mencatat transaksi QRIS sekarang.
+                        </p>
+                        {isOwnerOrManager && onNavigate && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            leftIcon={<Settings className="h-3.5 w-3.5" aria-hidden="true" />}
+                            onClick={openPaymentSettings}
+                          >
+                            Atur QRIS di Pengaturan
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <Input
+                    label="No. Referensi / Bukti Bayar Pelanggan (opsional)"
+                    value={singleRef}
+                    onChange={(e) => setSingleRef(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
+                        e.preventDefault();
+                        void handleCheckoutSubmit();
+                      }
+                    }}
+                    placeholder="Contoh: Nama pengirim atau kode transaksi di struk QRIS pelanggan"
+                  />
+                </div>
+              )}
+
+              {singleMethod === 'TRANSFER' && (
+                <div className="space-y-3.5">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-sm font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                        <Landmark className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                        Transfer ke Rekening Toko
+                      </label>
+                      {activeBankAccounts.length > 0 && (
+                        <span className="text-[11px] text-[var(--ink-subtle)]">
+                          Pilih rekening tujuan milik toko
+                        </span>
+                      )}
+                    </div>
+
+                    {activeBankAccounts.length > 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {activeBankAccounts.map((acc) => {
+                          const selected = singleBankAccountId === acc.id;
+                          return (
+                            <div
+                              key={acc.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => setSingleBankAccountId(acc.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setSingleBankAccountId(acc.id);
+                                }
+                              }}
+                              className={cn(
+                                'rounded-xl border p-3 text-left transition-all cursor-pointer select-none',
+                                selected
+                                  ? 'border-[var(--brand)] bg-[var(--brand-soft)]/55 ring-1 ring-[var(--brand)]'
+                                  : 'border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-strong)]',
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-extrabold text-sm text-[var(--ink)] truncate">
+                                    {acc.bank_name}
+                                  </span>
+                                  {acc.is_default && (
+                                    <Badge tone="brand">Utama</Badge>
+                                  )}
+                                </div>
+                                {selected && (
+                                  <CheckCircle2 className="h-4 w-4 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                                )}
+                              </div>
+                              <div className="mt-1.5 flex items-center justify-between gap-2">
+                                <span className="font-mono text-sm font-bold tracking-wider text-[var(--ink)] select-all">
+                                  {acc.account_number}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleCopyBankNumber(acc);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer shrink-0"
+                                  title="Salin nomor rekening"
+                                >
+                                  {copiedBankId === acc.id ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-[var(--success)]" aria-hidden="true" />
+                                      Tersalin
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" aria-hidden="true" />
+                                      Salin
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                              <p className="mt-1 text-xs text-[var(--ink-muted)] truncate">
+                                a.n. <strong className="text-[var(--ink)]">{acc.account_holder}</strong>
+                              </p>
+                              {acc.notes && (
+                                <p className="mt-0.5 text-[11px] text-[var(--ink-subtle)] truncate">
+                                  {acc.notes}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/45 px-3.5 py-2.5 text-xs text-[var(--ink-muted)]">
+                        <span>Belum ada rekening toko. Tambahkan di Pengaturan &gt; Rekening &amp; QRIS.</span>
+                        {isOwnerOrManager && onNavigate && (
+                          <Button size="sm" variant="outline" onClick={openPaymentSettings}>
+                            Tambah Rekening
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <Input
+                    label="No. Referensi / Bukti Transfer Pelanggan (opsional)"
+                    value={singleRef}
+                    onChange={(e) => setSingleRef(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
+                        e.preventDefault();
+                        void handleCheckoutSubmit();
+                      }
+                    }}
+                    placeholder="Contoh: Nama pengirim atau kode mutasi dari pelanggan"
+                  />
+                </div>
               )}
 
               {singleMethod === 'DEBT' && (
@@ -2538,43 +2900,145 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             /* Split Payment Mode */
             <div className="space-y-3">
               {splitPayments.map((row, idx) => (
-                <div key={row.id} className="grid grid-cols-12 gap-2 items-end rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-2.5">
-                  <div className="col-span-4">
-                    <Select
-                      label={`Metode ${idx + 1}`}
-                      value={row.method}
-                      onChange={(e) => {
-                        const m = e.target.value as PaymentMethod;
-                        setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, method: m } : r)));
-                      }}
-                    >
-                      <option value="CASH">Tunai</option>
-                      <option value="TRANSFER">Transfer</option>
-                      <option value="QRIS">QRIS</option>
-                      <option value="DEBT">Kasbon</option>
-                    </Select>
+                <div key={row.id} className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3">
+                  <div className="grid grid-cols-12 gap-2 items-end">
+                    <div className="col-span-5 sm:col-span-5">
+                      <Select
+                        label={`Metode ${idx + 1}`}
+                        value={row.method}
+                        onChange={(e) => {
+                          const m = e.target.value as PaymentMethod;
+                          setSplitPayments((prev) =>
+                            prev.map((r) =>
+                              r.id === row.id
+                                ? {
+                                    ...r,
+                                    method: m,
+                                    bankAccountId:
+                                      m === 'TRANSFER'
+                                        ? r.bankAccountId || defaultBankAccountId || undefined
+                                        : undefined,
+                                  }
+                                : r,
+                            ),
+                          );
+                        }}
+                      >
+                        <option value="CASH">Tunai</option>
+                        <option value="TRANSFER">Transfer</option>
+                        <option value="QRIS">QRIS</option>
+                        <option value="DEBT">Kasbon</option>
+                      </Select>
+                    </div>
+                    <div className="col-span-6 sm:col-span-6">
+                      <RupiahInput
+                        label="Nominal"
+                        leftAddon="Rp"
+                        allowEmpty
+                        value={row.amount}
+                        onValueChange={(v) => {
+                          setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, amount: v } : r)));
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
+                            e.preventDefault();
+                            void handleCheckoutSubmit();
+                          }
+                        }}
+                        className="font-bold"
+                      />
+                    </div>
+                    <div className="col-span-1 flex justify-end">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        disabled={splitPayments.length <= 1}
+                        onClick={() => setSplitPayments((prev) => prev.filter((r) => r.id !== row.id))}
+                        aria-label="Hapus baris pembayaran"
+                      >
+                        <Trash2 className="h-4 w-4 text-[var(--danger)]" />
+                      </Button>
+                    </div>
                   </div>
-                  <div className="col-span-4">
-                    <RupiahInput
-                      label="Nominal"
-                      leftAddon="Rp"
-                      allowEmpty
-                      value={row.amount}
-                      onValueChange={(v) => {
-                        setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, amount: v } : r)));
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
-                          e.preventDefault();
-                          void handleCheckoutSubmit();
-                        }
-                      }}
-                      className="font-bold"
-                    />
-                  </div>
-                  <div className="col-span-3">
+
+                  {row.method === 'TRANSFER' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <Select
+                        label="Rekening Tujuan Toko"
+                        value={row.bankAccountId ?? ''}
+                        onChange={(e) => {
+                          const bankAccountId = e.target.value;
+                          setSplitPayments((prev) =>
+                            prev.map((r) => (r.id === row.id ? { ...r, bankAccountId } : r)),
+                          );
+                        }}
+                      >
+                        <option value="">
+                          {activeBankAccounts.length > 0
+                            ? '-- Pilih Rekening Toko --'
+                            : 'Belum ada rekening toko'}
+                        </option>
+                        {activeBankAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.bank_name} - {acc.account_number} (a.n. {acc.account_holder})
+                          </option>
+                        ))}
+                      </Select>
+                      <Input
+                        label="No. Referensi Pelanggan (opsional)"
+                        value={row.reference}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, reference: v } : r)));
+                        }}
+                        placeholder="Nama pengirim / kode mutasi"
+                      />
+                    </div>
+                  )}
+
+                  {row.method === 'QRIS' && (
+                    <div className="flex flex-col sm:flex-row sm:items-end gap-2.5">
+                      <div className="flex items-center gap-2 shrink-0">
+                        {effectiveQrisSrc && (
+                          <img
+                            src={effectiveQrisSrc}
+                            alt="Mini QRIS Toko"
+                            className="h-10 w-10 rounded-lg border border-[var(--border)] bg-white p-0.5 object-contain cursor-pointer"
+                            onClick={() => {
+                              setQrisZoomAmount(row.amount > 0 ? row.amount : loyaltyCalc.netPayable);
+                              setQrisZoomOpen(true);
+                            }}
+                          />
+                        )}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!effectiveQrisSrc}
+                          leftIcon={<QrCode className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => {
+                            setQrisZoomAmount(row.amount > 0 ? row.amount : loyaltyCalc.netPayable);
+                            setQrisZoomOpen(true);
+                          }}
+                        >
+                          {effectiveQrisSrc ? 'Lihat QRIS' : 'QRIS Belum Diatur'}
+                        </Button>
+                      </div>
+                      <Input
+                        label="No. Referensi Pelanggan (opsional)"
+                        value={row.reference}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, reference: v } : r)));
+                        }}
+                        placeholder="Nama pengirim / kode transaksi QRIS"
+                        wrapperClassName="flex-1"
+                      />
+                    </div>
+                  )}
+
+                  {(row.method === 'CASH' || row.method === 'DEBT') && (
                     <Input
-                      label="Referensi"
+                      label="Catatan / Referensi (opsional)"
                       value={row.reference}
                       onChange={(e) => {
                         const v = e.target.value;
@@ -2582,18 +3046,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                       }}
                       placeholder="Opsional"
                     />
-                  </div>
-                  <div className="col-span-1 flex justify-end">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      disabled={splitPayments.length <= 1}
-                      onClick={() => setSplitPayments((prev) => prev.filter((r) => r.id !== row.id))}
-                      aria-label="Hapus baris pembayaran"
-                    >
-                      <Trash2 className="h-4 w-4 text-[var(--danger)]" />
-                    </Button>
-                  </div>
+                  )}
                 </div>
               ))}
 
@@ -2610,6 +3063,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                         method: 'TRANSFER',
                         amount: checkoutCalc.remaining,
                         reference: '',
+                        bankAccountId: defaultBankAccountId || undefined,
                       },
                     ])
                   }
@@ -3104,9 +3558,23 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                     </span>
                   </div>
                   {historyDetailQuery.data.payments.map((p) => (
-                    <div key={p.id} className="flex justify-between text-[var(--ink-muted)]">
-                      <span>Bayar ({paymentMethodLabel(p.method)})</span>
-                      <span className="tabular-nums">{formatRupiah(p.amount)}</span>
+                    <div key={p.id} className="space-y-0.5 rounded-lg bg-[var(--surface-muted)]/60 px-2.5 py-1.5 text-[var(--ink-muted)]">
+                      <div className="flex justify-between font-semibold text-[var(--ink)]">
+                        <span>Bayar ({paymentMethodLabel(p.method)})</span>
+                        <span className="tabular-nums">{formatRupiah(p.amount)}</span>
+                      </div>
+                      {p.bank_account_label && (
+                        <div className="flex justify-between gap-2 text-[11px]">
+                          <span>Rekening Tujuan Toko</span>
+                          <span className="font-semibold text-[var(--ink)] text-right">{p.bank_account_label}</span>
+                        </div>
+                      )}
+                      {p.reference && (
+                        <div className="flex justify-between gap-2 text-[11px]">
+                          <span>No. Referensi Pelanggan</span>
+                          <span className="font-mono text-[var(--ink)] text-right break-all">{p.reference}</span>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -3370,8 +3838,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   createIdleDisplaySnapshot({
                     store_name: store?.name,
                     store_tagline: store?.tagline,
+                    storeTagline: store?.tagline,
                     store_logo_path: store?.logo_path,
+                    logoPath: store?.logo_path ?? null,
                     qris_text: store?.receipt_qr_text,
+                    qrisText: store?.receipt_qr_text ?? null,
+                    qrisImagePath: store?.qris_image_path ?? null,
+                    bankAccounts: displayBankAccounts,
+                    activePayment: null,
                     cashier_name: user?.full_name,
                   }),
                 );
@@ -3484,6 +3958,45 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             onValueChange={(_, digits) => setNewCustomerLimit(digits)}
           />
         </form>
+      </Dialog>
+
+      {/* Zoom QRIS Pembayaran Dialog */}
+      <Dialog
+        open={qrisZoomOpen}
+        onClose={() => setQrisZoomOpen(false)}
+        title="Scan QRIS Toko"
+        description={store?.name ? `${store.name} | Minta pelanggan memindai kode QRIS di bawah` : undefined}
+        size="md"
+        footer={
+          <Button variant="primary" onClick={() => setQrisZoomOpen(false)}>
+            Tutup
+          </Button>
+        }
+      >
+        <div className="flex flex-col items-center text-center space-y-4 py-2">
+          <div className="w-full rounded-2xl bg-[var(--brand-soft)] border border-[var(--brand)]/25 px-4 py-3">
+            <p className="text-xs font-bold uppercase tracking-wider text-[var(--brand)]">Total Tagihan</p>
+            <p className="text-2xl sm:text-3xl font-black text-[var(--brand)] tabular-nums">
+              {formatRupiah(qrisZoomAmount ?? loyaltyCalc.netPayable)}
+            </p>
+          </div>
+          {effectiveQrisSrc ? (
+            <div className="rounded-2xl bg-white p-4 border border-[var(--border)] shadow-sm">
+              <img
+                src={effectiveQrisSrc}
+                alt="QRIS Pembayaran Toko"
+                className="max-h-[60vh] w-auto object-contain rounded-lg"
+              />
+            </div>
+          ) : (
+            <p className="text-sm text-[var(--ink-muted)] py-6">
+              Gambar QRIS toko belum diatur di Pengaturan &gt; Rekening &amp; QRIS.
+            </p>
+          )}
+          <p className="text-xs text-[var(--ink-muted)]">
+            Pastikan pembayaran masuk, lalu selesaikan transaksi di layar kasir.
+          </p>
+        </div>
       </Dialog>
 
       <ConfirmDialog

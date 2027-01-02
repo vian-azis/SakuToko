@@ -16,7 +16,10 @@ use crate::models::{
     VoidSaleRequest,
 };
 use crate::products::load_bundle_items;
-use crate::store::{get_loyalty_settings_conn, record_point_transaction};
+use crate::store::{
+    format_bank_account_label, get_bank_account_conn, get_loyalty_settings_conn,
+    record_point_transaction,
+};
 
 // ---------------------------------------------------------------------------
 // Mapping helpers
@@ -111,6 +114,10 @@ fn map_sale_payment(row: &Row<'_>) -> rusqlite::Result<SalePayment> {
         method: row.get("method")?,
         amount: row.get("amount")?,
         reference: row.get("reference")?,
+        bank_account_id: row.get("bank_account_id")?,
+        bank_account_label: row
+            .get::<_, Option<String>>("bank_account_label")?
+            .unwrap_or_default(),
         created_at: row.get("created_at")?,
     })
 }
@@ -705,10 +712,18 @@ pub fn checkout(
         let grand_total = taxable + tax_amount;
 
         // Validate & aggregate split payments
+        struct ResolvedPayment<'a> {
+            method: PaymentMethod,
+            amount: i64,
+            reference: &'a str,
+            bank_account_id: Option<String>,
+            bank_account_label: String,
+        }
+
         let mut cash_amount = 0i64;
         let mut non_cash_amount = 0i64;
         let mut debt_amount = 0i64;
-        let mut valid_payments = Vec::new();
+        let mut valid_payments: Vec<ResolvedPayment<'_>> = Vec::new();
 
         for p in &req.payments {
             if p.amount < 0 {
@@ -726,7 +741,42 @@ pub fn checkout(
                 }
                 PaymentMethod::Debt => debt_amount = debt_amount.saturating_add(p.amount),
             }
-            valid_payments.push(p);
+
+            let (bank_account_id, bank_account_label) = match p
+                .bank_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(acct_id) if matches!(p.method, PaymentMethod::Transfer | PaymentMethod::Qris) => {
+                    let acct = get_bank_account_conn(tx, acct_id)?.ok_or_else(|| {
+                        AppError::Validation(
+                            "Rekening bank toko yang dipilih tidak ditemukan.".to_string(),
+                        )
+                    })?;
+                    if !acct.is_active {
+                        return Err(AppError::Validation(format!(
+                            "Rekening toko \"{}\" sedang tidak aktif. Pilih rekening aktif lain.",
+                            acct.bank_name
+                        )));
+                    }
+                    let label = format_bank_account_label(
+                        &acct.bank_name,
+                        &acct.account_number,
+                        &acct.account_holder,
+                    );
+                    (Some(acct.id), label)
+                }
+                _ => (None, String::new()),
+            };
+
+            valid_payments.push(ResolvedPayment {
+                method: p.method,
+                amount: p.amount,
+                reference: p.reference.trim(),
+                bank_account_id,
+                bank_account_label,
+            });
         }
 
         if non_cash_amount.saturating_add(debt_amount) > grand_total {
@@ -933,21 +983,23 @@ pub fn checkout(
         // Insert payment rows
         if valid_payments.is_empty() && grand_total == 0 {
             tx.execute(
-                "INSERT INTO sale_payments (id, sale_id, method, amount, reference, created_at)
-                 VALUES (?1, ?2, 'CASH', 0, '', ?3)",
+                "INSERT INTO sale_payments (id, sale_id, method, amount, reference, bank_account_id, bank_account_label, created_at)
+                 VALUES (?1, ?2, 'CASH', 0, '', NULL, '', ?3)",
                 params![new_id(), sale_id, now],
             )?;
         } else {
             for p in valid_payments {
                 tx.execute(
-                    "INSERT INTO sale_payments (id, sale_id, method, amount, reference, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO sale_payments (id, sale_id, method, amount, reference, bank_account_id, bank_account_label, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         new_id(),
                         sale_id,
                         p.method.as_str(),
                         p.amount,
-                        p.reference.trim(),
+                        p.reference,
+                        p.bank_account_id,
+                        p.bank_account_label,
                         now
                     ],
                 )?;

@@ -1,12 +1,12 @@
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde_json::json;
 
 use crate::db::{new_id, next_doc_no, now_iso, write_audit, Database};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AuthContext, Category, Customer, HppMethod, LoyaltySettings, PointTransaction, StoreProfile,
-    Supplier, UpdateStoreProfileRequest, UpsertCategoryRequest, UpsertCustomerRequest,
-    UpsertSupplierRequest,
+    AuthContext, Category, Customer, DisplayPaymentInfo, HppMethod, LoyaltySettings,
+    PointTransaction, StoreBankAccount, StoreProfile, Supplier, UpdateStoreProfileRequest,
+    UpsertBankAccountRequest, UpsertCategoryRequest, UpsertCustomerRequest, UpsertSupplierRequest,
 };
 
 fn map_store_profile(row: &Row<'_>) -> rusqlite::Result<StoreProfile> {
@@ -19,6 +19,7 @@ fn map_store_profile(row: &Row<'_>) -> rusqlite::Result<StoreProfile> {
         phone: row.get("phone")?,
         npwp: row.get("npwp")?,
         logo_path: row.get("logo_path")?,
+        qris_image_path: row.get("qris_image_path")?,
         currency: row.get("currency")?,
         tax_enabled: row.get::<_, i64>("tax_enabled")? != 0,
         tax_percent: row.get("tax_percent")?,
@@ -110,17 +111,30 @@ pub fn update_store_profile(
             .filter(|s| !s.is_empty())
             .unwrap_or(&cur.name);
 
+        let new_qris_image_path: Option<String> = if req.clear_qris_image == Some(true) {
+            None
+        } else if let Some(ref p) = req.qris_image_path {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            cur.qris_image_path.clone()
+        };
+
         tx.execute(
             "UPDATE store_profile SET
                 name = ?1, tagline = ?2, address = ?3, phone = ?4, npwp = ?5,
-                logo_path = ?6, tax_enabled = ?7, tax_percent = ?8,
-                receipt_header = ?9, receipt_footer = ?10, receipt_paper_width = ?11,
-                receipt_show_logo = ?12, receipt_show_cashier = ?13,
-                receipt_show_barcode = ?14, receipt_show_qr = ?15, receipt_qr_text = ?16,
-                printer_mode = ?17, printer_name = ?18, open_cash_drawer = ?19,
-                auto_backup_enabled = ?20, auto_backup_keep = ?21, hpp_method = ?22,
-                invoice_prefix = ?23, purchase_prefix = ?24, return_prefix = ?25,
-                opname_prefix = ?26, updated_at = ?27
+                logo_path = ?6, qris_image_path = ?7, tax_enabled = ?8, tax_percent = ?9,
+                receipt_header = ?10, receipt_footer = ?11, receipt_paper_width = ?12,
+                receipt_show_logo = ?13, receipt_show_cashier = ?14,
+                receipt_show_barcode = ?15, receipt_show_qr = ?16, receipt_qr_text = ?17,
+                printer_mode = ?18, printer_name = ?19, open_cash_drawer = ?20,
+                auto_backup_enabled = ?21, auto_backup_keep = ?22, hpp_method = ?23,
+                invoice_prefix = ?24, purchase_prefix = ?25, return_prefix = ?26,
+                opname_prefix = ?27, updated_at = ?28
              WHERE id = 1",
             params![
                 new_name,
@@ -129,6 +143,7 @@ pub fn update_store_profile(
                 req.phone.as_deref().unwrap_or(&cur.phone).trim(),
                 req.npwp.as_deref().unwrap_or(&cur.npwp).trim(),
                 req.logo_path.as_ref().or(cur.logo_path.as_ref()),
+                new_qris_image_path,
                 i64::from(req.tax_enabled.unwrap_or(cur.tax_enabled)),
                 tax_percent,
                 req.receipt_header.as_deref().unwrap_or(&cur.receipt_header),
@@ -190,6 +205,441 @@ pub fn update_store_profile(
             None,
         )?;
         Ok(updated)
+    })
+}
+
+pub fn set_store_qris_image(
+    db: &Database,
+    actor: &AuthContext,
+    rel_path: &str,
+) -> AppResult<StoreProfile> {
+    if !actor.role.can_manage_catalog() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik atau Manajer yang dapat mengubah gambar QRIS toko.".to_string(),
+        ));
+    }
+    let clean = rel_path.trim();
+    if clean.is_empty() {
+        return Err(AppError::Validation(
+            "Path gambar QRIS tidak boleh kosong.".to_string(),
+        ));
+    }
+    let now = now_iso();
+    db.with_tx(|tx| {
+        tx.execute(
+            "UPDATE store_profile SET qris_image_path = ?1, updated_at = ?2 WHERE id = 1",
+            params![clean, now],
+        )?;
+        let updated = tx.query_row(
+            "SELECT * FROM store_profile WHERE id = 1",
+            [],
+            map_store_profile,
+        )?;
+        write_audit(
+            tx,
+            actor,
+            "STORE_QRIS_UPDATE",
+            "store_profile",
+            Some("1"),
+            "Gambar QRIS toko diperbarui",
+            Some(&json!({ "qris_image_path": clean })),
+        )?;
+        Ok(updated)
+    })
+}
+
+pub fn clear_store_qris_image(db: &Database, actor: &AuthContext) -> AppResult<StoreProfile> {
+    if !actor.role.can_manage_catalog() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik atau Manajer yang dapat menghapus gambar QRIS toko.".to_string(),
+        ));
+    }
+    let now = now_iso();
+    db.with_tx(|tx| {
+        tx.execute(
+            "UPDATE store_profile SET qris_image_path = NULL, updated_at = ?1 WHERE id = 1",
+            params![now],
+        )?;
+        let updated = tx.query_row(
+            "SELECT * FROM store_profile WHERE id = 1",
+            [],
+            map_store_profile,
+        )?;
+        write_audit(
+            tx,
+            actor,
+            "STORE_QRIS_CLEAR",
+            "store_profile",
+            Some("1"),
+            "Gambar QRIS toko dihapus",
+            None,
+        )?;
+        Ok(updated)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Store Bank Accounts (Rekening Bank & E-Wallet Toko)
+// ---------------------------------------------------------------------------
+
+pub fn format_bank_account_label(
+    bank_name: &str,
+    account_number: &str,
+    account_holder: &str,
+) -> String {
+    format!(
+        "{} - {} (a.n. {})",
+        bank_name.trim(),
+        account_number.trim(),
+        account_holder.trim()
+    )
+}
+
+fn map_bank_account(row: &Row<'_>) -> rusqlite::Result<StoreBankAccount> {
+    Ok(StoreBankAccount {
+        id: row.get("id")?,
+        bank_name: row.get("bank_name")?,
+        account_number: row.get("account_number")?,
+        account_holder: row.get("account_holder")?,
+        notes: row.get("notes")?,
+        is_default: row.get::<_, i64>("is_default")? != 0,
+        is_active: row.get::<_, i64>("is_active")? != 0,
+        sort_order: row.get("sort_order")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn validate_bank_account_req(req: &UpsertBankAccountRequest) -> AppResult<(&str, &str, &str)> {
+    let bank_name = req.bank_name.trim();
+    if bank_name.is_empty() {
+        return Err(AppError::Validation(
+            "Nama bank atau e-wallet wajib diisi.".to_string(),
+        ));
+    }
+    let account_number = req.account_number.trim();
+    if account_number.is_empty() {
+        return Err(AppError::Validation(
+            "Nomor rekening wajib diisi.".to_string(),
+        ));
+    }
+    let account_holder = req.account_holder.trim();
+    if account_holder.is_empty() {
+        return Err(AppError::Validation(
+            "Atas nama pemilik rekening wajib diisi.".to_string(),
+        ));
+    }
+    Ok((bank_name, account_number, account_holder))
+}
+
+/// Memastikan selalu ada tepat satu rekening utama (`is_default = 1`) apabila ada rekening aktif.
+fn promote_next_default_if_needed(
+    tx: &Transaction<'_>,
+    prefer_other_than: Option<&str>,
+    now: &str,
+) -> AppResult<()> {
+    let default_active_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM store_bank_accounts WHERE is_active = 1 AND is_default = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if default_active_count > 0 {
+        return Ok(());
+    }
+
+    let next_id: Option<String> = if let Some(excluded) = prefer_other_than {
+        tx.query_row(
+            "SELECT id FROM store_bank_accounts
+             WHERE is_active = 1 AND id != ?1
+             ORDER BY sort_order ASC, created_at DESC, id ASC
+             LIMIT 1",
+            params![excluded],
+            |r| r.get(0),
+        )
+        .optional()?
+        .or_else(|| {
+            tx.query_row(
+                "SELECT id FROM store_bank_accounts
+                 WHERE is_active = 1
+                 ORDER BY sort_order ASC, created_at DESC, id ASC
+                 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+    } else {
+        tx.query_row(
+            "SELECT id FROM store_bank_accounts
+             WHERE is_active = 1
+             ORDER BY sort_order ASC, created_at DESC, id ASC
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+    };
+
+    if let Some(promoted_id) = next_id {
+        tx.execute(
+            "UPDATE store_bank_accounts SET is_default = 1, updated_at = ?1 WHERE id = ?2",
+            params![now, promoted_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn list_bank_accounts(
+    db: &Database,
+    include_inactive: bool,
+) -> AppResult<Vec<StoreBankAccount>> {
+    db.with_conn(|conn| list_bank_accounts_conn(conn, include_inactive))
+}
+
+fn list_bank_accounts_conn(
+    conn: &Connection,
+    include_inactive: bool,
+) -> AppResult<Vec<StoreBankAccount>> {
+    let sql = if include_inactive {
+        "SELECT * FROM store_bank_accounts
+         ORDER BY is_active DESC, is_default DESC, sort_order ASC, created_at DESC, id ASC"
+    } else {
+        "SELECT * FROM store_bank_accounts
+         WHERE is_active = 1
+         ORDER BY is_default DESC, sort_order ASC, created_at DESC, id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map([], map_bank_account)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn get_bank_account_conn(conn: &Connection, id: &str) -> AppResult<Option<StoreBankAccount>> {
+    conn.query_row(
+        "SELECT * FROM store_bank_accounts WHERE id = ?1",
+        params![id],
+        map_bank_account,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn get_bank_account(db: &Database, id: &str) -> AppResult<StoreBankAccount> {
+    db.with_conn(|conn| {
+        get_bank_account_conn(conn, id)?
+            .ok_or_else(|| AppError::NotFound("Rekening toko tidak ditemukan.".to_string()))
+    })
+}
+
+pub fn create_bank_account(
+    db: &Database,
+    actor: &AuthContext,
+    req: &UpsertBankAccountRequest,
+) -> AppResult<StoreBankAccount> {
+    if !actor.role.can_manage_catalog() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik atau Manajer yang dapat menambah rekening toko.".to_string(),
+        ));
+    }
+    let (bank_name, account_number, account_holder) = validate_bank_account_req(req)?;
+    let id = new_id();
+    let now = now_iso();
+
+    db.with_tx(|tx| {
+        let active_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM store_bank_accounts WHERE is_active = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let effective_default = req.is_active && (req.is_default || active_count == 0);
+        if effective_default {
+            tx.execute(
+                "UPDATE store_bank_accounts SET is_default = 0, updated_at = ?1 WHERE is_default = 1",
+                params![now],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO store_bank_accounts (
+                id, bank_name, account_number, account_holder, notes,
+                is_default, is_active, sort_order, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![
+                id,
+                bank_name,
+                account_number,
+                account_holder,
+                req.notes.trim(),
+                i64::from(effective_default),
+                i64::from(req.is_active),
+                req.sort_order,
+                now,
+            ],
+        )?;
+
+        promote_next_default_if_needed(tx, None, &now)?;
+
+        let created = tx.query_row(
+            "SELECT * FROM store_bank_accounts WHERE id = ?1",
+            params![id],
+            map_bank_account,
+        )?;
+        write_audit(
+            tx,
+            actor,
+            "BANK_ACCOUNT_CREATE",
+            "store_bank_account",
+            Some(&id),
+            &format!(
+                "Tambah rekening toko \"{}\"",
+                format_bank_account_label(bank_name, account_number, account_holder)
+            ),
+            Some(&json!({
+                "bank_name": bank_name,
+                "account_number": account_number,
+                "is_default": created.is_default,
+                "is_active": created.is_active,
+            })),
+        )?;
+        Ok(created)
+    })
+}
+
+pub fn update_bank_account(
+    db: &Database,
+    actor: &AuthContext,
+    id: &str,
+    req: &UpsertBankAccountRequest,
+) -> AppResult<StoreBankAccount> {
+    if !actor.role.can_manage_catalog() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik atau Manajer yang dapat mengubah rekening toko.".to_string(),
+        ));
+    }
+    let (bank_name, account_number, account_holder) = validate_bank_account_req(req)?;
+    let now = now_iso();
+
+    db.with_tx(|tx| {
+        let existing = get_bank_account_conn(tx, id)?
+            .ok_or_else(|| AppError::NotFound("Rekening toko tidak ditemukan.".to_string()))?;
+
+        let effective_default = req.is_active && req.is_default;
+        if effective_default {
+            tx.execute(
+                "UPDATE store_bank_accounts SET is_default = 0, updated_at = ?1
+                 WHERE is_default = 1 AND id != ?2",
+                params![now, id],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE store_bank_accounts SET
+                bank_name = ?1, account_number = ?2, account_holder = ?3, notes = ?4,
+                is_default = ?5, is_active = ?6, sort_order = ?7, updated_at = ?8
+             WHERE id = ?9",
+            params![
+                bank_name,
+                account_number,
+                account_holder,
+                req.notes.trim(),
+                i64::from(effective_default),
+                i64::from(req.is_active),
+                req.sort_order,
+                now,
+                id,
+            ],
+        )?;
+
+        let prefer_other = if existing.is_default && !effective_default {
+            Some(id)
+        } else {
+            None
+        };
+        promote_next_default_if_needed(tx, prefer_other, &now)?;
+
+        let updated = tx.query_row(
+            "SELECT * FROM store_bank_accounts WHERE id = ?1",
+            params![id],
+            map_bank_account,
+        )?;
+        write_audit(
+            tx,
+            actor,
+            "BANK_ACCOUNT_UPDATE",
+            "store_bank_account",
+            Some(id),
+            &format!(
+                "Perbarui rekening toko \"{}\"",
+                format_bank_account_label(bank_name, account_number, account_holder)
+            ),
+            Some(&json!({
+                "bank_name": bank_name,
+                "account_number": account_number,
+                "is_default": updated.is_default,
+                "is_active": updated.is_active,
+            })),
+        )?;
+        Ok(updated)
+    })
+}
+
+pub fn delete_bank_account(db: &Database, actor: &AuthContext, id: &str) -> AppResult<()> {
+    if !actor.role.can_manage_catalog() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik atau Manajer yang dapat menghapus rekening toko.".to_string(),
+        ));
+    }
+    let now = now_iso();
+
+    db.with_tx(|tx| {
+        let existing = get_bank_account_conn(tx, id)?
+            .ok_or_else(|| AppError::NotFound("Rekening toko tidak ditemukan.".to_string()))?;
+
+        tx.execute("DELETE FROM store_bank_accounts WHERE id = ?1", params![id])?;
+        if existing.is_default {
+            promote_next_default_if_needed(tx, None, &now)?;
+        }
+
+        write_audit(
+            tx,
+            actor,
+            "BANK_ACCOUNT_DELETE",
+            "store_bank_account",
+            Some(id),
+            &format!(
+                "Hapus rekening toko \"{}\"",
+                format_bank_account_label(
+                    &existing.bank_name,
+                    &existing.account_number,
+                    &existing.account_holder
+                )
+            ),
+            None,
+        )?;
+        Ok(())
+    })
+}
+
+/// Mengambil informasi pembayaran publik non-sensitif untuk Layar Pembeli (Customer Display).
+pub fn get_display_payment_info(db: &Database) -> AppResult<DisplayPaymentInfo> {
+    db.with_conn(|conn| {
+        let profile = conn.query_row(
+            "SELECT * FROM store_profile WHERE id = 1",
+            [],
+            map_store_profile,
+        )?;
+        let bank_accounts = list_bank_accounts_conn(conn, false)?;
+        Ok(DisplayPaymentInfo {
+            store_name: profile.name,
+            store_tagline: profile.tagline,
+            logo_path: profile.logo_path,
+            qris_image_path: profile.qris_image_path,
+            receipt_qr_text: profile.receipt_qr_text,
+            bank_accounts,
+        })
     })
 }
 
