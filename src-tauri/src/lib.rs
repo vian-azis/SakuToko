@@ -1004,6 +1004,14 @@ fn commit_import(
 }
 
 #[tauri::command]
+fn list_printers(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let _ = state.require_actor()?;
+    Ok(serde_json::json!({
+        "printers": printer_win::list_windows_printers(),
+    }))
+}
+
+#[tauri::command]
 fn print_sale_escpos(
     state: State<'_, DesktopState>,
     sale_id: String,
@@ -1081,6 +1089,38 @@ fn restore_backup(
     let _ = state.require_role(&[UserRole::Owner])?;
     let path = resolve_safe_backup_file(&state.db, &file_name)?;
     let manifest = backup::restore_backup(&state.db, &path).map_err(err_str)?;
+    state.wifi.state().on_database_restored();
+    Ok(manifest)
+}
+
+#[tauri::command]
+fn upload_restore_backup(
+    state: State<'_, DesktopState>,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<BackupManifest, String> {
+    let _ = state.require_role(&[UserRole::Owner])?;
+    if !file_name.trim().is_empty() && !file_name.to_ascii_lowercase().ends_with(".zip") {
+        return Err("Berkas backup yang diunggah harus berformat .zip.".to_string());
+    }
+    let manifest = backup::save_and_restore_uploaded_backup(&state.db, &bytes).map_err(err_str)?;
+    state.wifi.state().on_database_restored();
+    Ok(manifest)
+}
+
+#[tauri::command]
+fn restore_backup_from_path(
+    state: State<'_, DesktopState>,
+    path: String,
+) -> Result<BackupManifest, String> {
+    let _ = state.require_role(&[UserRole::Owner])?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".zip") {
+        return Err("Pilih berkas backup SakuToko berformat .zip yang valid.".to_string());
+    }
+    let bytes = std::fs::read(trimmed)
+        .map_err(|e| format!("Gagal membaca berkas backup dari lokasi yang dipilih: {e}"))?;
+    let manifest = backup::save_and_restore_uploaded_backup(&state.db, &bytes).map_err(err_str)?;
     state.wifi.state().on_database_restored();
     Ok(manifest)
 }
@@ -1576,6 +1616,7 @@ pub fn run() {
         let res = printer_win::send_raw_escpos(printer_name, doc_name, bytes)?;
         serde_json::to_value(res).map_err(|e| e.to_string())
     }));
+    wifi.set_list_printers_hook(Arc::new(printer_win::list_windows_printers));
 
     // Jalankan server HTTP/WS lokal dengan auto-port fallback (8787..8801) secara sinkron
     // saat startup agar port aktif (termasuk fallback) langsung tersedia sebelum UI memuat health_check.
@@ -1682,12 +1723,15 @@ pub fn run() {
             inventory_valuation_report,
             debt_summary_report,
             commit_import,
+            list_printers,
             print_sale_escpos,
             get_storage_stats,
             list_backups,
             create_backup,
             verify_backup,
             restore_backup,
+            upload_restore_backup,
+            restore_backup_from_path,
             wifi_status,
             wifi_diagnostics,
             wifi_start,

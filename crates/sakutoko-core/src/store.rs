@@ -20,6 +20,10 @@ fn map_store_profile(row: &Row<'_>) -> rusqlite::Result<StoreProfile> {
         npwp: row.get("npwp")?,
         logo_path: row.get("logo_path")?,
         qris_image_path: row.get("qris_image_path")?,
+        qris_text: row
+            .get::<_, Option<String>>("qris_text")
+            .unwrap_or(None)
+            .unwrap_or_default(),
         currency: row.get("currency")?,
         tax_enabled: row.get::<_, i64>("tax_enabled")? != 0,
         tax_percent: row.get("tax_percent")?,
@@ -127,14 +131,14 @@ pub fn update_store_profile(
         tx.execute(
             "UPDATE store_profile SET
                 name = ?1, tagline = ?2, address = ?3, phone = ?4, npwp = ?5,
-                logo_path = ?6, qris_image_path = ?7, tax_enabled = ?8, tax_percent = ?9,
-                receipt_header = ?10, receipt_footer = ?11, receipt_paper_width = ?12,
-                receipt_show_logo = ?13, receipt_show_cashier = ?14,
-                receipt_show_barcode = ?15, receipt_show_qr = ?16, receipt_qr_text = ?17,
-                printer_mode = ?18, printer_name = ?19, open_cash_drawer = ?20,
-                auto_backup_enabled = ?21, auto_backup_keep = ?22, hpp_method = ?23,
-                invoice_prefix = ?24, purchase_prefix = ?25, return_prefix = ?26,
-                opname_prefix = ?27, updated_at = ?28
+                logo_path = ?6, qris_image_path = ?7, qris_text = ?8, tax_enabled = ?9, tax_percent = ?10,
+                receipt_header = ?11, receipt_footer = ?12, receipt_paper_width = ?13,
+                receipt_show_logo = ?14, receipt_show_cashier = ?15,
+                receipt_show_barcode = ?16, receipt_show_qr = ?17, receipt_qr_text = ?18,
+                printer_mode = ?19, printer_name = ?20, open_cash_drawer = ?21,
+                auto_backup_enabled = ?22, auto_backup_keep = ?23, hpp_method = ?24,
+                invoice_prefix = ?25, purchase_prefix = ?26, return_prefix = ?27,
+                opname_prefix = ?28, updated_at = ?29
              WHERE id = 1",
             params![
                 new_name,
@@ -144,6 +148,7 @@ pub fn update_store_profile(
                 req.npwp.as_deref().unwrap_or(&cur.npwp).trim(),
                 req.logo_path.as_ref().or(cur.logo_path.as_ref()),
                 new_qris_image_path,
+                req.qris_text.as_deref().unwrap_or(&cur.qris_text).trim(),
                 i64::from(req.tax_enabled.unwrap_or(cur.tax_enabled)),
                 tax_percent,
                 req.receipt_header.as_deref().unwrap_or(&cur.receipt_header),
@@ -637,7 +642,8 @@ pub fn get_display_payment_info(db: &Database) -> AppResult<DisplayPaymentInfo> 
             store_tagline: profile.tagline,
             logo_path: profile.logo_path,
             qris_image_path: profile.qris_image_path,
-            receipt_qr_text: profile.receipt_qr_text,
+            qris_text: profile.qris_text.clone(),
+            receipt_qr_text: profile.qris_text,
             bank_accounts,
         })
     })

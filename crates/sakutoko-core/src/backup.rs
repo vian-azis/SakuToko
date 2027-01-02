@@ -21,6 +21,7 @@ const MAX_ZIP_ENTRIES: usize = 50_000;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BACKUP_DB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MEDIA_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_UPLOAD_BACKUP_BYTES: usize = 100 * 1024 * 1024;
 
 const CORE_TABLES: &[&str] = &[
     "store_profile",
@@ -565,6 +566,57 @@ pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifes
     Ok(manifest)
 }
 
+/// Menyimpan berkas backup `.zip` unggahan (mis. dari flashdisk) ke folder `backups/` secara aman,
+/// memverifikasi magic bytes ZIP & integritas arsip, lalu memulihkan database dan media.
+pub fn save_and_restore_uploaded_backup(db: &Database, bytes: &[u8]) -> AppResult<BackupManifest> {
+    if bytes.is_empty() {
+        return Err(AppError::Validation(
+            "Berkas backup yang diunggah kosong.".to_string(),
+        ));
+    }
+    if bytes.len() > MAX_UPLOAD_BACKUP_BYTES {
+        return Err(AppError::Validation(
+            "Ukuran berkas backup melebihi batas maksimal 100 MB.".to_string(),
+        ));
+    }
+    if bytes.len() < 4 || &bytes[0..4] != b"PK\x03\x04" {
+        return Err(AppError::Validation(
+            "Format berkas tidak valid. Unggah arsip backup SakuToko berekstensi .zip.".to_string(),
+        ));
+    }
+
+    let backups_dir = db.backups_dir();
+    fs::create_dir_all(&backups_dir)?;
+    let dest_path = unique_backup_path(&backups_dir, "sakutoko_upload");
+    let tmp_path = dest_path.with_extension("zip.tmp");
+
+    let write_res = (|| -> AppResult<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = verify_backup(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    fs::rename(&tmp_path, &dest_path)?;
+
+    match restore_backup(db, &dest_path) {
+        Ok(manifest) => Ok(manifest),
+        Err(err) => {
+            let _ = fs::remove_file(&dest_path);
+            Err(err)
+        }
+    }
+}
+
 /// Menampilkan daftar arsip backup `.zip` di folder `<data_dir>/backups/` (terbaru di atas).
 pub fn list_backups(data_dir: &Path) -> AppResult<Vec<BackupInfo>> {
     let dir = data_dir.join("backups");
@@ -913,5 +965,50 @@ mod tests {
             .join("products")
             .join("sneaky_unverified.webp")
             .exists());
+    }
+
+    #[test]
+    fn save_and_restore_uploaded_backup_validates_and_restores() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_at_dir(tmp.path()).expect("open db");
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO categories (id, name) VALUES ('c-up', 'UploadCat')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let info = create_backup(&db, None, "Snapshot USB", false).expect("backup");
+        let zip_bytes = fs::read(&info.file_path).expect("read zip");
+
+        // Reject empty and non-ZIP payloads without leaving files behind
+        assert!(save_and_restore_uploaded_backup(&db, b"").is_err());
+        assert!(save_and_restore_uploaded_backup(&db, b"not-a-zip").is_err());
+
+        // Delete category then restore from uploaded bytes
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM categories WHERE id = 'c-up'", [])?;
+            Ok(())
+        })
+        .expect("delete");
+
+        let manifest = save_and_restore_uploaded_backup(&db, &zip_bytes).expect("upload restore");
+        assert_eq!(manifest.note, "Snapshot USB");
+        let restored_name: String = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT name FROM categories WHERE id = 'c-up'", [], |r| {
+                    r.get(0)
+                })
+                .map_err(Into::into)
+            })
+            .expect("restored row");
+        assert_eq!(restored_name, "UploadCat");
+        assert!(list_backups(tmp.path())
+            .expect("list")
+            .iter()
+            .any(|b| b.file_name.starts_with("sakutoko_upload_")));
     }
 }

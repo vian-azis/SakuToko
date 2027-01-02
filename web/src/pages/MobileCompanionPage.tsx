@@ -50,7 +50,6 @@ import {
   formatRupiah,
   formatTimeIndo,
   paymentMethodLabel,
-  permissionLabel,
   playBeep,
   roleLabel,
   toIsoDateInput,
@@ -76,6 +75,7 @@ import {
   BrandLogo,
   Button,
   Card,
+  ConfirmDialog,
   Dialog,
   EmptyState,
   Input,
@@ -1227,11 +1227,12 @@ export default function MobileCompanionPage() {
     return () => clearTimeout(timer);
   }, [isPairedReady, canViewStock, mode, lookupQuery]);
 
-  // Resolve uploaded Store QRIS image or fallback auto-generated QR from receipt_qr_text
+  // Resolve uploaded Store QRIS image or fallback auto-generated QR from qris_text
   const activeStore = remoteStore ?? store;
   const storeQrisImageUrl = resolveMediaUrl(activeStore?.qris_image_path ?? null);
+  const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState(false);
   useEffect(() => {
-    const qrText = activeStore?.receipt_qr_text?.trim();
+    const qrText = activeStore?.qris_text?.trim();
     if (storeQrisImageUrl || !qrText || (payMethod !== 'QRIS' && !qrisModalOpen)) {
       setQrisImgUrl('');
       return;
@@ -1247,7 +1248,7 @@ export default function MobileCompanionPage() {
     return () => {
       active = false;
     };
-  }, [storeQrisImageUrl, qrisModalOpen, payMethod, activeStore?.receipt_qr_text]);
+  }, [storeQrisImageUrl, qrisModalOpen, payMethod, activeStore?.qris_text]);
 
   const effectiveQrisSrc = storeQrisImageUrl || qrisImgUrl || null;
   const defaultBankAccountId = useMemo(
@@ -2104,12 +2105,7 @@ export default function MobileCompanionPage() {
             variant="ghost"
             size="icon"
             aria-label="Putuskan koneksi HP"
-            onClick={() => {
-              clearDevicePairing();
-              setVerifiedDeviceToken(null);
-              setPairingError(null);
-              addToast({ title: 'Perangkat diputuskan', tone: 'info' });
-            }}
+            onClick={() => setDisconnectConfirmOpen(true)}
           >
             <LogOut className="h-4.5 w-4.5" aria-hidden="true" />
           </Button>
@@ -2117,20 +2113,12 @@ export default function MobileCompanionPage() {
       </header>
 
       <main className="mx-auto max-w-lg px-3.5 py-4 space-y-4">
-        {/* Staff identity strip */}
-        {(mobileStaffUser || permissions.length > 0) && (
+        {/* Active staff PIN badge */}
+        {mobileStaffUser && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {mobileStaffUser ? (
-              <Badge tone="success">
-                Petugas: {mobileStaffUser.full_name} ({roleLabel(mobileStaffUser.role)})
-              </Badge>
-            ) : (
-              permissions.map((p) => (
-                <Badge key={p} tone="brand">
-                  {permissionLabel(p)}
-                </Badge>
-              ))
-            )}
+            <Badge tone="success">
+              Petugas: {mobileStaffUser.full_name} ({roleLabel(mobileStaffUser.role)})
+            </Badge>
           </div>
         )}
 
@@ -2861,7 +2849,6 @@ export default function MobileCompanionPage() {
                             key={m}
                             size="md"
                             className="min-h-11"
-                            disabled={m === 'DEBT' && !selectedCustomerId}
                             variant={payMethod === m ? 'primary' : 'outline'}
                             onClick={() => {
                               setPayMethod(m);
@@ -2874,6 +2861,18 @@ export default function MobileCompanionPage() {
                           </Button>
                         ))}
                       </div>
+
+                      {payMethod === 'DEBT' && !selectedCustomerId && (
+                        <div
+                          role="status"
+                          className="flex items-start gap-2 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs font-medium text-[var(--warning)]"
+                        >
+                          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                          <span>
+                            Pilih nama pelanggan pada kolom <strong>Pelanggan / Member</strong> di atas terlebih dahulu untuk mencatat Kasbon.
+                          </span>
+                        </div>
+                      )}
 
                       {payMethod === 'QRIS' && (
                         <div className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-3.5">
@@ -3079,7 +3078,7 @@ export default function MobileCompanionPage() {
                           size="lg"
                           className="w-full min-h-12"
                           loading={checkingOut}
-                          disabled={holdingCart}
+                          disabled={holdingCart || (payMethod === 'DEBT' && !selectedCustomerId)}
                           leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
                           onClick={() => void handleMobileCheckout()}
                         >
@@ -3300,6 +3299,22 @@ export default function MobileCompanionPage() {
           </Button>
         </div>
       </Dialog>
+
+      <ConfirmDialog
+        open={disconnectConfirmOpen}
+        onClose={() => setDisconnectConfirmOpen(false)}
+        onConfirm={() => {
+          setDisconnectConfirmOpen(false);
+          clearDevicePairing();
+          setVerifiedDeviceToken(null);
+          setPairingError(null);
+          addToast({ title: 'Perangkat diputuskan', tone: 'info' });
+        }}
+        title="Putuskan koneksi HP?"
+        description="HP ini akan keluar dari koneksi kasir dan perlu memindai ulang kode QR dari komputer untuk menyambung lagi."
+        confirmLabel="Ya, Putuskan"
+        tone="danger"
+      />
 
       {/* Fixed Touch Bottom Navigation Bar */}
       <nav

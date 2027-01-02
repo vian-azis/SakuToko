@@ -57,7 +57,7 @@ const NAV_ITEMS: NavItem[] = [
 
 export interface AppShellProps {
   route: NavRoute;
-  onNavigate: (route: NavRoute) => void;
+  onNavigate: (route: NavRoute, query?: string) => void;
   onLockOrLogout: () => void;
   wifiStatus?: WifiServerStatus | null;
   heldOrdersCount?: number;
@@ -383,7 +383,13 @@ export function AppShell({
             {heldOrdersCount > 0 && (
               <button
                 type="button"
-                onClick={() => onNavigate('pos')}
+                onClick={() => {
+                  if (route === 'pos') {
+                    window.dispatchEvent(new CustomEvent('sakutoko:open-holds'));
+                  } else {
+                    onNavigate('pos', 'action=holds');
+                  }
+                }}
                 className="inline-flex items-center gap-1.5 min-h-9 rounded-full border border-[var(--brand)]/40 bg-[var(--brand-soft)] px-3 text-xs font-bold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[var(--brand-ink)] transition-colors cursor-pointer"
                 title="Klik untuk membuka pesanan masuk dari HP atau nota ditahan"
               >
@@ -394,14 +400,20 @@ export function AppShell({
             {/* Active Shift Pill */}
             <button
               type="button"
-              onClick={() => onNavigate('pos')}
+              onClick={() => {
+                if (route === 'pos') {
+                  window.dispatchEvent(new CustomEvent('sakutoko:open-shift'));
+                } else {
+                  onNavigate('pos', 'action=shift');
+                }
+              }}
               className={cn(
                 'hidden md:inline-flex items-center gap-1.5 min-h-9 rounded-full border px-3 text-xs font-semibold transition-colors cursor-pointer',
                 activeShift
                   ? 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]'
                   : 'border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]',
               )}
-              title="Shift kasir"
+              title={activeShift ? 'Lihat atau tutup shift kasir' : 'Buka shift kasir'}
             >
               <Clock className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{activeShift ? 'Shift Aktif' : 'Buka Shift'}</span>

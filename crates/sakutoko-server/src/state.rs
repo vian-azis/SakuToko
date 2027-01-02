@@ -147,6 +147,7 @@ struct RecentPairingReplay {
 }
 
 pub type RemotePrintHook = Arc<dyn Fn(&str, &str, &[u8]) -> Result<Value, String> + Send + Sync>;
+pub type ListPrintersHook = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -159,6 +160,7 @@ pub struct AppState {
     pub runtime: Arc<RwLock<ServerRuntimeInfo>>,
     pub startup_notice: Arc<RwLock<Option<String>>>,
     remote_print_hook: Arc<RwLock<Option<RemotePrintHook>>>,
+    list_printers_hook: Arc<RwLock<Option<ListPrintersHook>>>,
     pair_attempts: Arc<Mutex<PairAttemptTracker>>,
     auth_failures: Arc<Mutex<AuthFailureTracker>>,
     recent_pairings: Arc<Mutex<HashMap<String, RecentPairingReplay>>>,
@@ -190,6 +192,7 @@ impl AppState {
             })),
             startup_notice: Arc::new(RwLock::new(None)),
             remote_print_hook: Arc::new(RwLock::new(None)),
+            list_printers_hook: Arc::new(RwLock::new(None)),
             pair_attempts: Arc::new(Mutex::new(PairAttemptTracker::default())),
             auth_failures: Arc::new(Mutex::new(AuthFailureTracker::default())),
             recent_pairings: Arc::new(Mutex::new(HashMap::new())),
@@ -221,6 +224,17 @@ impl AppState {
     ) -> Option<Result<Value, String>> {
         let hook = self.remote_print_hook.read().clone()?;
         Some(hook(printer_name, doc_name, data))
+    }
+
+    pub fn set_list_printers_hook(&self, hook: ListPrintersHook) {
+        *self.list_printers_hook.write() = Some(hook);
+    }
+
+    pub fn list_printers(&self) -> Vec<String> {
+        let Some(hook) = self.list_printers_hook.read().clone() else {
+            return Vec::new();
+        };
+        hook()
     }
 
     pub fn create_session(&self, context: AuthContext) -> String {

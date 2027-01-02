@@ -269,6 +269,8 @@ pub struct StoreProfile {
     pub npwp: String,
     pub logo_path: Option<String>,
     pub qris_image_path: Option<String>,
+    #[serde(default)]
+    pub qris_text: String,
     pub currency: String,
     pub tax_enabled: bool,
     pub tax_percent: f64,
@@ -306,6 +308,8 @@ pub struct UpdateStoreProfileRequest {
     pub qris_image_path: Option<String>,
     #[serde(default)]
     pub clear_qris_image: Option<bool>,
+    #[serde(default)]
+    pub qris_text: Option<String>,
     pub tax_enabled: Option<bool>,
     pub tax_percent: Option<f64>,
     pub receipt_header: Option<String>,
@@ -358,6 +362,7 @@ impl UpdateStoreProfileRequest {
             && self.opname_prefix.is_none()
             && (self.qris_image_path.is_some()
                 || self.clear_qris_image.is_some()
+                || self.qris_text.is_some()
                 || self.receipt_qr_text.is_some())
     }
 }
@@ -398,6 +403,8 @@ pub struct DisplayPaymentInfo {
     pub store_tagline: String,
     pub logo_path: Option<String>,
     pub qris_image_path: Option<String>,
+    #[serde(default)]
+    pub qris_text: String,
     pub receipt_qr_text: String,
     pub bank_accounts: Vec<StoreBankAccount>,
 }
@@ -893,6 +900,8 @@ pub struct CheckoutRequest {
     pub hold_sale_id: Option<String>,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub supervisor_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -913,6 +922,7 @@ pub struct HoldSaleRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VoidSaleRequest {
     pub reason: String,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub supervisor_pin: String,
 }
 
@@ -984,6 +994,7 @@ pub struct CreateSaleReturnRequest {
     #[serde(default = "default_refund_cash")]
     pub refund_method: String,
     pub reason: String,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub supervisor_pin: String,
 }
 
@@ -1770,4 +1781,12 @@ fn default_skip() -> DuplicateStrategy {
 
 fn default_label_cols() -> u32 {
     3
+}
+
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
 }

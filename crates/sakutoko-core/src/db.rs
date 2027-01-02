@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::models::{AuthContext, DbDiagnostics, DbTableCount, StorageStats};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "001_init", include_str!("../migrations/001_init.sql")),
@@ -39,6 +39,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         6,
         "006_payment_accounts_and_qris",
         include_str!("../migrations/006_payment_accounts_and_qris.sql"),
+    ),
+    (
+        7,
+        "007_qris_text_and_fixes",
+        include_str!("../migrations/007_qris_text_and_fixes.sql"),
     ),
 ];
 

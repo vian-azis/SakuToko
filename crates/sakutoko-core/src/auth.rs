@@ -50,9 +50,9 @@ pub fn verify_password(plain: &str, hash: &str) -> bool {
 
 pub fn validate_pin(pin: &str) -> AppResult<()> {
     let trimmed = pin.trim();
-    if trimmed.len() < 4 || trimmed.len() > 8 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+    if trimmed.len() < 4 || trimmed.len() > 6 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
         return Err(AppError::Validation(
-            "PIN harus berupa 4 sampai 8 digit angka.".to_string(),
+            "PIN harus berupa 4 sampai 6 digit angka.".to_string(),
         ));
     }
     Ok(())
@@ -1220,17 +1220,38 @@ pub fn seed_demo_data(db: &Database, actor: &AuthContext) -> AppResult<usize> {
             params![new_id(), debt_sale_id, now],
         )?;
 
-        // Sample cash expenses
+        // Sample cash expenses (proporsional agar Laba Bersih demo positif jelas di semua periode)
+        let three_days_ago = (chrono::Local::now() - chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
         let expenses = [
-            ("EXPENSE", "Listrik & Air", 185_000i64, "Bayar token listrik toko"),
-            ("EXPENSE", "Plastik & Kemasan", 65_000i64, "Kantong kresek & kertas struk thermal"),
-            ("EXPENSE", "Transport", 45_000i64, "Bensin antar pesanan beras"),
+            (
+                "EXPENSE",
+                "Listrik & Air",
+                50_000i64,
+                "Bayar token listrik toko",
+                three_days_ago.as_str(),
+            ),
+            (
+                "EXPENSE",
+                "Plastik & Kemasan",
+                15_000i64,
+                "Kantong kresek & kertas struk thermal",
+                today.as_str(),
+            ),
+            (
+                "EXPENSE",
+                "Transport",
+                10_000i64,
+                "Bensin antar pesanan beras",
+                today.as_str(),
+            ),
         ];
-        for (etype, cat, amt, desc) in expenses {
+        for (etype, cat, amt, desc, entry_date) in expenses {
             tx.execute(
                 "INSERT INTO cash_entries (id, entry_type, category, amount, payment_method, description, entry_date, user_id, user_name, created_at)
                  VALUES (?1, ?2, ?3, ?4, 'CASH', ?5, ?6, ?7, ?8, ?9)",
-                params![new_id(), etype, cat, amt, desc, today, actor.user_id, actor.full_name, now],
+                params![new_id(), etype, cat, amt, desc, entry_date, actor.user_id, actor.full_name, now],
             )?;
         }
 

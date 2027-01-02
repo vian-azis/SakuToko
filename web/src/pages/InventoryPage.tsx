@@ -15,10 +15,12 @@ import {
   Plus,
   ScanLine,
   ScrollText,
+  Search,
   Smartphone,
   Sparkles,
   Trash2,
   Truck,
+  X,
   XCircle,
 } from 'lucide-react';
 import { ApiError, api, downloadBlob, useRealtimeEvents } from '../lib/api';
@@ -56,6 +58,7 @@ import type {
   CashEntry,
   HppMethod,
   NavRoute,
+  Product,
   ProductDetail,
   PurchaseItemInput,
   RealtimeEvent,
@@ -126,7 +129,138 @@ interface PurchaseDraftRow {
   expired_date: string;
 }
 
-export default function InventoryPage({ onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+interface ProductSearchPickerProps {
+  label?: string;
+  placeholder?: string;
+  selectedProduct?: { id: string; label: string } | null;
+  onSelect: (product: Product | null) => void;
+  allowClear?: boolean;
+  clearOnSelect?: boolean;
+  wrapperClassName?: string;
+}
+
+function ProductSearchPicker({
+  label,
+  placeholder = 'Ketik nama barang, SKU, atau barcode...',
+  selectedProduct,
+  onSelect,
+  allowClear = false,
+  clearOnSelect = false,
+  wrapperClassName,
+}: ProductSearchPickerProps) {
+  const [query, setQuery] = useState('');
+  const [debounced, setDebounced] = useState('');
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(query.trim()), 200);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [open]);
+
+  const searchQuery = useQuery({
+    queryKey: ['inventory-product-search', debounced],
+    queryFn: () =>
+      api.products.list({
+        search: debounced || undefined,
+        include_inactive: false,
+        page: 1,
+        page_size: 20,
+      }),
+    enabled: open,
+    placeholderData: keepPreviousData,
+  });
+
+  const items = searchQuery.data?.items ?? [];
+
+  return (
+    <div ref={boxRef} className={cn('relative', wrapperClassName)}>
+      <Input
+        label={label}
+        value={open ? query : (selectedProduct?.label ?? query)}
+        onFocus={() => {
+          setOpen(true);
+          if (selectedProduct && !query) setQuery('');
+        }}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setOpen(true);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') setOpen(false);
+        }}
+        placeholder={placeholder}
+        leftAddon={<Search className="h-4 w-4" aria-hidden="true" />}
+        rightAddon={
+          allowClear && selectedProduct ? (
+            <button
+              type="button"
+              aria-label="Hapus pilihan barang"
+              onClick={() => {
+                setQuery('');
+                onSelect(null);
+              }}
+              className="p-1 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : undefined
+        }
+      />
+      {open && (
+        <div className="absolute left-0 right-0 top-full z-40 mt-1 max-h-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-md)] py-1">
+          {searchQuery.isLoading && items.length === 0 ? (
+            <div className="px-3 py-3 text-center text-xs text-[var(--ink-muted)]">
+              Mencari barang...
+            </div>
+          ) : items.length === 0 ? (
+            <div className="px-3 py-3 text-center text-xs text-[var(--ink-muted)]">
+              Barang tidak ditemukan.
+            </div>
+          ) : (
+            items.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => {
+                  onSelect(p);
+                  setOpen(false);
+                  if (clearOnSelect) setQuery('');
+                }}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[var(--surface-muted)] cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <p className="font-bold text-[var(--ink)] truncate">{p.name}</p>
+                  <p className="font-mono text-[10px] text-[var(--ink-subtle)]">{p.sku}</p>
+                </div>
+                <span className="shrink-0 tabular-nums font-semibold text-[var(--ink-muted)]">
+                  {formatNumber(p.stock_qty)} {p.base_unit}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function InventoryPage({
+  onNavigate,
+}: {
+  onNavigate?: (route: NavRoute, query?: string) => void;
+}) {
   const queryClient = useQueryClient();
   const user = useAppStore((s) => s.user);
   const store = useAppStore((s) => s.store);
@@ -157,13 +291,13 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
   const [purDueDate, setPurDueDate] = useState('');
   const [purNotes, setPurNotes] = useState('');
   const [purRows, setPurRows] = useState<PurchaseDraftRow[]>([]);
-  const [purPickProductId, setPurPickProductId] = useState('');
   const [purSaving, setPurSaving] = useState(false);
-  const [reorderOpen, setReorderOpen] = useState(true);
+  const [reorderOpen, setReorderOpen] = useState(false);
   const [poExporting, setPoExporting] = useState(false);
 
   // ===== LEDGER STATE =====
   const [ledProductId, setLedProductId] = useState('');
+  const [ledProductLabel, setLedProductLabel] = useState('');
   const [ledType, setLedType] = useState('');
   const [ledFrom, setLedFrom] = useState('');
   const [ledTo, setLedTo] = useState('');
@@ -171,6 +305,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
 
   const [adjustOpen, setAdjustOpen] = useState(false);
   const [adjProductId, setAdjProductId] = useState('');
+  const [adjProductLabel, setAdjProductLabel] = useState('');
   const [adjDirection, setAdjDirection] = useState<'IN' | 'OUT'>('IN');
   const [adjQty, setAdjQty] = useState('1');
   const [adjCost, setAdjCost] = useState('');
@@ -184,6 +319,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
   const [activeOpnameId, setActiveOpnameId] = useState<string | null>(null);
   const [opScanInput, setOpScanInput] = useState('');
   const [opPickProductId, setOpPickProductId] = useState('');
+  const [opPickProductLabel, setOpPickProductLabel] = useState('');
   const [opCountVal, setOpCountVal] = useState('');
   const [opCountNote, setOpCountNote] = useState('');
   const [opEdits, setOpEdits] = useState<Record<string, string>>({});
@@ -221,12 +357,6 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
     queryKey: ['suppliers', '', false],
     queryFn: () => api.suppliers.list('', false),
     staleTime: 60_000,
-  });
-
-  const allProductsQuery = useQuery({
-    queryKey: ['inventory-products-lookup'],
-    queryFn: () => api.products.list({ page: 1, page_size: 200, include_inactive: false }),
-    staleTime: 30_000,
   });
 
   // Tab queries
@@ -391,6 +521,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         const evProduct = ev.product as ProductDetail | undefined;
         if (evProduct?.id) {
           setOpPickProductId(evProduct.id);
+          setOpPickProductLabel(`${evProduct.name} (Sistem: ${formatNumber(evProduct.stock_qty)} ${evProduct.base_unit})`);
           setOpCountVal(String(evProduct.stock_qty));
           opCountInputRef.current?.focus();
           addToast({
@@ -404,6 +535,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
             .lookupBarcode(ev.barcode)
             .then((res) => {
               setOpPickProductId(res.product.id);
+              setOpPickProductLabel(`${res.product.name} (Sistem: ${formatNumber(res.product.stock_qty)} ${res.product.base_unit})`);
               setOpCountVal(String(res.product.stock_qty));
               opCountInputRef.current?.focus();
             })
@@ -435,10 +567,10 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
   }, [cashQuery.data?.items]);
 
   // Purchase row builder
-  const handleAddPurchaseRow = async () => {
-    if (!purPickProductId) return;
+  const handleAddPurchaseProduct = async (productId: string) => {
+    if (!productId) return;
     try {
-      const d = await api.products.get(purPickProductId);
+      const d = await api.products.get(productId);
       setPurRows((prev) => [
         ...prev,
         {
@@ -457,7 +589,6 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
           expired_date: '',
         },
       ]);
-      setPurPickProductId('');
     } catch {
       addToast({ title: 'Gagal memuat detail produk', tone: 'error' });
     }
@@ -613,6 +744,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       const res = await api.products.lookupBarcode(code);
       playBeep('scan');
       setOpPickProductId(res.product.id);
+      setOpPickProductLabel(`${res.product.name} (Sistem: ${formatNumber(res.product.stock_qty)} ${res.product.base_unit})`);
       setOpCountVal(String(res.product.stock_qty));
       setOpScanInput('');
       opCountInputRef.current?.focus();
@@ -650,6 +782,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       setOpCountNote('');
       setOpCountVal('');
       setOpPickProductId('');
+      setOpPickProductLabel('');
       void queryClient.invalidateQueries({ queryKey: ['opname-detail', activeOpnameId] });
       void queryClient.invalidateQueries({ queryKey: ['opnames'] });
     } catch (err) {
@@ -770,7 +903,6 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
     }
   };
 
-  const lookupProducts = allProductsQuery.data?.items ?? [];
   const activeOpname = activeOpnameQuery.data;
 
   return (
@@ -784,7 +916,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
             Pembelian suplier, kartu stok, stock opname, dan kas harian.
           </p>
         </div>
-        {onNavigate && (
+        {onNavigate && tab === 'opname' && (
           <Button variant="outline" size="sm" onClick={() => onNavigate('wifi')}>
             <Smartphone className="h-4 w-4 mr-1" />
             Hubungkan HP Opname
@@ -875,20 +1007,22 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
-                            onClick={() => {
-                              const url = buildWaShareUrl(
-                                group.supplier_phone,
-                                buildSupplierPoWaText(group),
-                              );
-                              window.open(url, '_blank', 'noopener,noreferrer');
-                            }}
-                          >
-                            Pesan WA
-                          </Button>
+                          {Boolean(group.supplier_id) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
+                              onClick={() => {
+                                const url = buildWaShareUrl(
+                                  group.supplier_phone,
+                                  buildSupplierPoWaText(group),
+                                );
+                                window.open(url, '_blank', 'noopener,noreferrer');
+                              }}
+                            >
+                              Pesan WA
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="primary"
@@ -1096,22 +1230,18 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         <div className="space-y-3">
           <Card padding="sm" className="flex flex-wrap items-end justify-between gap-3">
             <div className="flex flex-wrap items-end gap-2.5">
-              <Select
-                label="Filter Produk"
-                value={ledProductId}
-                onChange={(e) => {
-                  setLedProductId(e.target.value);
+              <ProductSearchPicker
+                label="Filter Barang"
+                placeholder="Semua barang (ketik untuk cari...)"
+                allowClear
+                selectedProduct={ledProductId ? { id: ledProductId, label: ledProductLabel } : null}
+                onSelect={(p) => {
+                  setLedProductId(p?.id ?? '');
+                  setLedProductLabel(p ? `${p.name} (${p.sku})` : '');
                   setLedPage(1);
                 }}
-                wrapperClassName="w-60"
-              >
-                <option value="">Semua Produk</option>
-                {lookupProducts.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.sku})
-                  </option>
-                ))}
-              </Select>
+                wrapperClassName="w-64"
+              />
               <Select
                 label="Jenis Pergerakan"
                 value={ledType}
@@ -1476,23 +1606,27 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                       className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
                     >
                       <div className="sm:col-span-5">
-                        <Select
-                          label="Atau Pilih Produk"
-                          value={opPickProductId}
-                          onChange={(e) => {
-                            const id = e.target.value;
-                            setOpPickProductId(id);
-                            const p = lookupProducts.find((x) => x.id === id);
-                            if (p) setOpCountVal(String(p.stock_qty));
+                        <ProductSearchPicker
+                          label="Atau Cari Barang"
+                          placeholder="Ketik nama atau SKU barang..."
+                          allowClear
+                          selectedProduct={
+                            opPickProductId ? { id: opPickProductId, label: opPickProductLabel } : null
+                          }
+                          onSelect={(p) => {
+                            if (p) {
+                              setOpPickProductId(p.id);
+                              setOpPickProductLabel(
+                                `${p.name} (Sistem: ${formatNumber(p.stock_qty)} ${p.base_unit})`,
+                              );
+                              setOpCountVal(String(p.stock_qty));
+                              opCountInputRef.current?.focus();
+                            } else {
+                              setOpPickProductId('');
+                              setOpPickProductLabel('');
+                            }
                           }}
-                        >
-                          <option value="">-- Pilih Produk --</option>
-                          {lookupProducts.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name} (Sistem: {formatNumber(p.stock_qty)} {p.base_unit})
-                            </option>
-                          ))}
-                        </Select>
+                        />
                       </div>
                       <div className="sm:col-span-2">
                         <Input
@@ -1837,9 +1971,9 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         }
       >
         <form id="purchase-form" onSubmit={handleSavePurchase} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
             <Select
-              label="Suplier / Distributor"
+              label="Suplier"
               value={purFormSupId}
               onChange={(e) => setPurFormSupId(e.target.value)}
             >
@@ -1851,21 +1985,21 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
               ))}
             </Select>
             <Input
-              label="No. Faktur Suplier (opsional)"
+              label="No. Faktur (opsional)"
               value={purInvoiceRef}
               onChange={(e) => setPurInvoiceRef(e.target.value)}
               placeholder="INV-DIST-001"
             />
             <Select
-              label="Metode Hitung HPP"
+              label="Metode HPP"
               value={purHppMethod}
               onChange={(e) => setPurHppMethod(e.target.value as HppMethod)}
             >
-              <option value="AVERAGE">Rata-rata Bergerak (Average)</option>
-              <option value="LAST">Harga Beli Terakhir (Last)</option>
+              <option value="AVERAGE">Rata-rata Bergerak</option>
+              <option value="LAST">Harga Beli Terakhir</option>
             </Select>
             <Select
-              label="Metode Pembayaran"
+              label="Pembayaran"
               value={purPayMethod}
               onChange={(e) => setPurPayMethod(e.target.value as 'CASH' | 'TRANSFER' | 'DEBT')}
             >
@@ -1875,30 +2009,21 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
             </Select>
           </div>
 
-          {/* Item picker */}
-          <div className="flex flex-wrap items-end gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-3">
-            <Select
+          {/* Item picker (live server search, supports >200 products) */}
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-3">
+            <ProductSearchPicker
               label="Tambah Barang ke Faktur Pembelian"
-              value={purPickProductId}
-              onChange={(e) => setPurPickProductId(e.target.value)}
-              wrapperClassName="flex-1 min-w-[220px]"
-            >
-              <option value="">-- Pilih Produk --</option>
-              {lookupProducts.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.sku}) | Stok {formatNumber(p.stock_qty)} {p.base_unit}
-                </option>
-              ))}
-            </Select>
-            <Button variant="primary" disabled={!purPickProductId} onClick={() => void handleAddPurchaseRow()}>
-              <Plus className="h-4 w-4 mr-1" />
-              Tambah Baris
-            </Button>
+              placeholder="Ketik nama barang, SKU, atau barcode lalu klik untuk menambah..."
+              clearOnSelect
+              onSelect={(p) => {
+                if (p) void handleAddPurchaseProduct(p.id);
+              }}
+            />
           </div>
 
           {/* Rows */}
           {purRows.length === 0 ? (
-            <EmptyState title="Belum ada barang dipilih" description="Pilih produk di atas untuk mulai mengisi faktur pembelian." />
+            <EmptyState title="Belum ada barang dipilih" description="Cari dan pilih barang di atas untuk mulai mengisi faktur pembelian." />
           ) : (
             <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
               {purRows.map((row) => (
@@ -1907,7 +2032,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                   className="grid grid-cols-12 gap-2 items-end rounded-xl border border-[var(--border)] p-2.5 text-xs"
                 >
                   <div className="col-span-12 sm:col-span-3">
-                    <p className="font-bold text-[var(--ink)] truncate">{row.product_name}</p>
+                    <p className="font-bold text-[var(--ink)] truncate mb-1">{row.product_name}</p>
                     <select
                       value={row.unit_name}
                       onChange={(e) => {
@@ -1930,7 +2055,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                           }),
                         );
                       }}
-                      className="mt-1 h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2 text-xs"
+                      className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-xs"
                     >
                       {row.unit_options.map((u) => (
                         <option key={u.unit_name} value={u.unit_name}>
@@ -1950,12 +2075,12 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                         const v = Math.max(0, parseFloat(e.target.value) || 0);
                         setPurRows((prev) => prev.map((x) => (x.rowId === row.rowId ? { ...x, qty: v } : x)));
                       }}
-                      className="tabular-nums h-8"
+                      className="tabular-nums min-h-9 h-9"
                     />
                   </div>
                   <div className="col-span-4 sm:col-span-3">
                     <RupiahInput
-                      label="Harga Beli / Satuan"
+                      label="Harga Beli"
                       leftAddon="Rp"
                       value={row.unit_cost}
                       onValueChange={(v) => {
@@ -1963,12 +2088,12 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                           prev.map((x) => (x.rowId === row.rowId ? { ...x, unit_cost: v } : x)),
                         );
                       }}
-                      className="h-8"
+                      className="min-h-9 h-9"
                     />
                   </div>
                   <div className="col-span-3 sm:col-span-2">
                     <Input
-                      label="Exp (ops.)"
+                      label="Kedaluwarsa"
                       type="date"
                       value={row.expired_date}
                       onChange={(e) => {
@@ -1977,10 +2102,10 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                           prev.map((x) => (x.rowId === row.rowId ? { ...x, expired_date: v } : x)),
                         );
                       }}
-                      className="h-8 text-[11px]"
+                      className="min-h-9 h-9 text-[11px]"
                     />
                   </div>
-                  <div className="col-span-1 sm:col-span-2 flex items-center justify-end gap-1 pb-1">
+                  <div className="col-span-1 sm:col-span-2 flex items-center justify-end gap-1 h-9">
                     <span className="hidden sm:inline font-bold tabular-nums">
                       {formatRupiah(Math.round(row.qty * row.unit_cost))}
                     </span>
@@ -2137,19 +2262,18 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         }
       >
         <form id="adjust-form" onSubmit={handleAdjustStock} className="space-y-3">
-          <Select
-            label="Pilih Produk"
-            required
-            value={adjProductId}
-            onChange={(e) => setAdjProductId(e.target.value)}
-          >
-            <option value="">-- Pilih Produk --</option>
-            {lookupProducts.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} (Stok saat ini: {formatNumber(p.stock_qty)} {p.base_unit})
-              </option>
-            ))}
-          </Select>
+          <ProductSearchPicker
+            label="Pilih Barang"
+            placeholder="Ketik nama atau SKU barang..."
+            allowClear
+            selectedProduct={adjProductId ? { id: adjProductId, label: adjProductLabel } : null}
+            onSelect={(p) => {
+              setAdjProductId(p?.id ?? '');
+              setAdjProductLabel(
+                p ? `${p.name} (Stok: ${formatNumber(p.stock_qty)} ${p.base_unit})` : '',
+              );
+            }}
+          />
           <div className="grid grid-cols-2 gap-2">
             <Button
               variant={adjDirection === 'IN' ? 'success' : 'outline'}

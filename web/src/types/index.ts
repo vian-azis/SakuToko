@@ -146,6 +146,7 @@ export interface StoreProfile {
   receipt_show_barcode: boolean;
   receipt_show_qr: boolean;
   receipt_qr_text: string;
+  qris_text?: string;
   printer_mode: 'browser' | 'escpos' | string;
   printer_name: string;
   open_cash_drawer: boolean;
@@ -180,6 +181,7 @@ export interface UpdateStoreProfileRequest {
   receipt_show_barcode?: boolean;
   receipt_show_qr?: boolean;
   receipt_qr_text?: string;
+  qris_text?: string;
   printer_mode?: 'browser' | 'escpos' | string;
   printer_name?: string;
   open_cash_drawer?: boolean;
@@ -502,6 +504,7 @@ export interface DisplayPaymentInfo {
   store_tagline: string;
   logo_path: string | null;
   qris_image_path: string | null;
+  qris_text?: string;
   receipt_qr_text: string;
   bank_accounts: StoreBankAccount[];
 }
@@ -540,6 +543,7 @@ export interface CheckoutRequest {
   due_date?: string | null;
   hold_sale_id?: string | null;
   notes?: string;
+  supervisor_pin?: string;
 }
 
 export interface HoldSaleRequest {
@@ -553,7 +557,7 @@ export interface HoldSaleRequest {
 
 export interface VoidSaleRequest {
   reason: string;
-  supervisor_pin: string;
+  supervisor_pin?: string;
 }
 
 export interface SaleFilter {
@@ -616,7 +620,7 @@ export interface CreateSaleReturnRequest {
   items: SaleReturnItemInput[];
   refund_method: 'CASH' | 'TRANSFER' | 'DEBT_REDUCE';
   reason: string;
-  supervisor_pin: string;
+  supervisor_pin?: string;
 }
 
 export interface Purchase {

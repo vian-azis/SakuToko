@@ -209,6 +209,7 @@ pub fn build_router(state: AppState) -> Router {
             get(excel_export_reorder_po_handler),
         )
         // Printer, ESC/POS Diagnostics & WhatsApp
+        .route("/printer/list", get(list_printers_handler))
         .route("/printer/receipt-html/{sale_id}", get(receipt_html_handler))
         .route("/printer/invoice-html/{sale_id}", get(invoice_html_handler))
         .route("/printer/escpos/{sale_id}", get(escpos_handler))
@@ -237,6 +238,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/backups/verify", post(verify_backup_handler))
         .route("/backups/restore", post(restore_backup_handler))
+        .route(
+            "/backups/upload-restore",
+            post(upload_restore_backup_handler)
+                .layer(DefaultBodyLimit::max(backup::MAX_UPLOAD_BACKUP_BYTES)),
+        )
         .route(
             "/backups/download/{file_name}",
             get(download_backup_handler),
@@ -1825,6 +1831,15 @@ struct ReceiptQuery {
     open_drawer: Option<bool>,
 }
 
+async fn list_printers_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    require_desktop(&caller)?;
+    let printers = state.list_printers();
+    Ok(Json(json!({ "printers": printers })))
+}
+
 async fn receipt_html_handler(
     State(state): State<AppState>,
     Caller(caller): Caller,
@@ -2065,6 +2080,52 @@ async fn restore_backup_handler(
     require_role(&caller, &[UserRole::Owner])?;
     let path = resolve_backup_path(&state, &body)?;
     let manifest = backup::restore_backup(&state.db, &path)?;
+    state.on_database_restored();
+    Ok(Json(manifest))
+}
+
+async fn upload_restore_backup_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    mut multipart: Multipart,
+) -> ApiResult<Json<BackupManifest>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let mut uploaded: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Gagal membaca data unggahan backup: {e}")))?
+    {
+        if field.name() == Some("file") {
+            if let Some(fname) = field.file_name() {
+                if !fname.to_ascii_lowercase().ends_with(".zip") {
+                    return Err(ApiError::bad_request(
+                        "Berkas backup yang diunggah harus berformat .zip.",
+                    ));
+                }
+            }
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("Gagal membaca berkas backup: {e}")))?;
+            if bytes.is_empty() {
+                return Err(ApiError::bad_request("Berkas backup yang diunggah kosong."));
+            }
+            if bytes.len() > backup::MAX_UPLOAD_BACKUP_BYTES {
+                return Err(ApiError::bad_request(
+                    "Ukuran berkas backup melebihi batas maksimal 100 MB.",
+                ));
+            }
+            uploaded = Some(bytes.to_vec());
+            break;
+        }
+    }
+
+    let bytes = uploaded.ok_or_else(|| {
+        ApiError::bad_request("Berkas backup (.zip) pada kolom \"file\" wajib disertakan.")
+    })?;
+    let manifest = backup::save_and_restore_uploaded_backup(&state.db, &bytes)?;
     state.on_database_restored();
     Ok(Json(manifest))
 }

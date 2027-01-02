@@ -2510,3 +2510,305 @@ async fn store_bank_accounts_qris_upload_and_display_payment_info_e2e() {
 
     let _ = mgr.stop().await;
 }
+
+#[tokio::test]
+async fn wave1_upload_restore_printers_qris_rbac_and_kasbon_parity() {
+    let (mgr, base, _ws_base, client) = spawn_test_server().await;
+    mgr.set_list_printers_hook(std::sync::Arc::new(|| {
+        vec!["EPSON TM-T82".to_string(), "POS-58 Thermal".to_string()]
+    }));
+
+    // 1. Onboard owner WITHOUT PIN + seed demo data
+    let ob: Value = client
+        .post(format!("{base}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko Wave Satu",
+            "owner_name": "Bu Pemilik",
+            "owner_username": "owner",
+            "owner_password": "Password123!",
+            "seed_demo": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token = ob["token"].as_str().unwrap().to_string();
+
+    // 2. Kasbon reconciliation + positive demo net_profit
+    let dash: Value = client
+        .get(format!("{base}/api/reports/dashboard"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let debts: Value = client
+        .get(format!("{base}/api/reports/debts"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dash["customer_debt_total"], 1_275_000);
+    assert_eq!(debts["customer_debt_total"], dash["customer_debt_total"]);
+    assert_eq!(debts["supplier_debt_total"], dash["supplier_debt_total"]);
+    assert!(dash["net_profit"].as_i64().unwrap() > 0);
+
+    // 3. GET /api/printer/list returns printers from hook
+    let plist: Value = client
+        .get(format!("{base}/api/printer/list"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plist["printers"], json!(["EPSON TM-T82", "POS-58 Thermal"]));
+
+    // 4. Separate qris_text vs receipt_qr_text + real SVG QR in receipt HTML
+    let qris_val = "00020101021126580011ID.CO.QRIS.WWW0215ID10200300400506304ABCD";
+    let upd_store: Value = client
+        .put(format!("{base}/api/store"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "qris_text": qris_val,
+            "receipt_qr_text": "https://wa.me/628123456789",
+            "receipt_show_qr": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd_store["qris_text"], qris_val);
+    assert_eq!(upd_store["receipt_qr_text"], "https://wa.me/628123456789");
+
+    let disp_pay: Value = client
+        .get(format!("{base}/api/display/payment-info"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disp_pay["qris_text"], qris_val);
+    assert_eq!(disp_pay["receipt_qr_text"], qris_val);
+
+    // 5. Create cashier & verify discount RBAC + Owner void/return without PIN
+    assert_eq!(
+        client
+            .post(format!("{base}/api/users"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "username": "kasir_w1",
+                "full_name": "Kasir Wave 1",
+                "role": "CASHIER",
+                "password": "Password123!",
+                "pin": "2233"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let cashier_login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({ "username": "kasir_w1", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cashier_token = cashier_login["token"].as_str().unwrap().to_string();
+
+    let prod: Value = client
+        .post(format!("{base}/api/products"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "sku": "W1-001",
+            "name": "Gula 1kg Wave 1",
+            "base_unit": "Kg",
+            "buy_price_avg": 14000,
+            "sell_price": 18000,
+            "stock_qty": 20.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prod_id = prod["id"].as_str().unwrap().to_string();
+
+    // Cashier discount without supervisor_pin -> 403
+    let cashier_disc_denied = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&cashier_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 1.0 }],
+            "cart_discount_type": "AMOUNT",
+            "cart_discount_value": 2000,
+            "payments": [{ "method": "CASH", "amount": 16000 }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cashier_disc_denied.status(), StatusCode::FORBIDDEN);
+
+    // Owner checkout + HTML receipt has real <svg> QR + Owner void without PIN succeeds!
+    let owner_sale: Value = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 1.0, "discount_amount": 1000 }],
+            "payments": [{ "method": "CASH", "amount": 17000 }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sale_id = owner_sale["sale"]["id"].as_str().unwrap().to_string();
+
+    let receipt_html = client
+        .get(format!(
+            "{base}/api/printer/receipt-html/{sale_id}?width=58mm"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(receipt_html.contains(r#"class="qr-wrap""#));
+    assert!(receipt_html.contains("<svg"));
+    assert!(!receipt_html.contains("QR: TOKO:"));
+
+    let void_no_pin = client
+        .post(format!("{base}/api/sales/{sale_id}/void"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "reason": "Batal tanpa PIN oleh owner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(void_no_pin.status(), StatusCode::OK);
+
+    // 6. Backup create -> download -> mutate -> POST /api/backups/upload-restore
+    let bak: Value = client
+        .post(format!("{base}/api/backups"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "note": "Backup sebelum flashdisk restore" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bak_name = bak["file_name"].as_str().unwrap().to_string();
+    let bak_bytes = client
+        .get(format!("{base}/api/backups/download/{bak_name}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+
+    // Mutate product name after backup
+    assert_eq!(
+        client
+            .put(format!("{base}/api/products/{prod_id}"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "sku": "W1-001",
+                "name": "NAMA DIUBAH SEMENTARA",
+                "base_unit": "Kg",
+                "buy_price_avg": 14000,
+                "sell_price": 18000,
+                "stock_qty": 20.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Cashier forbidden from upload-restore (403)
+    let bad_role_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(bak_bytes.clone()).file_name("flashdisk.zip"),
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/backups/upload-restore"))
+            .bearer_auth(&cashier_token)
+            .multipart(bad_role_form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Non-zip magic rejected (400)
+    let bad_magic_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"NOT_A_ZIP_ARCHIVE".to_vec()).file_name("fake.zip"),
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/backups/upload-restore"))
+            .bearer_auth(&owner_token)
+            .multipart(bad_magic_form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Valid zip upload-restore restores original product name!
+    let good_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(bak_bytes).file_name("from_flashdisk.zip"),
+    );
+    let restore_resp = client
+        .post(format!("{base}/api/backups/upload-restore"))
+        .bearer_auth(&owner_token)
+        .multipart(good_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::OK);
+    let manifest: Value = restore_resp.json().await.unwrap();
+    assert_eq!(manifest["note"], "Backup sebelum flashdisk restore");
+
+    let restored_prod: Value = client
+        .get(format!("{base}/api/products/{prod_id}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored_prod["name"], "Gula 1kg Wave 1");
+
+    let _ = mgr.stop().await;
+}

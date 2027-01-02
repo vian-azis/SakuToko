@@ -50,6 +50,7 @@ import {
   useRealtimeEvents,
 } from '../lib/api';
 import {
+  formatDateIndo,
   formatDateTimeIndo,
   formatNumber,
   formatRupiah,
@@ -181,10 +182,27 @@ function paymentMethodLabel(method: string): string {
   }
 }
 
-function saleStatusBadge(status: string): { label: string; tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral' } {
+function computeSmartCashAmounts(total: number): number[] {
+  if (!Number.isFinite(total) || total <= 0) return [];
+  const baseBills = [5000, 10000, 20000, 50000, 100000, 150000, 200000, 300000, 500000, 1000000];
+  const roundedSteps = [5000, 10000, 20000, 50000, 100000].map(
+    (step) => Math.ceil(total / step) * step,
+  );
+  const unique = Array.from(new Set([...baseBills, ...roundedSteps]))
+    .filter((amt) => amt > total)
+    .sort((a, b) => a - b);
+  return unique.slice(0, 4);
+}
+
+function saleStatusBadge(
+  status: string,
+  debtAmount = 0,
+): { label: string; tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral' } {
   switch (status.toUpperCase()) {
     case 'COMPLETED':
-      return { label: 'Lunas / Selesai', tone: 'success' };
+      return debtAmount > 0
+        ? { label: 'Kasbon', tone: 'warning' }
+        : { label: 'Lunas', tone: 'success' };
     case 'HOLD':
       return { label: 'Ditahan', tone: 'warning' };
     case 'VOID':
@@ -248,7 +266,11 @@ function buildShiftZReportHtml(shift: CashierShift, storeName: string): string {
 </html>`;
 }
 
-export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+export default function PosPage({
+  onNavigate,
+}: {
+  onNavigate?: (route: NavRoute, query?: string) => void;
+}) {
   const queryClient = useQueryClient();
   const user = useAppStore((s) => s.user);
   const storeFromApp = useAppStore((s) => s.store);
@@ -257,11 +279,18 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const setActiveShift = useAppStore((s) => s.setActiveShift);
   const addToast = useAppStore((s) => s.addToast);
   const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
-  const wsConnected = useAppStore((s) => s.wsConnected);
   const posDraft = useAppStore((s) => s.posDraft);
   const setPosDraft = useAppStore((s) => s.setPosDraft);
   const resetPosDraft = useAppStore((s) => s.resetPosDraft);
   const isOwnerOrManager = user?.role === 'OWNER' || user?.role === 'MANAGER';
+
+  const wifiStatusQuery = useQuery({
+    queryKey: ['wifi-status'],
+    queryFn: () => api.wifi.status(),
+    refetchInterval: 15_000,
+    retry: false,
+  });
+  const connectedPhoneCount = wifiStatusQuery.data?.connected_ws_clients ?? 0;
 
   const storeProfileQuery = useQuery({
     queryKey: ['store-profile'],
@@ -365,6 +394,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
   // Modal states
   const [openShiftModal, setOpenShiftModal] = useState(false);
+  const [proceedToCheckoutAfterShift, setProceedToCheckoutAfterShift] = useState(false);
   const [openingCashInput, setOpeningCashInput] = useState('200000');
   const [openingNotes, setOpeningNotes] = useState('');
   const [shiftSubmitting, setShiftSubmitting] = useState(false);
@@ -380,6 +410,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const [singleAmountInput, setSingleAmountInput] = useState('');
   const [singleRef, setSingleRef] = useState('');
   const [singleBankAccountId, setSingleBankAccountId] = useState('');
+  const [checkoutSupervisorPin, setCheckoutSupervisorPin] = useState('');
   const [copiedBankId, setCopiedBankId] = useState<string | null>(null);
   const [qrisZoomOpen, setQrisZoomOpen] = useState(false);
   const [qrisZoomAmount, setQrisZoomAmount] = useState<number | null>(null);
@@ -397,6 +428,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const [deleteHoldTarget, setDeleteHoldTarget] = useState<Sale | null>(null);
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyDateFrom, setHistoryDateFrom] = useState(() => toIsoDateInput());
+  const [historyDateTo, setHistoryDateTo] = useState(() => toIsoDateInput());
   const [selectedHistorySaleId, setSelectedHistorySaleId] = useState<string | null>(null);
   const [voidTarget, setVoidTarget] = useState<SaleDetail | null>(null);
   const [voidReason, setVoidReason] = useState('');
@@ -521,11 +554,56 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     refetchInterval: 30_000,
   });
 
-  // Fetch today sales history (when modal open)
-  const todayIso = toIsoDateInput();
+  // Topbar custom events & hash query actions (Shift & Parked Orders)
+  const triggerOpenShiftDialog = useCallback(() => {
+    const currentShift = useAppStore.getState().activeShift;
+    if (currentShift) {
+      setLastClosedShift(null);
+      setClosingCashInput('');
+      setCloseShiftModal(true);
+    } else {
+      setProceedToCheckoutAfterShift(false);
+      setOpenShiftModal(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onOpenShift = () => triggerOpenShiftDialog();
+    const onOpenHolds = () => setHeldListOpen(true);
+    window.addEventListener('sakutoko:open-shift', onOpenShift);
+    window.addEventListener('sakutoko:open-holds', onOpenHolds);
+
+    const checkHashAction = () => {
+      const qIdx = window.location.hash.indexOf('?');
+      if (qIdx === -1) return;
+      const action = new URLSearchParams(window.location.hash.slice(qIdx + 1)).get('action');
+      if (action === 'shift') {
+        triggerOpenShiftDialog();
+        window.history.replaceState(null, '', '#/pos');
+      } else if (action === 'holds') {
+        setHeldListOpen(true);
+        window.history.replaceState(null, '', '#/pos');
+      }
+    };
+    checkHashAction();
+    window.addEventListener('hashchange', checkHashAction);
+
+    return () => {
+      window.removeEventListener('sakutoko:open-shift', onOpenShift);
+      window.removeEventListener('sakutoko:open-holds', onOpenHolds);
+      window.removeEventListener('hashchange', checkHashAction);
+    };
+  }, [triggerOpenShiftDialog]);
+
+  // Fetch sales history (supports custom date range, defaults to today)
   const historyQuery = useQuery({
-    queryKey: ['today-sales', todayIso],
-    queryFn: () => api.sales.list({ date_from: todayIso, date_to: todayIso, page_size: 40 }),
+    queryKey: ['pos-sales-history', historyDateFrom, historyDateTo],
+    queryFn: () =>
+      api.sales.list({
+        date_from: historyDateFrom || undefined,
+        date_to: historyDateTo || undefined,
+        page_size: 60,
+      }),
     enabled: historyOpen,
   });
 
@@ -584,9 +662,9 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     void api.wifi.publishDisplay(snapshot).catch(() => undefined);
   }, []);
 
-  // Store QRIS image + fallback generated QR from receipt_qr_text
+  // Store QRIS image + fallback generated QR strictly from qris_text (never receipt_qr_text footer)
   const storeQrisImageUrl = resolveMediaUrl(store?.qris_image_path ?? null);
-  const fallbackQrisText = store?.receipt_qr_text?.trim() ?? '';
+  const fallbackQrisText = store?.qris_text?.trim() ?? '';
   useEffect(() => {
     if (storeQrisImageUrl || !fallbackQrisText || (!checkoutOpen && !qrisZoomOpen)) {
       setGeneratedQrisDataUrl('');
@@ -811,21 +889,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     clearCartConfirm ||
     Boolean(deleteHoldTarget);
 
-  const openCheckoutDialog = useCallback(() => {
-    if (cart.length === 0) {
-      addToast({ title: 'Keranjang masih kosong', description: 'Pilih atau scan produk terlebih dahulu.', tone: 'warning' });
-      return;
-    }
-    if (!activeShift) {
-      addToast({ title: 'Shift kasir belum dibuka', description: 'Buka shift terlebih dahulu untuk mulai menerima pembayaran.', tone: 'warning' });
-      setOpenShiftModal(true);
-      return;
-    }
+  const initAndOpenCheckoutModal = useCallback(() => {
     setSplitMode(false);
     setSingleMethod('CASH');
     setRedeemPoints(0);
     setSingleAmountInput(String(cartSummary.grandTotal));
     setSingleRef('');
+    setCheckoutSupervisorPin('');
     setSingleBankAccountId(defaultBankAccountId);
     const d = new Date();
     d.setDate(d.getDate() + 14);
@@ -839,7 +909,21 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       },
     ]);
     setCheckoutOpen(true);
-  }, [cart.length, activeShift, addToast, cartSummary.grandTotal, defaultBankAccountId]);
+  }, [cartSummary.grandTotal, defaultBankAccountId]);
+
+  const openCheckoutDialog = useCallback(() => {
+    if (cart.length === 0) {
+      addToast({ title: 'Keranjang masih kosong', description: 'Pilih atau scan produk terlebih dahulu.', tone: 'warning' });
+      return;
+    }
+    if (!activeShift) {
+      addToast({ title: 'Shift kasir belum dibuka', description: 'Buka shift terlebih dahulu, lalu pembayaran akan terbuka otomatis.', tone: 'warning' });
+      setProceedToCheckoutAfterShift(true);
+      setOpenShiftModal(true);
+      return;
+    }
+    initAndOpenCheckoutModal();
+  }, [cart.length, activeShift, addToast, initAndOpenCheckoutModal]);
 
   const handleReprintLast = useCallback(async () => {
     if (lastSaleId) {
@@ -1190,8 +1274,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             storeTagline: store?.tagline,
             store_logo_path: store?.logo_path,
             logoPath: store?.logo_path ?? null,
-            qris_text: store?.receipt_qr_text,
-            qrisText: store?.receipt_qr_text ?? null,
+            qris_text: store?.qris_text,
+            qrisText: store?.qris_text ?? null,
             qrisImagePath: store?.qris_image_path ?? null,
             bankAccounts: displayBankAccounts,
             activePayment: null,
@@ -1208,8 +1292,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         storeTagline: store?.tagline,
         store_logo_path: store?.logo_path,
         logoPath: store?.logo_path ?? null,
-        qris_text: store?.receipt_qr_text,
-        qrisText: store?.receipt_qr_text ?? null,
+        qris_text: store?.qris_text,
+        qrisText: store?.qris_text ?? null,
         qrisImagePath: store?.qris_image_path ?? null,
         bankAccounts: displayBankAccounts,
         activePayment: activeDisplayPayment,
@@ -1244,11 +1328,22 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     store?.tagline,
     store?.logo_path,
     store?.qris_image_path,
-    store?.receipt_qr_text,
+    store?.qris_text,
     user?.full_name,
     selectedCustomer?.name,
     selectedCustomer?.points,
   ]);
+
+  const hasAnyDiscount =
+    cartSummary.itemDiscountTotal > 0 || cartSummary.cartDiscountAmount > 0;
+  const needsDiscountSupervisorPin = user?.role === 'CASHIER' && hasAnyDiscount;
+  const smartCashButtons = useMemo(
+    () => computeSmartCashAmounts(loyaltyCalc.netPayable),
+    [loyaltyCalc.netPayable],
+  );
+  const isPureDebtCheckout =
+    (!splitMode && singleMethod === 'DEBT') ||
+    (checkoutCalc.hasDebt && checkoutCalc.debtAdded === checkoutCalc.paidTotal);
 
   const handleCheckoutSubmit = async () => {
     if (cart.length === 0) return;
@@ -1266,6 +1361,15 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       addToast({
         title: 'Pilih pelanggan untuk kasbon',
         description: 'Transaksi piutang/kasbon wajib terhubung ke data pelanggan.',
+        tone: 'warning',
+      });
+      return;
+    }
+    if (needsDiscountSupervisorPin && checkoutSupervisorPin.trim().length < 4) {
+      playBeep('error');
+      addToast({
+        title: 'Butuh PIN Pemilik / Manajer',
+        description: 'Kasir wajib memasukkan PIN Pemilik atau Manajer untuk transaksi dengan diskon.',
         tone: 'warning',
       });
       return;
@@ -1293,6 +1397,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         hold_sale_id: activeHoldId,
         notes: cartNotes.trim() || undefined,
         redeem_points: loyaltyCalc.appliedPoints > 0 ? loyaltyCalc.appliedPoints : undefined,
+        supervisor_pin: needsDiscountSupervisorPin ? checkoutSupervisorPin.trim() : undefined,
       });
 
       const earned = detail.sale.points_earned ?? 0;
@@ -1311,8 +1416,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         storeTagline: store?.tagline,
         store_logo_path: store?.logo_path,
         logoPath: store?.logo_path ?? null,
-        qris_text: store?.receipt_qr_text,
-        qrisText: store?.receipt_qr_text ?? null,
+        qris_text: store?.qris_text,
+        qrisText: store?.qris_text ?? null,
         qrisImagePath: store?.qris_image_path ?? null,
         bankAccounts: displayBankAccounts,
         activePayment: null,
@@ -1350,8 +1455,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               storeTagline: store?.tagline,
               store_logo_path: store?.logo_path,
               logoPath: store?.logo_path ?? null,
-              qris_text: store?.receipt_qr_text,
-              qrisText: store?.receipt_qr_text ?? null,
+              qris_text: store?.qris_text,
+              qrisText: store?.qris_text ?? null,
               qrisImagePath: store?.qris_image_path ?? null,
               bankAccounts: displayBankAccounts,
               activePayment: null,
@@ -1362,6 +1467,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       }, 12_200);
 
       setCheckoutOpen(false);
+      setCheckoutSupervisorPin('');
       setRedeemPoints(0);
       resetCart();
       detailCacheRef.current.clear();
@@ -1421,6 +1527,12 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         tone: 'success',
       });
       void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+      if (proceedToCheckoutAfterShift && cart.length > 0) {
+        setProceedToCheckoutAfterShift(false);
+        initAndOpenCheckoutModal();
+      } else {
+        setProceedToCheckoutAfterShift(false);
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Gagal membuka shift.';
       addToast({ title: 'Gagal membuka shift', description: msg, tone: 'error' });
@@ -1432,6 +1544,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const handleCloseShift = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeShift) return;
+    if (closingCashInput.trim() === '') {
+      addToast({
+        title: 'Masukkan uang fisik di laci',
+        description: 'Hitung uang tunai aktual di laci kasir terlebih dahulu.',
+        tone: 'warning',
+      });
+      return;
+    }
     const physical = parseCurrencyInput(closingCashInput);
     setShiftSubmitting(true);
     try {
@@ -1570,8 +1690,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       setVoidError('Alasan pembatalan wajib diisi.');
       return;
     }
-    if (voidPin.length < 4) {
-      setVoidError('Masukkan PIN Pemilik / Manajer (4–6 digit).');
+    if (!isOwnerOrManager && voidPin.length < 4) {
+      setVoidError('Masukkan PIN Pemilik / Manajer (4-6 digit).');
       return;
     }
     setVoiding(true);
@@ -1579,7 +1699,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     try {
       await api.sales.void(voidTarget.sale.id, {
         reason: voidReason.trim(),
-        supervisor_pin: voidPin,
+        supervisor_pin: voidPin.trim(),
       });
       setVoidTarget(null);
       setVoidReason('');
@@ -1587,7 +1707,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       detailCacheRef.current.clear();
       playBeep('success');
       addToast({ title: 'Transaksi berhasil dibatalkan', description: 'Stok telah dikembalikan otomatis.', tone: 'success' });
-      void queryClient.invalidateQueries({ queryKey: ['today-sales'] });
+      void queryClient.invalidateQueries({ queryKey: ['pos-sales-history'] });
       void queryClient.invalidateQueries({ queryKey: ['sale-detail'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
       void queryClient.invalidateQueries({ queryKey: ['products'] });
@@ -1634,8 +1754,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       setReturnError('Alasan retur wajib diisi.');
       return;
     }
-    if (returnPin.length < 4) {
-      setReturnError('Masukkan PIN Pemilik / Manajer.');
+    if (!isOwnerOrManager && returnPin.length < 4) {
+      setReturnError('Masukkan PIN Pemilik / Manajer (4-6 digit).');
       return;
     }
     setReturning(true);
@@ -1646,14 +1766,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         items: selectedItems,
         refund_method: returnMethod,
         reason: returnReason.trim(),
-        supervisor_pin: returnPin,
+        supervisor_pin: returnPin.trim(),
       });
       setReturnTarget(null);
       setReturnPin('');
       detailCacheRef.current.clear();
       playBeep('success');
       addToast({ title: 'Retur penjualan berhasil', description: 'Saldo & stok telah diperbarui.', tone: 'success' });
-      void queryClient.invalidateQueries({ queryKey: ['today-sales'] });
+      void queryClient.invalidateQueries({ queryKey: ['pos-sales-history'] });
       void queryClient.invalidateQueries({ queryKey: ['sale-detail'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
       void queryClient.invalidateQueries({ queryKey: ['products'] });
@@ -1759,7 +1879,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               type="button"
               onClick={() => {
                 setLastClosedShift(null);
-                setClosingCashInput(String(activeShift.expected_cash ?? activeShift.opening_cash));
+                setClosingCashInput('');
                 setCloseShiftModal(true);
               }}
               className="inline-flex items-center gap-2 rounded-full border border-[var(--success)]/35 bg-[var(--success-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--success)] hover:opacity-90 cursor-pointer transition-opacity"
@@ -1773,7 +1893,10 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
           ) : (
             <button
               type="button"
-              onClick={() => setOpenShiftModal(true)}
+              onClick={() => {
+                setProceedToCheckoutAfterShift(false);
+                setOpenShiftModal(true);
+              }}
               className="inline-flex items-center gap-2 rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3.5 py-1.5 text-xs font-bold text-[var(--warning)] hover:opacity-90 cursor-pointer transition-opacity"
             >
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1781,10 +1904,10 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             </button>
           )}
 
-          {wsConnected && (
+          {connectedPhoneCount > 0 && (
             <Badge tone="info" dot className="hidden md:inline-flex">
               <Smartphone className="h-3 w-3" aria-hidden="true" />
-              Scanner HP Siap
+              Scanner HP Siap ({connectedPhoneCount})
             </Badge>
           )}
           {scanFlash && (
@@ -1883,40 +2006,42 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
           {/* Search + Category Pills */}
           <div className="p-3 border-b border-[var(--border)] space-y-2.5 shrink-0">
             <search>
-              <form onSubmit={handleSearchSubmit} className="flex gap-2">
+              <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row gap-2">
                 <Input
                   ref={searchInputRef}
                   type="search"
                   name="pos-search"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Cari nama, SKU, atau scan barcode produk... (F2)"
+                  placeholder="Cari nama, SKU, atau scan barcode... (F2)"
                   autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
                   leftAddon={<Search className="h-4 w-4" aria-hidden="true" />}
-                  wrapperClassName="flex-1"
+                  wrapperClassName="w-full sm:flex-1"
                   className="min-h-11 text-sm"
                 />
-                <Select
-                  aria-label="Urutkan barang di kasir"
-                  value={posSortBy}
-                  onChange={(e) => {
-                    setPosSortBy(e.target.value);
-                    setPage(1);
-                  }}
-                  wrapperClassName="w-36 shrink-0"
-                  className="min-h-11 text-xs"
-                >
-                  <option value="newest">Terbaru</option>
-                  <option value="name">Nama A-Z</option>
-                  <option value="stock_desc">Stok Banyak</option>
-                  <option value="price_asc">Harga Murah</option>
-                </Select>
-                <Button type="submit" variant="secondary" className="min-h-11 shrink-0">
-                  Scan / Cari
-                </Button>
+                <div className="flex gap-2 sm:contents">
+                  <Select
+                    aria-label="Urutkan barang di kasir"
+                    value={posSortBy}
+                    onChange={(e) => {
+                      setPosSortBy(e.target.value);
+                      setPage(1);
+                    }}
+                    wrapperClassName="flex-1 sm:flex-none sm:w-36 shrink-0"
+                    className="min-h-11 text-xs"
+                  >
+                    <option value="newest">Terbaru</option>
+                    <option value="name">Nama A-Z</option>
+                    <option value="stock_desc">Stok Banyak</option>
+                    <option value="price_asc">Harga Murah</option>
+                  </Select>
+                  <Button type="submit" variant="secondary" className="min-h-11 shrink-0">
+                    Scan / Cari
+                  </Button>
+                </div>
               </form>
             </search>
 
@@ -2019,52 +2144,84 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                         outOfStock ? 'border-[var(--danger)]/35 opacity-80' : 'border-[var(--border)]',
                       )}
                     >
-                      <div className="relative h-24 w-full bg-[var(--surface-muted)] flex items-center justify-center overflow-hidden">
-                        {thumb ? (
+                      {thumb && (
+                        <div className="relative h-20 w-full bg-[var(--surface-muted)] flex items-center justify-center overflow-hidden">
                           <img
                             src={thumb}
                             alt={p.name}
                             loading="lazy"
                             className="h-full w-full object-cover group-hover:scale-105 transition-transform"
                           />
-                        ) : (
-                          <Package className="h-8 w-8 text-[var(--ink-subtle)]/50" aria-hidden="true" />
-                        )}
-                        {isBundle && (
-                          <span className="absolute top-1.5 left-1.5 rounded-full bg-[var(--brand)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand-ink)] shadow-xs">
-                            Paket
-                          </span>
-                        )}
-                        {!isBundle && (
-                          <span
-                            className={cn(
-                              'absolute top-1.5 right-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums shadow-xs',
-                              outOfStock
-                                ? 'bg-[var(--danger)] text-[var(--danger-ink)]'
-                                : lowStock
-                                  ? 'bg-[var(--warning)] text-[var(--warning-ink)]'
-                                  : 'bg-[var(--surface)]/92 text-[var(--ink)] border border-[var(--border)]',
-                            )}
-                          >
-                            {outOfStock ? 'Habis' : `${formatNumber(p.stock_qty)} ${p.base_unit}`}
-                          </span>
-                        )}
-                      </div>
+                          {isBundle && (
+                            <span className="absolute top-1.5 left-1.5 rounded-full bg-[var(--brand)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand-ink)] shadow-xs">
+                              Paket
+                            </span>
+                          )}
+                          {!isBundle && (
+                            <span
+                              className={cn(
+                                'absolute top-1.5 right-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums shadow-xs',
+                                outOfStock
+                                  ? 'bg-[var(--danger)] text-[var(--danger-ink)]'
+                                  : lowStock
+                                    ? 'bg-[var(--warning)] text-[var(--warning-ink)]'
+                                    : 'bg-[var(--surface)]/92 text-[var(--ink)] border border-[var(--border)]',
+                              )}
+                            >
+                              {outOfStock ? 'Habis' : `${formatNumber(p.stock_qty)} ${p.base_unit}`}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <div className="flex-1 flex flex-col p-2.5 gap-1">
-                        <p className="text-xs font-bold text-[var(--ink)] leading-snug line-clamp-2 min-h-[2.1rem]">
+                        {!thumb && (
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[10px] font-mono text-[var(--ink-subtle)] truncate">
+                              {p.sku}
+                            </span>
+                            {isBundle ? (
+                              <span className="rounded-full bg-[var(--brand)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--brand-ink)] shrink-0">
+                                Paket
+                              </span>
+                            ) : (
+                              <span
+                                className={cn(
+                                  'rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums shrink-0',
+                                  outOfStock
+                                    ? 'bg-[var(--danger-soft)] text-[var(--danger)]'
+                                    : lowStock
+                                      ? 'bg-[var(--warning-soft)] text-[var(--warning)]'
+                                      : 'bg-[var(--surface-muted)] text-[var(--ink-muted)]',
+                                )}
+                              >
+                                {outOfStock ? 'Habis' : `${formatNumber(p.stock_qty)} ${p.base_unit}`}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        <p className="text-xs font-bold text-[var(--ink)] leading-snug line-clamp-2">
                           {p.name}
                         </p>
-                        <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--ink-subtle)]">
-                          <span className="font-mono truncate">{p.sku}</span>
-                          {p.rack_location && <span className="shrink-0">Rak {p.rack_location}</span>}
-                        </div>
-                        <div className="mt-auto pt-1 flex flex-wrap items-baseline gap-x-1 gap-y-0">
-                          <span className="text-sm font-extrabold text-[var(--brand)] tabular-nums whitespace-nowrap">
-                            {formatRupiah(p.sell_price)}
-                          </span>
-                          <span className="text-[10px] font-medium text-[var(--ink-subtle)] whitespace-nowrap">
-                            /{p.base_unit}
-                          </span>
+                        {thumb && (
+                          <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--ink-subtle)]">
+                            <span className="font-mono truncate">{p.sku}</span>
+                            {p.rack_location && <span className="shrink-0">Rak {p.rack_location}</span>}
+                          </div>
+                        )}
+                        <div className="mt-auto pt-1 flex items-baseline justify-between gap-1">
+                          <div className="flex items-baseline gap-0.5 min-w-0">
+                            <span className="text-sm font-extrabold text-[var(--brand)] tabular-nums whitespace-nowrap">
+                              {formatRupiah(p.sell_price)}
+                            </span>
+                            <span className="text-[10px] font-medium text-[var(--ink-subtle)] whitespace-nowrap">
+                              /{p.base_unit}
+                            </span>
+                          </div>
+                          {!thumb && p.rack_location && (
+                            <span className="text-[10px] text-[var(--ink-subtle)] shrink-0">
+                              Rak {p.rack_location}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </button>
@@ -2203,37 +2360,41 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   ...line.units.map((u) => ({ unit_name: u.unit_name, factor: u.conversion_factor })),
                 ];
                 return (
-                  <div key={line.key} className="p-2.5 space-y-2 hover:bg-[var(--surface-muted)]/30">
+                  <div key={line.key} className="px-2.5 py-1.5 space-y-1.5 hover:bg-[var(--surface-muted)]/30">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <p className="text-xs font-bold text-[var(--ink)] leading-snug">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="text-xs font-bold text-[var(--ink)] leading-snug truncate">
                             {line.name}
                           </p>
                           {line.isBundle && (
-                            <Badge tone="brand" className="px-1.5 py-0 text-[10px]">
+                            <Badge tone="brand" className="px-1 py-0 text-[9px] shrink-0">
                               Paket
                             </Badge>
                           )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                          <span className="text-[11px] font-semibold text-[var(--ink-muted)] tabular-nums">
-                            {formatRupiah(calc.resolvedPrice)}/{line.unitName}
-                          </span>
                           {calc.tierLabel && (
-                            <Badge tone="success" className="px-1.5 py-0 text-[10px]">
-                              <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+                            <Badge tone="success" className="px-1 py-0 text-[9px] shrink-0">
                               {calc.tierLabel}
                             </Badge>
                           )}
-                          {calc.tierLabel && calc.resolvedPrice < line.unitBasePrice && (
-                            <span className="text-[10px] line-through text-[var(--ink-subtle)] tabular-nums">
-                              {formatRupiah(line.unitBasePrice)}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-medium text-[var(--ink-muted)] tabular-nums">
+                            {formatRupiah(calc.resolvedPrice)}/{line.unitName}
+                          </span>
+                          {line.discountAmount > 0 && (
+                            <span className="text-[10px] font-bold text-[var(--success)] tabular-nums">
+                              Disc -{formatRupiah(line.discountAmount)}
+                            </span>
+                          )}
+                          {line.notes && !line.showNote && (
+                            <span className="text-[10px] text-[var(--ink-subtle)] truncate max-w-[110px]">
+                              · {line.notes}
                             </span>
                           )}
                         </div>
                       </div>
-                      <div className="text-right shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
                         <p className="text-xs font-extrabold text-[var(--ink)] tabular-nums">
                           {formatRupiah(calc.lineTotal)}
                         </p>
@@ -2241,23 +2402,23 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                           type="button"
                           onClick={() => removeLine(line.key)}
                           aria-label={`Hapus ${line.name}`}
-                          className="mt-0.5 inline-flex items-center justify-center rounded p-1 text-[var(--ink-subtle)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                          className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--ink-subtle)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {/* Qty Stepper */}
+                    <div className="flex items-center gap-1.5">
+                      {/* Compact Qty Stepper */}
                       <div className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] overflow-hidden">
                         <button
                           type="button"
                           onClick={() => updateLineQty(line.key, line.qty - 1)}
                           aria-label="Kurangi jumlah"
-                          className="flex h-8 w-8 items-center justify-center text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
+                          className="flex h-7 w-7 items-center justify-center text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
                         >
-                          <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Minus className="h-3 w-3" aria-hidden="true" />
                         </button>
                         <input
                           type="number"
@@ -2269,15 +2430,15 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                             const v = parseFloat(e.target.value);
                             updateLineQty(line.key, Number.isFinite(v) ? v : 0);
                           }}
-                          className="h-8 w-13 bg-transparent text-center text-xs font-bold tabular-nums text-[var(--ink)] focus:outline-none"
+                          className="h-7 w-11 bg-transparent text-center text-xs font-bold tabular-nums text-[var(--ink)] focus:outline-none"
                         />
                         <button
                           type="button"
                           onClick={() => updateLineQty(line.key, line.qty + 1)}
                           aria-label="Tambah jumlah"
-                          className="flex h-8 w-8 items-center justify-center text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
+                          className="flex h-7 w-7 items-center justify-center text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
                         >
-                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Plus className="h-3 w-3" aria-hidden="true" />
                         </button>
                       </div>
 
@@ -2287,7 +2448,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                           aria-label={`Satuan ${line.name}`}
                           value={line.unitName}
                           onChange={(e) => changeLineUnit(line.key, e.target.value)}
-                          className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-xs font-semibold text-[var(--ink)] cursor-pointer"
+                          className="h-7 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 text-[11px] font-semibold text-[var(--ink)] cursor-pointer"
                         >
                           {unitOptions.map((u) => (
                             <option key={u.unit_name} value={u.unit_name}>
@@ -2296,47 +2457,51 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                           ))}
                         </select>
                       ) : (
-                        <span className="text-[11px] font-medium text-[var(--ink-subtle)] px-1">
+                        <span className="text-[11px] font-medium text-[var(--ink-subtle)]">
                           {line.unitName}
                         </span>
                       )}
 
-                      {/* Item discount */}
-                      <div className="ml-auto flex items-center gap-1">
-                        <Tag className="h-3 w-3 text-[var(--ink-subtle)]" aria-hidden="true" />
-                        <RupiahInput
-                          bare
-                          allowEmpty
-                          aria-label={`Diskon item ${line.name}`}
-                          placeholder="Disc Rp"
-                          value={line.discountAmount}
-                          onValueChange={(val) => updateLineDiscount(line.key, val)}
-                          className="h-8 w-24 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2 text-right text-[11px] text-[var(--ink)] placeholder:text-[var(--ink-subtle)]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => toggleLineNote(line.key)}
-                          title="Tambah catatan item"
-                          className={cn(
-                            'flex h-8 w-7 items-center justify-center rounded-lg border text-xs cursor-pointer',
-                            line.showNote || line.notes
-                              ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]'
-                              : 'border-[var(--border)] text-[var(--ink-subtle)] hover:text-[var(--ink)]',
-                          )}
-                        >
-                          <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
+                      {/* Single compact toggle for Disc Rp & Note */}
+                      <button
+                        type="button"
+                        onClick={() => toggleLineNote(line.key)}
+                        title="Atur diskon item atau catatan"
+                        className={cn(
+                          'ml-auto inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold cursor-pointer transition-colors',
+                          line.showNote || line.discountAmount > 0 || line.notes
+                            ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]'
+                            : 'border-[var(--border)] text-[var(--ink-muted)] hover:text-[var(--ink)]',
+                        )}
+                      >
+                        <Tag className="h-3 w-3" aria-hidden="true" />
+                        <span>{line.showNote ? 'Tutup' : 'Diskon / Catatan'}</span>
+                      </button>
                     </div>
 
                     {line.showNote && (
-                      <input
-                        type="text"
-                        placeholder="Catatan item (mis: potong tipis, tanpa kantong)..."
-                        value={line.notes}
-                        onChange={(e) => updateLineNote(line.key, e.target.value)}
-                        className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-[11px] text-[var(--ink)]"
-                      />
+                      <div className="grid grid-cols-12 gap-1.5 pt-0.5">
+                        <div className="col-span-5">
+                          <RupiahInput
+                            bare
+                            allowEmpty
+                            aria-label={`Diskon item ${line.name}`}
+                            placeholder="Disc Rp"
+                            value={line.discountAmount}
+                            onValueChange={(val) => updateLineDiscount(line.key, val)}
+                            className="h-7 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-right text-[11px] text-[var(--ink)] placeholder:text-[var(--ink-subtle)]"
+                          />
+                        </div>
+                        <div className="col-span-7">
+                          <input
+                            type="text"
+                            placeholder="Catatan item..."
+                            value={line.notes}
+                            onChange={(e) => updateLineNote(line.key, e.target.value)}
+                            className="h-7 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[11px] text-[var(--ink)]"
+                          />
+                        </div>
+                      </div>
                     )}
                   </div>
                 );
@@ -2396,21 +2561,23 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 </div>
               </div>
 
-              {/* Tax toggle */}
-              <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-[var(--ink-muted)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={applyTax}
-                    onChange={(e) => setApplyTax(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded"
-                  />
-                  <span>PPN / Pajak ({store?.tax_percent ?? 11}%)</span>
-                </label>
-                <span className="font-semibold tabular-nums text-[var(--ink)]">
-                  {formatRupiah(cartSummary.taxAmount)}
-                </span>
-              </div>
+              {/* Tax toggle (only shown when tax is enabled in store settings) */}
+              {(Boolean(store?.tax_enabled) || applyTax) && (
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-[var(--ink-muted)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={applyTax}
+                      onChange={(e) => setApplyTax(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded"
+                    />
+                    <span>PPN / Pajak ({store?.tax_percent ?? 11}%)</span>
+                  </label>
+                  <span className="font-semibold tabular-nums text-[var(--ink)]">
+                    {formatRupiah(cartSummary.taxAmount)}
+                  </span>
+                </div>
+              )}
 
               <div className="flex items-baseline justify-between border-t border-[var(--border)] pt-2">
                 <span className="text-sm font-extrabold text-[var(--ink)]">Total Bayar</span>
@@ -2461,10 +2628,17 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               variant="success"
               size="lg"
               loading={checkingOut}
+              disabled={
+                (checkoutCalc.hasDebt && !selectedCustomerId) ||
+                checkoutCalc.remaining > 0 ||
+                (needsDiscountSupervisorPin && checkoutSupervisorPin.trim().length < 4)
+              }
               onClick={() => void handleCheckoutSubmit()}
               leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
             >
-              Selesaikan Bayar {formatRupiah(loyaltyCalc.netPayable)}
+              {isPureDebtCheckout
+                ? `Catat Kasbon ${formatRupiah(loyaltyCalc.netPayable)}`
+                : `Selesaikan Bayar ${formatRupiah(loyaltyCalc.netPayable)}`}
             </Button>
           </>
         }
@@ -2637,7 +2811,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                     >
                       Uang Pas
                     </Button>
-                    {[10000, 20000, 50000, 100000, 200000].map((amt) => (
+                    {smartCashButtons.map((amt) => (
                       <Button
                         key={amt}
                         size="sm"
@@ -2648,14 +2822,6 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                         {formatRupiah(amt)}
                       </Button>
                     ))}
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="tabular-nums"
-                      onClick={() => setSingleAmountInput(String(parseCurrencyInput(singleAmountInput) + 50000))}
-                    >
-                      +50rb
-                    </Button>
                   </div>
                 </div>
               )}
@@ -3108,16 +3274,57 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             </div>
           )}
 
+          {/* Supervisor PIN prompt for Cashier giving any discount */}
+          {needsDiscountSupervisorPin && (
+            <div className="rounded-xl border border-[var(--warning)]/45 bg-[var(--warning-soft)]/70 p-3.5 space-y-2.5">
+              <div className="flex items-start gap-2 text-xs text-[var(--warning)]">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="font-bold">Persetujuan Diskon Diperlukan</p>
+                  <p className="text-[var(--ink-muted)] mt-0.5">
+                    Transaksi ini memiliki diskon sebesar{' '}
+                    <strong className="tabular-nums text-[var(--ink)]">
+                      {formatRupiah(cartSummary.itemDiscountTotal + cartSummary.cartDiscountAmount)}
+                    </strong>
+                    . Masukkan PIN Pemilik atau Manajer untuk melanjutkan.
+                  </p>
+                </div>
+              </div>
+              <Input
+                label="PIN Pemilik / Manajer (4-6 digit)"
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                required
+                value={checkoutSupervisorPin}
+                onChange={(e) =>
+                  setCheckoutSupervisorPin(e.target.value.replace(/\D/g, '').slice(0, 6))
+                }
+                placeholder="Masukkan PIN otorisasi..."
+                className="font-mono tracking-widest"
+              />
+            </div>
+          )}
+
           {/* Live Payment Summary & Kembalian */}
           <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3.5">
             <div>
-              <p className="text-xs text-[var(--ink-muted)]">Total Dibayar</p>
+              <p className="text-xs text-[var(--ink-muted)]">
+                {isPureDebtCheckout ? 'Total Kasbon' : 'Total Dibayar'}
+              </p>
               <p className="text-lg font-extrabold text-[var(--ink)] tabular-nums">
-                {formatRupiah(checkoutCalc.paidTotal)}
+                {formatRupiah(isPureDebtCheckout ? checkoutCalc.debtAdded : checkoutCalc.paidTotal)}
               </p>
             </div>
             <div className="text-right">
-              {checkoutCalc.remaining > 0 ? (
+              {isPureDebtCheckout ? (
+                <>
+                  <p className="text-xs font-semibold text-[var(--warning)]">Status Piutang</p>
+                  <p className="text-sm font-bold text-[var(--ink)] mt-1">
+                    {selectedCustomer ? selectedCustomer.name : 'Pilih pelanggan dulu'}
+                  </p>
+                </>
+              ) : checkoutCalc.remaining > 0 ? (
                 <>
                   <p className="text-xs font-semibold text-[var(--danger)]">Kurang Bayar</p>
                   <p className="text-xl font-black text-[var(--danger)] tabular-nums">
@@ -3235,7 +3442,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               <Button variant="secondary" onClick={() => setCloseShiftModal(false)}>
                 Batal
               </Button>
-              <Button type="submit" form="form-close-shift" variant="danger" loading={shiftSubmitting}>
+              <Button
+                type="submit"
+                form="form-close-shift"
+                variant="danger"
+                loading={shiftSubmitting}
+                disabled={closingCashInput.trim() === ''}
+              >
                 Tutup Shift Sekarang
               </Button>
             </>
@@ -3297,37 +3510,42 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             <RupiahInput
               label="Uang Fisik Aktual di Laci"
               leftAddon="Rp"
+              allowEmpty
               required
+              placeholder="Hitung lalu ketik uang di laci..."
               value={closingCashInput}
               onValueChange={(_, digits) => setClosingCashInput(digits)}
               className="text-lg font-black"
               autoFocus
             />
 
-            {(() => {
-              const expected = activeShift.expected_cash ?? activeShift.opening_cash;
-              const diff = parseCurrencyInput(closingCashInput) - expected;
-              return (
-                <div
-                  className={cn(
-                    'flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-sm font-bold',
-                    diff === 0
-                      ? 'border-[var(--success)]/40 bg-[var(--success-soft)] text-[var(--success)]'
-                      : diff > 0
-                        ? 'border-[var(--info)]/40 bg-[var(--info-soft)] text-[var(--info)]'
-                        : 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]',
-                  )}
-                >
-                  <span className="inline-flex items-center gap-1.5">
-                    <Calculator className="h-4 w-4" aria-hidden="true" />
-                    Selisih Kas
-                  </span>
-                  <span className="tabular-nums">
-                    {diff === 0 ? 'PAS (Rp 0)' : `${diff > 0 ? '+' : ''}${formatRupiah(diff)} ${diff > 0 ? '(Lebih)' : '(Kurang)'}`}
-                  </span>
-                </div>
-              );
-            })()}
+            {closingCashInput.trim() !== '' &&
+              (() => {
+                const expected = activeShift.expected_cash ?? activeShift.opening_cash;
+                const diff = parseCurrencyInput(closingCashInput) - expected;
+                return (
+                  <div
+                    className={cn(
+                      'flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-sm font-bold',
+                      diff === 0
+                        ? 'border-[var(--success)]/40 bg-[var(--success-soft)] text-[var(--success)]'
+                        : diff > 0
+                          ? 'border-[var(--info)]/40 bg-[var(--info-soft)] text-[var(--info)]'
+                          : 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]',
+                    )}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Calculator className="h-4 w-4" aria-hidden="true" />
+                      Selisih Kas
+                    </span>
+                    <span className="tabular-nums">
+                      {diff === 0
+                        ? 'PAS (Rp 0)'
+                        : `${diff > 0 ? '+' : ''}${formatRupiah(diff)} ${diff > 0 ? '(Lebih)' : '(Kurang)'}`}
+                    </span>
+                  </div>
+                );
+              })()}
 
             <Input
               label="Catatan Penutupan (opsional)"
@@ -3444,94 +3662,171 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         confirmLabel="Ya, Hapus"
       />
 
-      {/* ===== DIALOG: RIWAYAT TRANSAKSI HARI INI ===== */}
+      {/* ===== DIALOG: RIWAYAT TRANSAKSI ===== */}
       <Dialog
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
-        title="Riwayat Transaksi Hari Ini"
-        description={`Tanggal ${todayIso}: cetak ulang, batal, atau retur.`}
+        title="Riwayat Transaksi"
+        description={
+          historyDateFrom === historyDateTo
+            ? `${formatDateIndo(historyDateFrom)} · cetak ulang, batal, atau retur.`
+            : `${formatDateIndo(historyDateFrom)} s.d. ${formatDateIndo(historyDateTo)} · cetak ulang, batal, atau retur.`
+        }
         size="xl"
       >
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-7">
-            <TableContainer ariaLabel="Riwayat transaksi hari ini" maxHeightClass="max-h-[420px]">
-              <thead>
-                <tr>
-                  <th>No. Nota / Waktu</th>
-                  <th>Pelanggan</th>
-                  <th>Status</th>
-                  <th className="text-right">Total</th>
-                </tr>
-              </thead>
-              <tbody>
-                {historyQuery.isLoading ? (
-                  <tr>
-                    <td colSpan={4} className="py-8 text-center">
-                      <Spinner />
-                    </td>
-                  </tr>
-                ) : (historyQuery.data?.items ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="py-8 text-center text-sm text-[var(--ink-muted)]">
-                      Belum ada transaksi hari ini.
-                    </td>
-                  </tr>
-                ) : (
-                  (historyQuery.data?.items ?? []).map((s) => {
-                    const st = saleStatusBadge(s.status);
-                    const active = selectedHistorySaleId === s.id;
-                    return (
-                      <tr
-                        key={s.id}
-                        onClick={() => setSelectedHistorySaleId(s.id)}
-                        className={cn(
-                          'cursor-pointer transition-colors',
-                          active ? 'bg-[var(--brand-soft)]' : 'hover:bg-[var(--surface-muted)]/60',
-                        )}
-                      >
-                        <td>
-                          <p className="font-mono text-xs font-bold text-[var(--ink)]">{s.invoice_no}</p>
-                          <p className="text-[11px] text-[var(--ink-muted)]">{formatTimeIndo(s.created_at)}</p>
-                        </td>
-                        <td className="text-xs">{s.customer_name || 'Umum'}</td>
-                        <td>
-                          <Badge tone={st.tone}>{st.label}</Badge>
-                        </td>
-                        <td className="text-right font-bold tabular-nums text-xs">
-                          {formatRupiah(s.grand_total)}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </TableContainer>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-end gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-2.5">
+            <Input
+              label="Dari Tanggal"
+              type="date"
+              value={historyDateFrom}
+              onChange={(e) => {
+                setHistoryDateFrom(e.target.value);
+                setSelectedHistorySaleId(null);
+              }}
+              wrapperClassName="w-40"
+              className="min-h-9 h-9 text-xs"
+            />
+            <Input
+              label="Sampai Tanggal"
+              type="date"
+              value={historyDateTo}
+              onChange={(e) => {
+                setHistoryDateTo(e.target.value);
+                setSelectedHistorySaleId(null);
+              }}
+              wrapperClassName="w-40"
+              className="min-h-9 h-9 text-xs"
+            />
+            <div className="flex flex-wrap gap-1.5 pb-0.5">
+              {[
+                { label: 'Hari Ini', days: 0 },
+                { label: 'Kemarin', days: 1 },
+                { label: '7 Hari', days: 6 },
+              ].map((preset) => (
+                <Button
+                  key={preset.label}
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const now = new Date();
+                    if (preset.days === 1) {
+                      const y = new Date(now);
+                      y.setDate(now.getDate() - 1);
+                      const ys = toIsoDateInput(y);
+                      setHistoryDateFrom(ys);
+                      setHistoryDateTo(ys);
+                    } else {
+                      const s = new Date(now);
+                      s.setDate(now.getDate() - preset.days);
+                      setHistoryDateFrom(toIsoDateInput(s));
+                      setHistoryDateTo(toIsoDateInput(now));
+                    }
+                    setSelectedHistorySaleId(null);
+                  }}
+                >
+                  {preset.label}
+                </Button>
+              ))}
+            </div>
           </div>
 
-          <div className="lg:col-span-5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3.5 space-y-3">
-            {!selectedHistorySaleId ? (
-              <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
-                Klik salah satu transaksi di tabel untuk melihat detail, cetak struk, batal, atau retur.
-              </div>
-            ) : historyDetailQuery.isLoading ? (
-              <div className="py-12 flex justify-center">
-                <Spinner />
-              </div>
-            ) : historyDetailQuery.data ? (
-              <>
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <p className="font-mono text-sm font-extrabold text-[var(--ink)]">
-                      {historyDetailQuery.data.sale.invoice_no}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {formatDateTimeIndo(historyDetailQuery.data.sale.created_at)} · Kasir {historyDetailQuery.data.sale.user_name}
-                    </p>
-                  </div>
-                  <Badge tone={saleStatusBadge(historyDetailQuery.data.sale.status).tone}>
-                    {saleStatusBadge(historyDetailQuery.data.sale.status).label}
-                  </Badge>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7">
+              <TableContainer ariaLabel="Riwayat transaksi" maxHeightClass="max-h-[400px]">
+                <thead>
+                  <tr>
+                    <th>No. Nota / Waktu</th>
+                    <th>Pelanggan</th>
+                    <th>Status</th>
+                    <th className="text-right">Total Nominal</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {historyQuery.isLoading ? (
+                    <tr>
+                      <td colSpan={4} className="py-8 text-center">
+                        <Spinner />
+                      </td>
+                    </tr>
+                  ) : (historyQuery.data?.items ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-8 text-center text-sm text-[var(--ink-muted)]">
+                        Tidak ada transaksi pada tanggal yang dipilih.
+                      </td>
+                    </tr>
+                  ) : (
+                    (historyQuery.data?.items ?? []).map((s) => {
+                      const st = saleStatusBadge(s.status, s.debt_amount);
+                      const active = selectedHistorySaleId === s.id;
+                      return (
+                        <tr
+                          key={s.id}
+                          onClick={() => setSelectedHistorySaleId(s.id)}
+                          className={cn(
+                            'cursor-pointer transition-colors',
+                            active ? 'bg-[var(--brand-soft)]' : 'hover:bg-[var(--surface-muted)]/60',
+                          )}
+                        >
+                          <td>
+                            <p className="font-mono text-xs font-bold text-[var(--ink)]">{s.invoice_no}</p>
+                            <p className="text-[11px] text-[var(--ink-muted)] whitespace-nowrap">
+                              {historyDateFrom === historyDateTo
+                                ? formatTimeIndo(s.created_at)
+                                : formatDateTimeIndo(s.created_at)}
+                            </p>
+                          </td>
+                          <td className="text-xs max-w-[120px] truncate">{s.customer_name || 'Umum'}</td>
+                          <td>
+                            <Badge tone={st.tone}>{st.label}</Badge>
+                          </td>
+                          <td className="text-right font-bold tabular-nums text-xs whitespace-nowrap">
+                            {formatRupiah(s.grand_total)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </TableContainer>
+            </div>
+
+            <div className="lg:col-span-5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3.5 space-y-3">
+              {!selectedHistorySaleId ? (
+                <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
+                  Klik salah satu transaksi di tabel untuk melihat detail, cetak struk, batal, atau retur.
                 </div>
+              ) : historyDetailQuery.isLoading ? (
+                <div className="py-12 flex justify-center">
+                  <Spinner />
+                </div>
+              ) : historyDetailQuery.data ? (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-mono text-sm font-extrabold text-[var(--ink)]">
+                        {historyDetailQuery.data.sale.invoice_no}
+                      </p>
+                      <p className="text-xs text-[var(--ink-muted)]">
+                        {formatDateTimeIndo(historyDetailQuery.data.sale.created_at)} · Kasir {historyDetailQuery.data.sale.user_name}
+                      </p>
+                    </div>
+                    <Badge
+                      tone={
+                        saleStatusBadge(
+                          historyDetailQuery.data.sale.status,
+                          historyDetailQuery.data.sale.debt_amount,
+                        ).tone
+                      }
+                    >
+                      {
+                        saleStatusBadge(
+                          historyDetailQuery.data.sale.status,
+                          historyDetailQuery.data.sale.debt_amount,
+                        ).label
+                      }
+                    </Badge>
+                  </div>
 
                 <div className="max-h-48 overflow-y-auto divide-y divide-[var(--border)] border-y border-[var(--border)] text-xs">
                   {historyDetailQuery.data.items.map((item) => (
@@ -3632,14 +3927,19 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             ) : null}
           </div>
         </div>
+        </div>
       </Dialog>
 
-      {/* ===== DIALOG: VOID (PIN SUPERVISOR) ===== */}
+      {/* ===== DIALOG: VOID (PIN SUPERVISOR UNTUK KASIR) ===== */}
       <Dialog
         open={Boolean(voidTarget)}
         onClose={() => setVoidTarget(null)}
         title="Batalkan Transaksi"
-        description={`Nota ${voidTarget?.sale.invoice_no ?? ''}: butuh PIN Pemilik/Manajer.`}
+        description={
+          isOwnerOrManager
+            ? `Nota ${voidTarget?.sale.invoice_no ?? ''}: stok barang dan saldo kas akan dikembalikan otomatis.`
+            : `Nota ${voidTarget?.sale.invoice_no ?? ''}: butuh PIN Pemilik/Manajer.`
+        }
         size="sm"
         footer={
           <>
@@ -3659,23 +3959,36 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             value={voidReason}
             onChange={(e) => setVoidReason(e.target.value)}
             placeholder="Contoh: salah input barang / pembeli batal"
+            autoFocus
           />
-          <PinPad
-            value={voidPin}
-            onChange={setVoidPin}
-            label="PIN Pemilik / Manajer"
-            error={voidError}
-            disabled={voiding}
-          />
+          {!isOwnerOrManager ? (
+            <PinPad
+              value={voidPin}
+              onChange={setVoidPin}
+              label="PIN Pemilik / Manajer"
+              error={voidError}
+              disabled={voiding}
+            />
+          ) : (
+            voidError && (
+              <p role="alert" className="text-xs font-semibold text-[var(--danger)]">
+                {voidError}
+              </p>
+            )
+          )}
         </div>
       </Dialog>
 
-      {/* ===== DIALOG: RETUR PENJUALAN (PIN SUPERVISOR) ===== */}
+      {/* ===== DIALOG: RETUR PENJUALAN (PIN SUPERVISOR UNTUK KASIR) ===== */}
       <Dialog
         open={Boolean(returnTarget)}
         onClose={() => setReturnTarget(null)}
         title="Retur Barang Penjualan"
-        description={`Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih item retur dan PIN.`}
+        description={
+          isOwnerOrManager
+            ? `Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih item yang diretur.`
+            : `Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih item retur dan PIN.`
+        }
         size="lg"
         footer={
           <>
@@ -3690,7 +4003,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       >
         {returnTarget && (
           <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-            <div className="md:col-span-7 space-y-3">
+            <div className={isOwnerOrManager ? 'md:col-span-12 space-y-3' : 'md:col-span-7 space-y-3'}>
               <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
                 {returnTarget.items.map((item) => {
                   const maxRet = Math.max(0, Number((item.qty - item.returned_qty).toFixed(3)));
@@ -3753,16 +4066,23 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   placeholder="Contoh: rusak / kedaluwarsa / tukar"
                 />
               </div>
+              {isOwnerOrManager && returnError && (
+                <p role="alert" className="text-xs font-semibold text-[var(--danger)]">
+                  {returnError}
+                </p>
+              )}
             </div>
-            <div className="md:col-span-5 flex flex-col justify-center rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3">
-              <PinPad
-                value={returnPin}
-                onChange={setReturnPin}
-                label="PIN Pemilik / Manajer"
-                error={returnError}
-                disabled={returning}
-              />
-            </div>
+            {!isOwnerOrManager && (
+              <div className="md:col-span-5 flex flex-col justify-center rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3">
+                <PinPad
+                  value={returnPin}
+                  onChange={setReturnPin}
+                  label="PIN Pemilik / Manajer"
+                  error={returnError}
+                  disabled={returning}
+                />
+              </div>
+            )}
           </div>
         )}
       </Dialog>
@@ -3779,7 +4099,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         }
         size="lg"
         footer={
-          <div className="flex w-full flex-wrap sm:flex-nowrap items-center justify-end gap-2">
+          <div className="flex w-full flex-wrap items-center justify-end gap-2">
             {receiptSaleId && (
               <>
                 <Button
@@ -3802,14 +4122,16 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 </Button>
               </>
             )}
-            <Button
-              size="sm"
-              variant="outline"
-              title="Cetak langsung ke printer thermal USB"
-              onClick={() => void handleSendEscpos()}
-            >
-              Thermal
-            </Button>
+            {store?.printer_mode === 'escpos' && (
+              <Button
+                size="sm"
+                variant="outline"
+                title="Cetak langsung ke printer thermal USB (ESC/POS)"
+                onClick={() => void handleSendEscpos()}
+              >
+                Cetak Langsung USB
+              </Button>
+            )}
             {receiptSaleId && (
               <Button
                 size="sm"
@@ -3817,7 +4139,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 leftIcon={<FileText className="h-3.5 w-3.5" />}
                 onClick={() => void handlePrintA4(receiptSaleId)}
               >
-                A4
+                Invoice A4
               </Button>
             )}
             <Button
@@ -3827,7 +4149,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               disabled={!receiptHtml}
               onClick={() => printHtmlDocument(receiptHtml, receiptPaper)}
             >
-              Cetak {receiptPaper}
+              Cetak Struk ({receiptPaper})
             </Button>
             <Button
               size="sm"
@@ -3841,8 +4163,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                     storeTagline: store?.tagline,
                     store_logo_path: store?.logo_path,
                     logoPath: store?.logo_path ?? null,
-                    qris_text: store?.receipt_qr_text,
-                    qrisText: store?.receipt_qr_text ?? null,
+                    qris_text: store?.qris_text,
+                    qrisText: store?.qris_text ?? null,
                     qrisImagePath: store?.qris_image_path ?? null,
                     bankAccounts: displayBankAccounts,
                     activePayment: null,

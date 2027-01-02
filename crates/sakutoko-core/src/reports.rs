@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Duration, Local, NaiveDate};
 use rusqlite::params;
@@ -291,14 +291,15 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
 
         // Due debts (backed by partial indexes idx_sales_pending_debt & idx_purchases_pending_debt)
         let mut due_debts = Vec::new();
-        let mut cd_stmt = conn.prepare(
+        let mut cust_due_count = 0usize;
+        let mut tied_cust_debt: HashMap<String, i64> = HashMap::new();
+        let mut cd_all_stmt = conn.prepare(
             "SELECT COALESCE(customer_id, ''), customer_name, id, invoice_no, debt_amount, due_date
              FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN') AND debt_amount > 0
-             ORDER BY (due_date IS NULL) ASC, due_date ASC
-             LIMIT 6",
+             ORDER BY (due_date IS NULL) ASC, due_date ASC",
         )?;
-        for r in cd_stmt.query_map([], |r| {
+        for r in cd_all_stmt.query_map([], |r| {
             let due: Option<String> = r.get(5)?;
             let overdue = due.as_deref().is_some_and(|d| d < today.as_str());
             Ok(DueDebtRow {
@@ -312,17 +313,59 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
                 overdue,
             })
         })? {
-            due_debts.push(r?);
+            let row = r?;
+            if !row.party_id.is_empty() {
+                *tied_cust_debt.entry(row.party_id.clone()).or_insert(0) += row.debt_amount;
+            }
+            if cust_due_count < 6 {
+                due_debts.push(row);
+                cust_due_count += 1;
+            }
+        }
+        if cust_due_count < 6 {
+            let mut c_open_stmt = conn.prepare(
+                "SELECT id, name, total_debt FROM customers
+                 WHERE is_active = 1 AND total_debt > 0
+                 ORDER BY total_debt DESC, name ASC",
+            )?;
+            for r in c_open_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                if cust_due_count >= 6 {
+                    break;
+                }
+                let (cid, cname, total_debt) = r?;
+                let tied = tied_cust_debt.get(&cid).copied().unwrap_or(0);
+                let untied = total_debt - tied;
+                if untied > 0 {
+                    due_debts.push(DueDebtRow {
+                        party_type: "CUSTOMER".to_string(),
+                        party_id: cid,
+                        party_name: cname,
+                        doc_id: String::new(),
+                        doc_no: "Saldo Awal / Umum".to_string(),
+                        debt_amount: untied,
+                        due_date: None,
+                        overdue: false,
+                    });
+                    cust_due_count += 1;
+                }
+            }
         }
 
-        let mut sd_stmt = conn.prepare(
+        let mut sup_due_count = 0usize;
+        let mut tied_sup_debt: HashMap<String, i64> = HashMap::new();
+        let mut sd_all_stmt = conn.prepare(
             "SELECT COALESCE(supplier_id, ''), supplier_name, id, purchase_no, debt_amount, due_date
              FROM purchases
              WHERE status = 'RECEIVED' AND debt_amount > 0
-             ORDER BY (due_date IS NULL) ASC, due_date ASC
-             LIMIT 6",
+             ORDER BY (due_date IS NULL) ASC, due_date ASC",
         )?;
-        for r in sd_stmt.query_map([], |r| {
+        for r in sd_all_stmt.query_map([], |r| {
             let due: Option<String> = r.get(5)?;
             let overdue = due.as_deref().is_some_and(|d| d < today.as_str());
             Ok(DueDebtRow {
@@ -336,7 +379,48 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
                 overdue,
             })
         })? {
-            due_debts.push(r?);
+            let row = r?;
+            if !row.party_id.is_empty() {
+                *tied_sup_debt.entry(row.party_id.clone()).or_insert(0) += row.debt_amount;
+            }
+            if sup_due_count < 6 {
+                due_debts.push(row);
+                sup_due_count += 1;
+            }
+        }
+        if sup_due_count < 6 {
+            let mut s_open_stmt = conn.prepare(
+                "SELECT id, name, total_debt FROM suppliers
+                 WHERE is_active = 1 AND total_debt > 0
+                 ORDER BY total_debt DESC, name ASC",
+            )?;
+            for r in s_open_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                if sup_due_count >= 6 {
+                    break;
+                }
+                let (sid, sname, total_debt) = r?;
+                let tied = tied_sup_debt.get(&sid).copied().unwrap_or(0);
+                let untied = total_debt - tied;
+                if untied > 0 {
+                    due_debts.push(DueDebtRow {
+                        party_type: "SUPPLIER".to_string(),
+                        party_id: sid,
+                        party_name: sname,
+                        doc_id: String::new(),
+                        doc_no: "Saldo Awal / Umum".to_string(),
+                        debt_amount: untied,
+                        due_date: None,
+                        overdue: false,
+                    });
+                    sup_due_count += 1;
+                }
+            }
         }
 
         // Previous period comparison (only computes delta % when previous period has real revenue)
@@ -837,6 +921,8 @@ pub fn debt_summary_report(db: &Database) -> AppResult<DebtSummaryReport> {
         let mut customer_rows = Vec::new();
         let mut customer_debt_total = 0i64;
         let mut overdue_receivables = 0i64;
+        let mut tied_customer_debt: HashMap<String, i64> = HashMap::new();
+
         let mut c_stmt = conn.prepare(
             "SELECT COALESCE(customer_id, ''), customer_name, id, invoice_no, debt_amount, due_date
              FROM sales
@@ -859,6 +945,9 @@ pub fn debt_summary_report(db: &Database) -> AppResult<DebtSummaryReport> {
             })
         })? {
             let row = r?;
+            if !row.party_id.is_empty() {
+                *tied_customer_debt.entry(row.party_id.clone()).or_insert(0) += row.debt_amount;
+            }
             customer_debt_total += row.debt_amount;
             if row.overdue {
                 overdue_receivables += row.debt_amount;
@@ -866,9 +955,43 @@ pub fn debt_summary_report(db: &Database) -> AppResult<DebtSummaryReport> {
             customer_rows.push(row);
         }
 
+        // Rekonsiliasi saldo kasbon pelanggan yang belum terikat nota penjualan (mis. saldo awal / data contoh)
+        let mut c_bal_stmt = conn.prepare(
+            "SELECT id, name, total_debt
+             FROM customers
+             WHERE is_active = 1 AND total_debt > 0
+             ORDER BY total_debt DESC, name ASC",
+        )?;
+        for r in c_bal_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (cid, cname, total_debt) = r?;
+            let tied = tied_customer_debt.get(&cid).copied().unwrap_or(0);
+            let untied = total_debt - tied;
+            if untied > 0 {
+                customer_debt_total += untied;
+                customer_rows.push(DueDebtRow {
+                    party_type: "CUSTOMER".to_string(),
+                    party_id: cid,
+                    party_name: cname,
+                    doc_id: String::new(),
+                    doc_no: "Saldo Awal / Umum".to_string(),
+                    debt_amount: untied,
+                    due_date: None,
+                    overdue: false,
+                });
+            }
+        }
+
         let mut supplier_rows = Vec::new();
         let mut supplier_debt_total = 0i64;
         let mut overdue_payables = 0i64;
+        let mut tied_supplier_debt: HashMap<String, i64> = HashMap::new();
+
         let mut s_stmt = conn.prepare(
             "SELECT COALESCE(supplier_id, ''), supplier_name, id, purchase_no, debt_amount, due_date
              FROM purchases
@@ -891,11 +1014,46 @@ pub fn debt_summary_report(db: &Database) -> AppResult<DebtSummaryReport> {
             })
         })? {
             let row = r?;
+            if !row.party_id.is_empty() {
+                *tied_supplier_debt.entry(row.party_id.clone()).or_insert(0) += row.debt_amount;
+            }
             supplier_debt_total += row.debt_amount;
             if row.overdue {
                 overdue_payables += row.debt_amount;
             }
             supplier_rows.push(row);
+        }
+
+        // Rekonsiliasi saldo utang suplier yang belum terikat dokumen pembelian (mis. saldo awal)
+        let mut s_bal_stmt = conn.prepare(
+            "SELECT id, name, total_debt
+             FROM suppliers
+             WHERE is_active = 1 AND total_debt > 0
+             ORDER BY total_debt DESC, name ASC",
+        )?;
+        for r in s_bal_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (sid, sname, total_debt) = r?;
+            let tied = tied_supplier_debt.get(&sid).copied().unwrap_or(0);
+            let untied = total_debt - tied;
+            if untied > 0 {
+                supplier_debt_total += untied;
+                supplier_rows.push(DueDebtRow {
+                    party_type: "SUPPLIER".to_string(),
+                    party_id: sid,
+                    party_name: sname,
+                    doc_id: String::new(),
+                    doc_no: "Saldo Awal / Umum".to_string(),
+                    debt_amount: untied,
+                    due_date: None,
+                    overdue: false,
+                });
+            }
         }
 
         Ok(DebtSummaryReport {

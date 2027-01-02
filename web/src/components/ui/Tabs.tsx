@@ -83,7 +83,7 @@ export function Tabs<T extends string = string>({
             }}
             onKeyDown={(e) => handleKeyDown(e, idx)}
             className={cn(
-              'shrink-0 inline-flex items-center gap-1.5 min-h-10 px-3 text-[13px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
+              'shrink-0 inline-flex items-center justify-center gap-1.5 min-h-10 px-3 text-[13px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
               variant === 'underline'
                 ? cn(
                     'tl-tab py-2',

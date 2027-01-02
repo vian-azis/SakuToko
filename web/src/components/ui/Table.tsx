@@ -60,7 +60,7 @@ export function Pagination({ page, pageSize, total, onPageChange, className }: P
       )}
     >
       <span className="tabular-nums">
-        Menampilkan <strong className="text-[var(--ink)]">{start}</strong>–
+        Menampilkan <strong className="text-[var(--ink)]">{start}</strong> -{' '}
         <strong className="text-[var(--ink)]">{end}</strong> dari{' '}
         <strong className="text-[var(--ink)]">{total}</strong> data
       </span>

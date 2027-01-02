@@ -75,8 +75,8 @@ export default function CustomerDisplayPage() {
         storeTagline: storeFromApp?.tagline,
         store_logo_path: storeFromApp?.logo_path,
         logoPath: storeFromApp?.logo_path ?? null,
-        qris_text: storeFromApp?.receipt_qr_text,
-        qrisText: storeFromApp?.receipt_qr_text ?? null,
+        qris_text: storeFromApp?.qris_text,
+        qrisText: storeFromApp?.qris_text ?? null,
         qrisImagePath: storeFromApp?.qris_image_path ?? null,
       })
     );
@@ -195,8 +195,8 @@ export default function CustomerDisplayPage() {
   const qrisText = (
     snapshot.qrisText ??
     snapshot.qris_text ??
-    paymentInfo?.receipt_qr_text ??
-    storeFromApp?.receipt_qr_text ??
+    paymentInfo?.qris_text ??
+    storeFromApp?.qris_text ??
     ''
   ).trim();
 

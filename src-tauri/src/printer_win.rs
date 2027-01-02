@@ -14,11 +14,21 @@ mod win {
     use std::ffi::c_void;
     use std::ptr;
 
+    const PRINTER_ENUM_LOCAL: u32 = 0x0000_0002;
+    const PRINTER_ENUM_CONNECTIONS: u32 = 0x0000_0004;
+
     #[repr(C)]
     struct DocInfo1W {
         p_doc_name: *const u16,
         p_output_file: *const u16,
         p_datatype: *const u16,
+    }
+
+    #[repr(C)]
+    struct PrinterInfo4W {
+        p_printer_name: *const u16,
+        p_server_name: *const u16,
+        attributes: u32,
     }
 
     #[link(name = "kernel32")]
@@ -28,6 +38,15 @@ mod win {
 
     #[link(name = "winspool")]
     extern "system" {
+        fn EnumPrintersW(
+            flags: u32,
+            name: *const u16,
+            level: u32,
+            p_printer_enum: *mut u8,
+            cb_buf: u32,
+            pcb_needed: *mut u32,
+            pc_returned: *mut u32,
+        ) -> i32;
         fn OpenPrinterW(
             p_printer_name: *const u16,
             ph_printer: *mut *mut c_void,
@@ -74,6 +93,85 @@ mod win {
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn wide_ptr_to_string(ptr_w: *const u16) -> Option<String> {
+        if ptr_w.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        const MAX_CHARS: usize = 1024;
+        while len < MAX_CHARS && *ptr_w.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr_w, len);
+        let decoded = String::from_utf16_lossy(slice).trim().to_string();
+        if decoded.is_empty() {
+            None
+        } else {
+            Some(decoded)
+        }
+    }
+
+    pub fn list_windows_printers() -> Vec<String> {
+        let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+        let mut needed: u32 = 0;
+        let mut returned: u32 = 0;
+
+        unsafe {
+            let _ = EnumPrintersW(
+                flags,
+                ptr::null(),
+                4,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+                &mut returned,
+            );
+            if needed == 0 || needed > 16 * 1024 * 1024 {
+                return Vec::new();
+            }
+
+            // Allocate 8-byte aligned buffer so PrinterInfo4W pointers are properly aligned on x64.
+            let words = (needed as usize).div_ceil(8);
+            let mut buf = vec![0u64; words];
+            let buf_bytes = (buf.len() * 8) as u32;
+            returned = 0;
+            let ok = EnumPrintersW(
+                flags,
+                ptr::null(),
+                4,
+                buf.as_mut_ptr() as *mut u8,
+                buf_bytes,
+                &mut needed,
+                &mut returned,
+            );
+            if ok == 0 || returned == 0 {
+                return Vec::new();
+            }
+
+            let count = returned as usize;
+            let req_bytes = count.saturating_mul(std::mem::size_of::<PrinterInfo4W>());
+            if req_bytes > buf.len() * 8 {
+                return Vec::new();
+            }
+
+            let infos = buf.as_ptr() as *const PrinterInfo4W;
+            let mut names = Vec::with_capacity(count);
+            for i in 0..count {
+                let info = &*infos.add(i);
+                if let Some(name) = wide_ptr_to_string(info.p_printer_name) {
+                    if !names
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+                    {
+                        names.push(name);
+                    }
+                }
+            }
+            names.sort_by_key(|a| a.to_ascii_lowercase());
+            names
+        }
     }
 
     pub fn send_raw_escpos(
@@ -166,6 +264,16 @@ mod win {
 }
 
 #[cfg(target_os = "windows")]
+pub fn list_windows_printers() -> Vec<String> {
+    win::list_windows_printers()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_windows_printers() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "windows")]
 pub fn send_raw_escpos(
     printer_name: &str,
     doc_name: &str,
@@ -186,4 +294,17 @@ pub fn send_raw_escpos(
         printer_name: printer_name.to_string(),
         message: "Cetak raw ESC/POS langsung hanya tersedia di Windows (winspool.drv). Gunakan pratinjau cetak browser atau unduh data ESC/POS.".to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_windows_printers_runs_safely() {
+        let printers = list_windows_printers();
+        for name in &printers {
+            assert!(!name.trim().is_empty());
+        }
+    }
 }

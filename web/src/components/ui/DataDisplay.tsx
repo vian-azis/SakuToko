@@ -130,7 +130,7 @@ export function StatCard({
           {value}
         </p>
         {(sublabel || trend) && (
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--ink-muted)] leading-snug">
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--ink-muted)] leading-snug min-w-0">
             {trend && (
               <span
                 className={cn(
@@ -141,7 +141,11 @@ export function StatCard({
                 {trend.label}
               </span>
             )}
-            {sublabel && <span>{sublabel}</span>}
+            {sublabel && (
+              <span className="min-w-0 break-all" title={sublabel}>
+                {sublabel}
+              </span>
+            )}
           </div>
         )}
       </div>

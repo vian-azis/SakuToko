@@ -106,6 +106,7 @@ export function App() {
   const store = useAppStore((s) => s.store);
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
+  const clearToasts = useAppStore((s) => s.clearToasts);
   const setStore = useAppStore((s) => s.setStore);
   const setActiveShift = useAppStore((s) => s.setActiveShift);
   const clearSession = useAppStore((s) => s.clearSession);
@@ -120,12 +121,13 @@ export function App() {
   const [mobileMode, setMobileMode] = useState<boolean>(() => detectMobileMode());
   const [route, setRoute] = useState<NavRoute>(() => readHashRoute());
 
-  const navigate = useCallback((next: NavRoute) => {
+  const navigate = useCallback((next: NavRoute, query?: string) => {
     setDisplayMode(false);
     setMobileMode(false);
     setRoute(next);
     if (typeof window !== 'undefined') {
-      const targetHash = `#/${next}`;
+      const cleanQuery = query ? (query.startsWith('?') ? query : `?${query}`) : '';
+      const targetHash = `#/${next}${cleanQuery}`;
       if (window.location.hash !== targetHash) {
         window.location.hash = targetHash;
       }
@@ -376,6 +378,7 @@ export function App() {
     }
     setVerifiedToken(null);
     setSessionVerifyError(null);
+    clearToasts();
     clearSession();
     queryClient.clear();
   };

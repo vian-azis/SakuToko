@@ -1,5 +1,8 @@
 use std::fmt::Write as _;
 
+use qrcode::render::svg;
+use qrcode::QrCode;
+
 use crate::models::{
     BarcodeLabelConfig, BarcodeLabelItem, Customer, ReceiptConfig, Sale, SaleItem, SalePayment,
     StoreProfile,
@@ -623,6 +626,27 @@ fn format_rupiah_html(amount: i64) -> String {
     format!(r#"<span class="money">{raw}</span>"#)
 }
 
+fn render_qr_svg_inline(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let code = QrCode::new(trimmed.as_bytes()).ok()?;
+    let xml = code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(112, 112)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#000000"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    // Strip XML prolog so the <svg> embeds cleanly inside HTML5 documents.
+    let svg_only = xml
+        .find("<svg")
+        .map(|idx| xml[idx..].to_string())
+        .unwrap_or(xml);
+    Some(svg_only)
+}
+
 pub fn render_receipt_html(
     store: &StoreProfile,
     sale: &Sale,
@@ -632,13 +656,13 @@ pub fn render_receipt_html(
 ) -> String {
     let is_80 = config.paper_width == "80mm";
     let mm = if is_80 { "80mm" } else { "58mm" };
-    let font_px = if is_80 { "12px" } else { "11px" };
+    let font_px = if is_80 { "12px" } else { "10px" };
 
     let mut rows = String::new();
     for item in items {
         let _ = write!(
             rows,
-            r#"<div class="item"><div class="item-name">{}</div><div class="row"><span>{} {} × {}</span><span>{}</span></div>"#,
+            r#"<div class="item"><div class="item-name">{}</div><div class="row"><span class="item-qty">{} {} &times; {}</span><span class="line-total">{}</span></div>"#,
             escape_html(&item.product_name),
             format_qty_id(item.qty),
             escape_html(&item.unit_name),
@@ -765,22 +789,13 @@ pub fn render_receipt_html(
     } else {
         String::new()
     };
-    let qr_html = if config.show_qr {
-        let txt = receipt_qr_payload(store, sale, config);
-        let raw_esc = escape_html(&txt);
-        if txt.contains('|') {
-            let tokens: Vec<String> = txt
-                .split('|')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(r#"<span class="qr-tok">{}</span>"#, escape_html(s)))
-                .collect();
-            format!(
-                r#"<div class="qr-note qr-tokens" data-qr="{raw_esc}"><span class="qr-tok">QR:</span>{}</div>"#,
-                tokens.join("")
-            )
+    let qr_html = if config.show_qr && !config.qr_text.trim().is_empty() {
+        let txt = config.qr_text.trim();
+        let raw_esc = escape_html(txt);
+        if let Some(svg_markup) = render_qr_svg_inline(txt) {
+            format!(r#"<div class="qr-wrap" data-qr="{raw_esc}">{svg_markup}</div>"#)
         } else {
-            format!(r#"<div class="qr-note" data-qr="{raw_esc}">QR: {raw_esc}</div>"#)
+            String::new()
         }
     } else {
         String::new()
@@ -808,15 +823,16 @@ pub fn render_receipt_html(
   @page {{ size: {mm} auto; margin: 0; }}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; padding: 8px; background: #f1f5f9; font-family: 'Courier New', Consolas, monospace; color: #111827; font-size: {font_px}; line-height: 1.35; }}
-  .receipt {{ width: {mm}; max-width: 100%; margin: 0 auto; background: #fff; padding: 10px 8px; border: 1px dashed #cbd5e1; }}
+  .receipt {{ width: {mm}; max-width: 100%; margin: 0 auto; background: #fff; padding: 10px 6px; border: 1px dashed #cbd5e1; }}
   .center {{ text-align: center; }}
   .logo {{ max-height: 44px; max-width: 120px; object-fit: contain; margin: 0 auto 4px; display: block; }}
   .store-name {{ font-size: 1.25em; font-weight: 700; margin: 0; }}
   .muted {{ color: #475569; font-size: 0.92em; }}
   .hr {{ border-top: 1px dashed #64748b; margin: 6px 0; }}
   .hr-eq {{ border-top: 2px solid #111827; margin: 6px 0; }}
-  .row {{ display: flex; justify-content: space-between; gap: 8px; }}
-  .row span:last-child {{ text-align: right; white-space: nowrap; }}
+  .row {{ display: flex; justify-content: space-between; align-items: baseline; gap: 4px; }}
+  .row > span:last-child, .line-total {{ text-align: right; white-space: nowrap; flex-shrink: 0; }}
+  .item-qty {{ min-width: 0; }}
   .money {{ white-space: nowrap; }}
   .item {{ margin-bottom: 4px; }}
   .item-name {{ font-weight: 600; word-break: break-word; }}
@@ -825,9 +841,8 @@ pub fn render_receipt_html(
   .void {{ text-align: center; font-weight: 700; border: 1px solid #b91c1c; color: #b91c1c; padding: 2px; margin: 4px 0; }}
   .barcode-wrap {{ margin: 6px auto 2px; text-align: center; }}
   .barcode-wrap svg {{ max-width: 100%; height: 42px; }}
-  .qr-note {{ text-align: center; font-size: 0.82em; color: #334155; word-break: normal; overflow-wrap: break-word; margin: 4px 0; line-height: 1.35; }}
-  .qr-tokens {{ display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 8px; }}
-  .qr-tok {{ white-space: nowrap; }}
+  .qr-wrap {{ margin: 6px auto 4px; text-align: center; }}
+  .qr-wrap svg {{ width: 104px; height: 104px; max-width: 100%; display: block; margin: 0 auto; shape-rendering: crispEdges; }}
   @media print {{
     body {{ background: #fff; padding: 0; }}
     .receipt {{ border: none; width: {mm}; margin: 0; padding: 2mm 3mm; }}
@@ -845,7 +860,7 @@ pub fn render_receipt_html(
       {header}
     </div>
     <div class="hr-eq"></div>
-    <div class="row"><span>No. Faktur</span><span>{inv}</span></div>
+    <div class="row"><span>No. Nota</span><span>{inv}</span></div>
     <div class="row"><span>Tanggal</span><span>{date}</span></div>
     {cashier_html}
     {customer_html}
@@ -1505,7 +1520,7 @@ pub fn format_whatsapp_receipt(
         let _ = writeln!(out, "Telp/WA: {}", store.phone.trim());
     }
     let _ = writeln!(out, "------------------------");
-    let _ = writeln!(out, "No. Faktur : {}", sale.invoice_no);
+    let _ = writeln!(out, "No. Nota   : {}", sale.invoice_no);
     let _ = writeln!(
         out,
         "Tanggal    : {}",
@@ -1598,17 +1613,17 @@ pub fn format_whatsapp_receipt(
     out
 }
 
-/// Memformat pengingat kasbon yang sopan dalam Bahasa Indonesia untuk dikirim via WhatsApp.
+/// Memformat pengingat kasbon yang hangat & sehari-hari dalam Bahasa Indonesia untuk WhatsApp.
 pub fn format_whatsapp_debt_reminder(
     store: &StoreProfile,
     customer: &Customer,
     unpaid_sales: &[Sale],
 ) -> String {
     let mut out = String::with_capacity(512);
-    let _ = writeln!(out, "Assalamu'alaikum / Halo *{}*,", customer.name.trim());
+    let _ = writeln!(out, "Halo Bapak/Ibu *{}*,", customer.name.trim());
     let _ = writeln!(
         out,
-        "Dengan hormat, kami dari *{}* bermaksud mengingatkan rincian tagihan kasbon Anda yang belum lunas:",
+        "Kami dari *{}* mau menginformasikan catatan kasbon yang belum lunas:",
         store.name.trim()
     );
     let _ = writeln!(out);
@@ -1618,11 +1633,7 @@ pub fn format_whatsapp_debt_reminder(
         .filter(|s| s.debt_amount > 0)
         .map(|s| s.debt_amount)
         .sum();
-    let display_total = if total_from_sales > 0 {
-        total_from_sales
-    } else {
-        customer.total_debt.max(0)
-    };
+    let display_total = customer.total_debt.max(total_from_sales).max(0);
 
     let mut count = 0usize;
     for sale in unpaid_sales {
@@ -1643,7 +1654,7 @@ pub fn format_whatsapp_debt_reminder(
         );
         if let Some(ref due) = sale.due_date {
             if !due.trim().is_empty() {
-                let _ = write!(out, " - Jatuh tempo: {due}");
+                let _ = write!(out, " (jatuh tempo {due})");
             }
         }
         out.push('\n');
@@ -1652,24 +1663,33 @@ pub fn format_whatsapp_debt_reminder(
     if count == 0 {
         let _ = writeln!(
             out,
-            "• Total Saldo Kasbon Tercatat: *{}*",
+            "- Total catatan kasbon: *{}*",
             format_rupiah(display_total)
         );
     } else {
+        let opening_extra = (customer.total_debt - total_from_sales).max(0);
+        if opening_extra > 0 {
+            count += 1;
+            let _ = writeln!(
+                out,
+                "{count}. Saldo kasbon sebelumnya: {}",
+                format_rupiah(opening_extra)
+            );
+        }
         let _ = writeln!(out);
-        let _ = writeln!(out, "*Total Tagihan: {}*", format_rupiah(display_total));
+        let _ = writeln!(out, "*Total Kasbon: {}*", format_rupiah(display_total));
     }
 
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "Mohon kesediaannya untuk melakukan pembayaran saat waktu luang. Apabila sudah melakukan pembayaran, silakan abaikan pesan ini atau kirimkan bukti transfer kepada kami."
+        "Jika sudah sempat, pembayaran bisa dilakukan di toko atau lewat transfer. Kalau sudah dibayar, mohon abaikan pesan ini atau kirim buktinya ya."
     );
     let _ = writeln!(out);
-    let _ = writeln!(out, "Terima kasih atas kerja sama dan kepercayaannya.");
-    let _ = write!(out, "Salam hangat,\n*{}*", store.name.trim());
+    let _ = writeln!(out, "Terima kasih banyak.");
+    let _ = write!(out, "*{}*", store.name.trim());
     if !store.phone.trim().is_empty() {
-        let _ = write!(out, "\nTelp/WA: {}", store.phone.trim());
+        let _ = write!(out, "\nWA/Telp: {}", store.phone.trim());
     }
     out
 }
@@ -1693,6 +1713,7 @@ mod tests {
             npwp: "01.234.567.8-901.000".to_string(),
             logo_path: None,
             qris_image_path: None,
+            qris_text: String::new(),
             currency: "IDR".to_string(),
             tax_enabled: false,
             tax_percent: 0.0,
@@ -1901,16 +1922,27 @@ mod tests {
         let mut cfg = ReceiptConfig::from(&store);
         cfg.qr_text = String::new();
 
-        // Enriched default QR payload format
+        // Enriched default QR payload format for hardware ESC/POS
         let qr = receipt_qr_payload(&store, &sale, &cfg);
         assert_eq!(
             qr,
             "TOKO:Toko Sembako Makmur|INV:INV-20261231-0001|TGL:2026-12-31|TOT:160000"
         );
-        let html = render_receipt_html(&store, &sale, &items, &payments, &cfg);
-        assert!(html.contains(&format!(r#"data-qr="{qr}""#)));
-        assert!(html.contains(r#"<span class="qr-tok">TOT:160000</span>"#));
-        assert!(!html.contains("word-break: break-all"));
+        // When receipt_qr_text is empty, HTML receipt MUST NOT print raw "QR: TOKO:..." text
+        let html_empty_qr = render_receipt_html(&store, &sale, &items, &payments, &cfg);
+        assert!(!html_empty_qr.contains("QR: TOKO:"));
+        assert!(!html_empty_qr.contains(r#"class="qr-wrap""#));
+        assert!(html_empty_qr.contains("white-space: nowrap; flex-shrink: 0;"));
+        assert!(html_empty_qr.contains("No. Nota"));
+
+        // When show_qr && !qr_text.is_empty(), HTML receipt renders a REAL inline <svg> QR code!
+        let mut cfg_qr = cfg.clone();
+        cfg_qr.show_barcode = false;
+        cfg_qr.qr_text = "https://wa.me/628123456789".to_string();
+        let html_with_qr = render_receipt_html(&store, &sale, &items, &payments, &cfg_qr);
+        assert!(html_with_qr.contains(r#"class="qr-wrap" data-qr="https://wa.me/628123456789""#));
+        assert!(html_with_qr.contains("<svg"));
+        assert!(!html_with_qr.contains("QR: https://wa.me/"));
 
         let esc = build_escpos_receipt(&store, &sale, &items, &payments, &cfg);
         assert!(esc.windows(qr.len()).any(|w| w == qr.as_bytes()));
@@ -1930,12 +1962,13 @@ mod tests {
         // WhatsApp receipt
         let wa_receipt = format_whatsapp_receipt(&store, &sale, &items, &payments);
         assert!(wa_receipt.contains("*Toko Sembako Makmur*"));
-        assert!(wa_receipt.contains("INV-20261231-0001"));
+        assert!(wa_receipt.contains("No. Nota   : INV-20261231-0001"));
+        assert!(!wa_receipt.contains("No. Faktur"));
         assert!(wa_receipt.contains("Rp 160.000"));
         assert!(wa_receipt.contains("Beras Ramos Setra 5 Kg"));
         assert!(wa_receipt.contains("Kembalian"));
 
-        // WhatsApp debt reminder
+        // WhatsApp debt reminder (warm everyday Indonesian, no stiff official phrasing, zero em/en dashes)
         let customer = Customer {
             id: "c1".to_string(),
             code: "PLG-001".to_string(),
@@ -1957,6 +1990,9 @@ mod tests {
         assert!(reminder.contains("INV-20261231-0001"));
         assert!(reminder.contains("Rp 125.000"));
         assert!(reminder.contains("2027-01-15"));
+        assert!(!reminder.contains("Dengan hormat"));
+        assert!(!reminder.contains("Assalamu'alaikum"));
+        assert!(!reminder.contains('\u{2014}') && !reminder.contains('\u{2013}'));
     }
 
     #[test]

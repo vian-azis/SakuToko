@@ -17,7 +17,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
-pub use state::{detect_lan_ips, AppState, PairingCodeResponse, RemotePrintHook, WifiServerStatus};
+pub use state::{
+    detect_lan_ips, AppState, ListPrintersHook, PairingCodeResponse, RemotePrintHook,
+    WifiServerStatus,
+};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -104,6 +107,10 @@ impl WifiServerManager {
 
     pub fn set_remote_print_hook(&self, hook: RemotePrintHook) {
         self.state.set_remote_print_hook(hook);
+    }
+
+    pub fn set_list_printers_hook(&self, hook: ListPrintersHook) {
+        self.state.set_list_printers_hook(hook);
     }
 
     pub fn set_startup_notice(&self, notice: Option<String>) {

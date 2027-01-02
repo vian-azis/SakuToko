@@ -12,7 +12,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AuthContext, CashierShift, CheckoutRequest, CloseShiftRequest, CreateSaleReturnRequest,
     DiscountType, HoldSaleRequest, OpenShiftRequest, PagedResult, PaymentMethod, Sale, SaleDetail,
-    SaleFilter, SaleItem, SalePayment, SaleReturn, SaleReturnDetail, SaleReturnItem,
+    SaleFilter, SaleItem, SalePayment, SaleReturn, SaleReturnDetail, SaleReturnItem, UserRole,
     VoidSaleRequest,
 };
 use crate::products::load_bundle_items;
@@ -570,6 +570,24 @@ fn calc_cart_discount(after_item_disc: i64, dtype: DiscountType, value: f64) -> 
     Ok(raw.clamp(0, after_item_disc.max(0)))
 }
 
+fn authorize_supervisor_action(
+    conn: &Connection,
+    actor: &AuthContext,
+    supervisor_pin: &str,
+) -> AppResult<String> {
+    let trimmed = supervisor_pin.trim();
+    if trimmed.is_empty() {
+        if matches!(actor.role, UserRole::Owner | UserRole::Manager) {
+            return Ok(actor.full_name.clone());
+        }
+        return Err(AppError::Forbidden(
+            "PIN otorisasi Pemilik atau Manajer wajib diisi oleh Kasir.".to_string(),
+        ));
+    }
+    let approver = verify_supervisor_pin_conn(conn, trimmed)?;
+    Ok(approver.full_name)
+}
+
 // ---------------------------------------------------------------------------
 // Checkout, Hold, List, Detail, Void, Return
 // ---------------------------------------------------------------------------
@@ -649,6 +667,28 @@ pub fn checkout(
         let cart_discount_amount =
             calc_cart_discount(after_item_disc, req.cart_discount_type, req.cart_discount_value)?;
         let after_cart_disc = (after_item_disc - cart_discount_amount).max(0);
+
+        // Enforce RBAC: Cashier requires Owner/Manager supervisor PIN for any cart or line discount
+        let has_discount =
+            req.cart_discount_value > 0.0 || req.items.iter().any(|i| i.discount_amount > 0);
+        let discount_approver: Option<String> =
+            if actor.role == UserRole::Cashier && has_discount {
+                let pin = req
+                    .supervisor_pin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::Forbidden(
+                            "Kasir memerlukan PIN Pemilik atau Manajer untuk memberikan diskon."
+                                .to_string(),
+                        )
+                    })?;
+                let approver = verify_supervisor_pin_conn(tx, pin)?;
+                Some(approver.full_name)
+            } else {
+                None
+            };
 
         // Validate & apply loyalty point redemption
         let points_redeemed_req = req.redeem_points.unwrap_or(0);
@@ -1070,7 +1110,8 @@ pub fn checkout(
                 "invoice_no": invoice_no,
                 "grand_total": grand_total,
                 "debt_amount": debt_amount,
-                "items": lines.len()
+                "items": lines.len(),
+                "discount_approved_by": discount_approver
             })),
         )?;
 
@@ -1416,7 +1457,7 @@ pub fn void_sale(
 
     let now = now_iso();
     db.with_tx(|tx| {
-        let approver = verify_supervisor_pin_conn(tx, &req.supervisor_pin)?;
+        let approver_name = authorize_supervisor_action(tx, actor, &req.supervisor_pin)?;
         let detail = get_sale_detail_conn(tx, sale_id)?;
         if detail.sale.status == "VOID" {
             return Err(AppError::Conflict(
@@ -1577,7 +1618,7 @@ pub fn void_sale(
         tx.execute(
             "UPDATE sales SET status = 'VOID', void_reason = ?1, voided_by = ?2, voided_at = ?3, debt_amount = 0, updated_at = ?3
              WHERE id = ?4",
-            params![reason, approver.full_name, now, sale_id],
+            params![reason, approver_name, now, sale_id],
         )?;
 
         write_audit(
@@ -1588,12 +1629,12 @@ pub fn void_sale(
             Some(sale_id),
             &format!(
                 "Void transaksi {} (disetujui {}): {}",
-                detail.sale.invoice_no, approver.full_name, reason
+                detail.sale.invoice_no, approver_name, reason
             ),
             Some(&json!({
                 "invoice_no": detail.sale.invoice_no,
                 "grand_total": detail.sale.grand_total,
-                "approved_by": approver.full_name,
+                "approved_by": approver_name,
                 "reason": reason
             })),
         )?;
@@ -1627,7 +1668,7 @@ pub fn create_sale_return(
 
     let now = now_iso();
     db.with_tx(|tx| {
-        let approver = verify_supervisor_pin_conn(tx, &req.supervisor_pin)?;
+        let approver_name = authorize_supervisor_action(tx, actor, &req.supervisor_pin)?;
         let ret_prefix: String = tx.query_row(
             "SELECT return_prefix FROM store_profile WHERE id = 1",
             [],
@@ -1748,7 +1789,7 @@ pub fn create_sale_return(
                 detail.sale.invoice_no,
                 actor.user_id,
                 actor.full_name,
-                approver.full_name,
+                approver_name,
                 refund_method,
                 total_refund,
                 reason,
@@ -1921,7 +1962,7 @@ pub fn create_sale_return(
             Some(&return_id),
             &format!(
                 "Retur {return_no} untuk {} sebesar Rp {total_refund} (disetujui {})",
-                detail.sale.invoice_no, approver.full_name
+                detail.sale.invoice_no, approver_name
             ),
             Some(&json!({ "refund_method": refund_method, "reason": reason })),
         )?;
@@ -1934,7 +1975,7 @@ pub fn create_sale_return(
                 invoice_no: detail.sale.invoice_no,
                 user_id: actor.user_id.clone(),
                 user_name: actor.full_name.clone(),
-                approved_by: approver.full_name,
+                approved_by: approver_name,
                 refund_method,
                 total_refund,
                 reason: reason.to_string(),

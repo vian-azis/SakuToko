@@ -393,6 +393,7 @@ mod tests {
                 redeem_points: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("checkout");
@@ -441,6 +442,7 @@ mod tests {
                 redeem_points: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         );
         assert!(too_much_debt.is_err());
@@ -653,17 +655,45 @@ mod tests {
         assert!(dash.revenue_total > 0);
         assert!(dash.low_stock_count > 0);
         assert!(!dash.daily_series.is_empty());
+        assert!(
+            dash.net_profit > 0,
+            "Demo data must produce positive net_profit, got {}",
+            dash.net_profit
+        );
 
         let pl = reports::profit_loss_report(&db, &ReportFilter::default()).expect("pl");
         assert!(pl.net_sales > 0);
         assert!(pl.operating_expenses > 0);
+        assert!(
+            pl.net_profit > 0,
+            "Demo P&L must produce positive net_profit, got {}",
+            pl.net_profit
+        );
+
+        let today = db::today_ymd();
+        let dash_today = reports::dashboard_summary(
+            &db,
+            &ReportFilter {
+                date_from: Some(today.clone()),
+                date_to: Some(today),
+                ..Default::default()
+            },
+        )
+        .expect("dashboard today");
+        assert!(
+            dash_today.net_profit > 0,
+            "Demo data today must produce positive net_profit, got {}",
+            dash_today.net_profit
+        );
 
         let inv = reports::inventory_valuation_report(&db).expect("inv val");
         assert!(inv.total_cost_value > 0);
 
         let debts = reports::debt_summary_report(&db).expect("debts");
-        assert_eq!(debts.customer_debt_total, 450_000);
+        assert_eq!(debts.customer_debt_total, 1_275_000);
+        assert_eq!(debts.customer_debt_total, dash.customer_debt_total);
         assert_eq!(debts.supplier_debt_total, 700_000);
+        assert_eq!(debts.supplier_debt_total, dash.supplier_debt_total);
 
         // WiFi pairing single-use & revoke
         let exp_future = (chrono::Utc::now() + chrono::Duration::minutes(5))
@@ -928,6 +958,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("bundle checkout");
@@ -1106,6 +1137,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("sale 1");
@@ -1140,6 +1172,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("sale 2");
@@ -1509,6 +1542,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         );
         assert!(matches!(overpay_err, Err(AppError::Validation(_))));
@@ -1541,6 +1575,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("cash sale");
@@ -1621,6 +1656,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("pts capped");
@@ -1657,6 +1693,7 @@ mod tests {
                 due_date: Some("2027-01-05".to_string()),
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("d1");
@@ -1687,6 +1724,7 @@ mod tests {
                 due_date: Some("2027-01-10".to_string()),
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("d2");
@@ -1831,6 +1869,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("to_void");
@@ -2379,18 +2418,18 @@ mod tests {
                 )
                 .expect("record v1..v5");
         }
-        db::run_migrations(&v5_conn).expect("upgrade v5 -> v6");
+        db::run_migrations(&v5_conn).expect("upgrade v5 -> latest");
         let upgraded_ver: i64 = v5_conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .expect("max ver");
-        assert_eq!(upgraded_ver, 6);
+        assert_eq!(upgraded_ver, db::LATEST_SCHEMA_VERSION);
 
         // 2. Fresh DB on TempDir for bank accounts, QRIS, checkout, and backup/restore
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let db = Database::open_at_dir(tmp.path()).expect("open v6 db");
-        assert_eq!(db.schema_version().unwrap(), 6);
+        let db = Database::open_at_dir(tmp.path()).expect("open latest db");
+        assert_eq!(db.schema_version().unwrap(), db::LATEST_SCHEMA_VERSION);
 
         let ob = auth::complete_onboarding(
             &db,
@@ -2555,6 +2594,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .is_err());
@@ -2587,6 +2627,7 @@ mod tests {
                 due_date: None,
                 hold_sale_id: None,
                 notes: String::new(),
+                supervisor_pin: None,
             },
         )
         .expect("checkout with bank account");
@@ -2663,5 +2704,619 @@ mod tests {
         );
         assert_eq!(disp.bank_accounts.len(), 1);
         assert_eq!(disp.bank_accounts[0].bank_name, "BRI");
+    }
+
+    #[test]
+    fn test_kasbon_reconciliation_dashboard_and_debt_report() {
+        let (db, owner) = setup_owner_db();
+
+        // Seed opening balance customer (not tied to any sales row) + customer with tied sales debt
+        let cust_open = store::create_customer(
+            &db,
+            &owner,
+            &UpsertCustomerRequest {
+                code: Some("KB-OPEN".to_string()),
+                name: "RM Sederhana Opening".to_string(),
+                phone: "08111".to_string(),
+                address: String::new(),
+                notes: String::new(),
+                credit_limit: 2_000_000,
+                is_active: true,
+            },
+        )
+        .expect("cust open");
+        let cust_mixed = store::create_customer(
+            &db,
+            &owner,
+            &UpsertCustomerRequest {
+                code: Some("KB-MIX".to_string()),
+                name: "Warung Campuran".to_string(),
+                phone: "08222".to_string(),
+                address: String::new(),
+                notes: String::new(),
+                credit_limit: 2_000_000,
+                is_active: true,
+            },
+        )
+        .expect("cust mixed");
+
+        // Set opening balances directly (simulating migrated / seeded opening balances)
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE customers SET total_debt = 825000 WHERE id = ?1",
+                params![cust_open.id],
+            )?;
+            conn.execute(
+                "UPDATE customers SET total_debt = 200000 WHERE id = ?1",
+                params![cust_mixed.id],
+            )?;
+            Ok(())
+        })
+        .expect("set opening debts");
+
+        let prod = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("KB-P1".to_string()),
+                barcode: None,
+                name: "Beras 5kg".to_string(),
+                category_id: None,
+                base_unit: "Zak".to_string(),
+                buy_price_avg: 60_000,
+                buy_price_last: Some(60_000),
+                sell_price: 75_000,
+                stock_qty: 20.0,
+                min_stock: 2.0,
+                rack_location: String::new(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: false,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: None,
+            },
+        )
+        .expect("prod");
+
+        // Add tied sales kasbon of Rp 150.000 to cust_mixed (so cust_mixed total = 350.000)
+        sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 2.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Debt,
+                    amount: 150_000,
+                    reference: String::new(),
+                    bank_account_id: None,
+                }],
+                customer_id: Some(cust_mixed.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: Some("2027-02-01".to_string()),
+                hold_sale_id: None,
+                notes: String::new(),
+                supervisor_pin: None,
+            },
+        )
+        .expect("checkout kasbon");
+
+        let dash = reports::dashboard_summary(&db, &ReportFilter::default()).expect("dash");
+        let debt_rep = reports::debt_summary_report(&db).expect("debt report");
+        assert_eq!(dash.customer_debt_total, 825_000 + 200_000 + 150_000);
+        assert_eq!(dash.customer_debt_total, debt_rep.customer_debt_total);
+        let row_sum: i64 = debt_rep.customer_rows.iter().map(|r| r.debt_amount).sum();
+        assert_eq!(row_sum, debt_rep.customer_debt_total);
+        assert!(debt_rep
+            .customer_rows
+            .iter()
+            .any(|r| r.party_id == cust_open.id
+                && r.debt_amount == 825_000
+                && r.doc_id.is_empty()));
+
+        // Partial lump-sum payment on opening balance reconciles both views
+        inventory::create_debt_payment(
+            &db,
+            &owner,
+            &CreateDebtPaymentRequest {
+                party_type: "CUSTOMER".to_string(),
+                party_id: cust_open.id.clone(),
+                sale_id: None,
+                purchase_id: None,
+                method: "CASH".to_string(),
+                amount: 325_000,
+                notes: "Cicil saldo awal".to_string(),
+            },
+        )
+        .expect("pay opening debt");
+
+        let dash_after =
+            reports::dashboard_summary(&db, &ReportFilter::default()).expect("dash after");
+        let debt_after = reports::debt_summary_report(&db).expect("debt after");
+        assert_eq!(dash_after.customer_debt_total, 500_000 + 350_000);
+        assert_eq!(
+            dash_after.customer_debt_total,
+            debt_after.customer_debt_total
+        );
+    }
+
+    #[test]
+    fn test_cashier_discount_pin_rbac_and_owner_void_return_without_pin() {
+        // Onboard Owner WITHOUT setting a PIN
+        let db = Database::open_in_memory().expect("mem db");
+        let owner = auth::complete_onboarding(
+            &db,
+            &OnboardingRequest {
+                store_name: "Toko Tanpa PIN Awal".to_string(),
+                tagline: String::new(),
+                address: String::new(),
+                phone: String::new(),
+                owner_name: "Pak Owner".to_string(),
+                owner_username: "owner".to_string(),
+                owner_password: "password123".to_string(),
+                owner_pin: None,
+                seed_demo: false,
+            },
+        )
+        .expect("onboard")
+        .context;
+
+        // PIN validation enforces 4-6 digits consistently
+        let err_7 = auth::validate_pin("1234567").unwrap_err().to_string();
+        assert!(
+            err_7.contains("4 sampai 6 digit angka"),
+            "unexpected: {err_7}"
+        );
+
+        let manager = auth::create_user(
+            &db,
+            &owner,
+            &CreateUserRequest {
+                username: "mgr1".to_string(),
+                full_name: "Bu Manajer".to_string(),
+                role: UserRole::Manager,
+                password: "password123".to_string(),
+                pin: None,
+                phone: String::new(),
+            },
+        )
+        .expect("mgr");
+        let mgr_ctx = AuthContext {
+            user_id: manager.id.clone(),
+            username: manager.username.clone(),
+            full_name: manager.full_name.clone(),
+            role: UserRole::Manager,
+            device_id: None,
+            permissions: vec!["*".to_string()],
+        };
+
+        let cashier = auth::create_user(
+            &db,
+            &owner,
+            &CreateUserRequest {
+                username: "kasir1".to_string(),
+                full_name: "Siti Kasir".to_string(),
+                role: UserRole::Cashier,
+                password: "password123".to_string(),
+                pin: Some("1122".to_string()),
+                phone: String::new(),
+            },
+        )
+        .expect("cashier");
+        let cashier_ctx = AuthContext {
+            user_id: cashier.id.clone(),
+            username: cashier.username.clone(),
+            full_name: cashier.full_name.clone(),
+            role: UserRole::Cashier,
+            device_id: None,
+            permissions: vec!["*".to_string()],
+        };
+
+        let prod = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("RBAC-1".to_string()),
+                barcode: None,
+                name: "Minyak 1L".to_string(),
+                category_id: None,
+                base_unit: "Botol".to_string(),
+                buy_price_avg: 15_000,
+                buy_price_last: Some(15_000),
+                sell_price: 20_000,
+                stock_qty: 50.0,
+                min_stock: 5.0,
+                rack_location: String::new(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: false,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: None,
+            },
+        )
+        .expect("prod");
+
+        // Cashier WITHOUT discount succeeds without supervisor_pin
+        let normal_sale = sales::checkout(
+            &db,
+            &cashier_ctx,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 2.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 40_000,
+                    reference: String::new(),
+                    bank_account_id: None,
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+                supervisor_pin: None,
+            },
+        )
+        .expect("cashier normal sale");
+
+        // Cashier WITH cart discount and NO supervisor PIN -> Forbidden
+        let bad_cart_disc = sales::checkout(
+            &db,
+            &cashier_ctx,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 18_000,
+                    reference: String::new(),
+                    bank_account_id: None,
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 2_000.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+                supervisor_pin: None,
+            },
+        );
+        assert!(matches!(bad_cart_disc, Err(AppError::Forbidden(_))));
+
+        // Cashier WITH line discount and Cashier's own PIN -> Forbidden
+        let bad_line_disc = sales::checkout(
+            &db,
+            &cashier_ctx,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 1_000,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 19_000,
+                    reference: String::new(),
+                    bank_account_id: None,
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+                supervisor_pin: Some("1122".to_string()),
+            },
+        );
+        assert!(matches!(bad_line_disc, Err(AppError::Forbidden(_))));
+
+        // Owner WITHOUT PIN can discount freely AND return/void with empty supervisor_pin
+        let owner_disc_sale = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 2.0,
+                    unit_price: None,
+                    discount_amount: 2_000,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 35_000,
+                    reference: String::new(),
+                    bank_account_id: None,
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 3_000.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+                supervisor_pin: None,
+            },
+        )
+        .expect("owner discount free");
+        assert_eq!(owner_disc_sale.sale.grand_total, 35_000);
+
+        // Cashier trying to void/return with empty PIN -> Forbidden
+        assert!(matches!(
+            sales::void_sale(
+                &db,
+                &cashier_ctx,
+                &normal_sale.sale.id,
+                &VoidSaleRequest {
+                    reason: "Salah".to_string(),
+                    supervisor_pin: String::new(),
+                },
+            ),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            sales::create_sale_return(
+                &db,
+                &cashier_ctx,
+                &CreateSaleReturnRequest {
+                    sale_id: normal_sale.sale.id.clone(),
+                    items: vec![SaleReturnItemInput {
+                        sale_item_id: normal_sale.items[0].id.clone(),
+                        qty: 1.0,
+                        restock: true,
+                    }],
+                    refund_method: "CASH".to_string(),
+                    reason: "Rusak".to_string(),
+                    supervisor_pin: String::new(),
+                },
+            ),
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Owner & Manager (even with NO PIN configured!) can return & void with empty supervisor_pin
+        let owner_ret = sales::create_sale_return(
+            &db,
+            &owner,
+            &CreateSaleReturnRequest {
+                sale_id: normal_sale.sale.id.clone(),
+                items: vec![SaleReturnItemInput {
+                    sale_item_id: normal_sale.items[0].id.clone(),
+                    qty: 1.0,
+                    restock: true,
+                }],
+                refund_method: "CASH".to_string(),
+                reason: "Batal 1".to_string(),
+                supervisor_pin: String::new(),
+            },
+        )
+        .expect("owner return without pin");
+        assert_eq!(owner_ret.sale_return.approved_by, "Pak Owner");
+
+        let mgr_void = sales::void_sale(
+            &db,
+            &mgr_ctx,
+            &owner_disc_sale.sale.id,
+            &VoidSaleRequest {
+                reason: "Batal oleh manajer".to_string(),
+                supervisor_pin: String::new(),
+            },
+        )
+        .expect("manager void without pin");
+        assert_eq!(mgr_void.sale.status, "VOID");
+        assert_eq!(mgr_void.sale.voided_by.as_deref(), Some("Bu Manajer"));
+
+        // Once Owner sets a 6-digit PIN, Cashier discount/void WITH Owner PIN succeeds,
+        // and Owner providing a WRONG non-empty PIN is still rejected!
+        auth::update_user(
+            &db,
+            &owner,
+            &owner.user_id,
+            &UpdateUserRequest {
+                full_name: None,
+                role: None,
+                phone: None,
+                password: None,
+                pin: Some("654321".to_string()),
+                clear_pin: None,
+                is_active: None,
+            },
+        )
+        .expect("set owner pin");
+
+        let ok_cashier_disc = sales::checkout(
+            &db,
+            &cashier_ctx,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 1_000,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 17_000,
+                    reference: String::new(),
+                    bank_account_id: None,
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 2_000.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+                supervisor_pin: Some("654321".to_string()),
+            },
+        )
+        .expect("cashier discount with valid supervisor pin");
+        assert_eq!(ok_cashier_disc.sale.grand_total, 17_000);
+
+        // Wrong non-empty PIN supplied even by Owner MUST still be rejected
+        assert!(matches!(
+            sales::void_sale(
+                &db,
+                &owner,
+                &ok_cashier_disc.sale.id,
+                &VoidSaleRequest {
+                    reason: "Tes pin salah".to_string(),
+                    supervisor_pin: "000000".to_string(),
+                },
+            ),
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn test_migration_v7_qris_text_backfill_and_separation() {
+        let build_v6_conn = |initial_receipt_qr: &str| -> rusqlite::Connection {
+            let conn = rusqlite::Connection::open_in_memory().expect("open mem");
+            db::apply_pragmas(&conn, true).expect("pragmas");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                );",
+            )
+            .expect("schema_migrations");
+            let v1_to_v6: &[(i64, &str, &str)] = &[
+                (1, "001_init", include_str!("../migrations/001_init.sql")),
+                (
+                    2,
+                    "002_fts_and_indexes",
+                    include_str!("../migrations/002_fts_and_indexes.sql"),
+                ),
+                (
+                    3,
+                    "003_wifi_and_extensions",
+                    include_str!("../migrations/003_wifi_and_extensions.sql"),
+                ),
+                (
+                    4,
+                    "004_rnd_phase2",
+                    include_str!("../migrations/004_rnd_phase2.sql"),
+                ),
+                (
+                    5,
+                    "005_performance_indexes",
+                    include_str!("../migrations/005_performance_indexes.sql"),
+                ),
+                (
+                    6,
+                    "006_payment_accounts_and_qris",
+                    include_str!("../migrations/006_payment_accounts_and_qris.sql"),
+                ),
+            ];
+            for (ver, name, sql) in v1_to_v6 {
+                conn.execute_batch(sql).expect("apply v1..v6");
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",
+                    params![ver, name],
+                )
+                .expect("record v1..v6");
+            }
+            conn.execute(
+                "UPDATE store_profile SET receipt_qr_text = ?1 WHERE id = 1",
+                params![initial_receipt_qr],
+            )
+            .expect("seed receipt_qr_text");
+            conn
+        };
+
+        // 1. EMV QRIS string starting with 000201 is backfilled into qris_text
+        let qris_payload = "00020101021126580011ID.CO.QRIS.WWW0215ID10200300400506304ABCD";
+        let conn1 = build_v6_conn(qris_payload);
+        db::run_migrations(&conn1).expect("upgrade v6 -> v7");
+        let backfilled: String = conn1
+            .query_row(
+                "SELECT qris_text FROM store_profile WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read qris_text");
+        assert_eq!(backfilled, qris_payload);
+
+        // 2. Non-QRIS receipt footer text is NOT copied into qris_text
+        let conn2 = build_v6_conn("https://wa.me/628123456789");
+        db::run_migrations(&conn2).expect("upgrade v6 -> v7 non-qris");
+        let untouched: String = conn2
+            .query_row(
+                "SELECT qris_text FROM store_profile WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read qris_text");
+        assert_eq!(untouched, "");
+
+        // 3. DisplayPaymentInfo uses qris_text (never receipt_qr_text footer)
+        let (db, owner) = setup_owner_db();
+        let updated = store::update_store_profile(
+            &db,
+            &owner,
+            &UpdateStoreProfileRequest {
+                qris_text: Some(qris_payload.to_string()),
+                receipt_qr_text: Some("TOKO:FooterPromoWA".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("update store profile");
+        assert_eq!(updated.qris_text, qris_payload);
+        assert_eq!(updated.receipt_qr_text, "TOKO:FooterPromoWA");
+
+        let disp = store::get_display_payment_info(&db).expect("display payment info");
+        assert_eq!(disp.qris_text, qris_payload);
+        assert_eq!(disp.receipt_qr_text, qris_payload);
+        assert!(!disp.receipt_qr_text.contains("TOKO:"));
     }
 }

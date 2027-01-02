@@ -31,8 +31,8 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
   const [error, setError] = useState<string | null>(null);
 
   // Step 1: Store profile
-  const [storeName, setStoreName] = useState('Toko Berkah Makmur');
-  const [tagline, setTagline] = useState('Belanja Hemat, Lengkap & Ramah');
+  const [storeName, setStoreName] = useState('');
+  const [tagline, setTagline] = useState('');
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
 

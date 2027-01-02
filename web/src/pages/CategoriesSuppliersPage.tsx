@@ -121,10 +121,24 @@ function buildKwitansiHtml(
 </html>`;
 }
 
+function readCategoriesHashParams(): { tab: RelTab; filterDebt: boolean } {
+  if (typeof window === 'undefined') return { tab: 'customers', filterDebt: false };
+  const qIdx = window.location.hash.indexOf('?');
+  if (qIdx === -1) return { tab: 'customers', filterDebt: false };
+  const params = new URLSearchParams(window.location.hash.slice(qIdx + 1));
+  const rawTab = params.get('tab');
+  const tab: RelTab =
+    rawTab === 'categories' || rawTab === 'suppliers' || rawTab === 'customers'
+      ? rawTab
+      : 'customers';
+  const filterDebt = params.get('filter') === 'debt';
+  return { tab, filterDebt };
+}
+
 export default function CategoriesSuppliersPage({
   onNavigate,
 }: {
-  onNavigate?: (route: NavRoute) => void;
+  onNavigate?: (route: NavRoute, query?: string) => void;
 }) {
   const queryClient = useQueryClient();
   const user = useAppStore((s) => s.user);
@@ -132,7 +146,8 @@ export default function CategoriesSuppliersPage({
   const addToast = useAppStore((s) => s.addToast);
   const canManage = user?.role !== 'CASHIER';
 
-  const [tab, setTab] = useState<RelTab>('categories');
+  const initialHash = useMemo(() => readCategoriesHashParams(), []);
+  const [tab, setTab] = useState<RelTab>(initialHash.tab);
 
   // Category state
   const [catSearch, setCatSearch] = useState('');
@@ -148,6 +163,9 @@ export default function CategoriesSuppliersPage({
   // Supplier state
   const [supSearch, setSupSearch] = useState('');
   const [debouncedSupSearch, setDebouncedSupSearch] = useState('');
+  const [supDebtOnly, setSupDebtOnly] = useState(
+    initialHash.tab === 'suppliers' && initialHash.filterDebt,
+  );
   const [supIncludeInactive, setSupIncludeInactive] = useState(false);
   const [supModalOpen, setSupModalOpen] = useState(false);
   const [editingSup, setEditingSup] = useState<Supplier | null>(null);
@@ -165,7 +183,23 @@ export default function CategoriesSuppliersPage({
   // Customer state
   const [custSearch, setCustSearch] = useState('');
   const [debouncedCustSearch, setDebouncedCustSearch] = useState('');
-  const [custDebtOnly, setCustDebtOnly] = useState(false);
+  const [custDebtOnly, setCustDebtOnly] = useState(
+    initialHash.tab === 'customers' && initialHash.filterDebt,
+  );
+
+  // Sync deep-link hash params (?tab=...&filter=debt) when navigating within app
+  useEffect(() => {
+    const syncFromHash = () => {
+      const { tab: nextTab, filterDebt } = readCategoriesHashParams();
+      setTab(nextTab);
+      if (filterDebt) {
+        if (nextTab === 'customers') setCustDebtOnly(true);
+        if (nextTab === 'suppliers') setSupDebtOnly(true);
+      }
+    };
+    window.addEventListener('hashchange', syncFromHash);
+    return () => window.removeEventListener('hashchange', syncFromHash);
+  }, []);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSupSearch(supSearch.trim()), 220);
@@ -298,6 +332,11 @@ export default function CategoriesSuppliersPage({
     const withDebt = list.filter((s) => s.total_debt > 0).length;
     return { count: list.length, totalPayable, withDebt };
   }, [suppliersQuery.data]);
+
+  const filteredSuppliers = useMemo(() => {
+    const list = suppliersQuery.data ?? [];
+    return supDebtOnly ? list.filter((s) => s.total_debt > 0) : list;
+  }, [suppliersQuery.data, supDebtOnly]);
 
   const filteredCustomers = useMemo(() => {
     const list = customersQuery.data ?? [];
@@ -564,7 +603,7 @@ export default function CategoriesSuppliersPage({
           </p>
         </div>
         {onNavigate && (
-          <Button variant="outline" size="sm" onClick={() => onNavigate('reports')}>
+          <Button variant="outline" size="sm" onClick={() => onNavigate('reports', 'tab=debts')}>
             Lihat Laporan Hutang/Piutang
           </Button>
         )}
@@ -577,10 +616,10 @@ export default function CategoriesSuppliersPage({
         onChange={setTab}
         tabs={[
           {
-            id: 'categories',
-            label: 'Kategori Produk',
-            icon: <FolderTree className="h-4 w-4" />,
-            badge: categoriesQuery.data?.length,
+            id: 'customers',
+            label: 'Pelanggan & Kasbon',
+            icon: <Users className="h-4 w-4" />,
+            badge: customersQuery.data?.length,
           },
           {
             id: 'suppliers',
@@ -589,10 +628,10 @@ export default function CategoriesSuppliersPage({
             badge: suppliersQuery.data?.length,
           },
           {
-            id: 'customers',
-            label: 'Pelanggan & Kasbon',
-            icon: <Users className="h-4 w-4" />,
-            badge: customersQuery.data?.length,
+            id: 'categories',
+            label: 'Kategori Produk',
+            icon: <FolderTree className="h-4 w-4" />,
+            badge: categoriesQuery.data?.length,
           },
         ]}
       />
@@ -743,6 +782,18 @@ export default function CategoriesSuppliersPage({
                 leftAddon={<Search className="h-4 w-4" />}
                 wrapperClassName="w-full sm:w-80"
               />
+              <button
+                type="button"
+                onClick={() => setSupDebtOnly((v) => !v)}
+                className={cn(
+                  'rounded-full border px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors',
+                  supDebtOnly
+                    ? 'border-[var(--warning)] bg-[var(--warning-soft)] text-[var(--warning)]'
+                    : 'border-[var(--border)] bg-[var(--surface-muted)] text-[var(--ink-muted)]',
+                )}
+              >
+                Punya Hutang Saja
+              </button>
               <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--ink-muted)] cursor-pointer">
                 <input
                   type="checkbox"
@@ -778,12 +829,16 @@ export default function CategoriesSuppliersPage({
                   <Skeleton key={i} className="h-12" />
                 ))}
               </div>
-            ) : (suppliersQuery.data ?? []).length === 0 ? (
+            ) : filteredSuppliers.length === 0 ? (
               <div className="p-6">
                 <EmptyState
                   icon={<Truck className="h-6 w-6" />}
-                  title="Belum ada data suplier"
-                  description="Tambahkan distributor langganan untuk mempermudah pembelian restock & pencatatan tempo."
+                  title={supDebtOnly ? 'Tidak ada suplier dengan sisa hutang' : 'Belum ada data suplier'}
+                  description={
+                    supDebtOnly
+                      ? 'Semua hutang dagang ke suplier sudah lunas.'
+                      : 'Tambahkan distributor langganan untuk mempermudah pembelian restock & pencatatan tempo.'
+                  }
                 />
               </div>
             ) : (
@@ -799,7 +854,7 @@ export default function CategoriesSuppliersPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {(suppliersQuery.data ?? []).map((s) => (
+                  {filteredSuppliers.map((s) => (
                     <tr key={s.id} className={!s.is_active ? 'opacity-65' : undefined}>
                       <td>
                         <p className="font-bold text-sm text-[var(--ink)]">{s.name}</p>
@@ -1182,8 +1237,8 @@ export default function CategoriesSuppliersPage({
         title="Hapus kategori?"
         description={
           deleteCatTarget && deleteCatTarget.product_count > 0
-            ? `Kategori "${deleteCatTarget.name}" masih dipakai oleh ${deleteCatTarget.product_count} produk. Produk akan menjadi tanpa kategori atau penghapusan dapat ditolak oleh sistem.`
-            : `Kategori "${deleteCatTarget?.name}" akan dihapus.`
+            ? `Kategori "${deleteCatTarget.name}" masih dipakai oleh ${deleteCatTarget.product_count} produk. Produk-produk tersebut tetap tersimpan dan berubah menjadi Tanpa Kategori.`
+            : `Kategori "${deleteCatTarget?.name}" akan dihapus permanen.`
         }
         confirmLabel="Ya, Hapus"
       />

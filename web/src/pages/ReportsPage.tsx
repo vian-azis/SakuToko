@@ -21,10 +21,12 @@ import {
   Printer,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Search,
   ShoppingBag,
   TrendingUp,
   Users,
+  XCircle,
 } from 'lucide-react';
 import { api, ApiError, downloadBlob, printHtmlDocument } from '../lib/api';
 import {
@@ -59,6 +61,8 @@ import {
   EmptyState,
   Input,
   Pagination,
+  PinPad,
+  Select,
   Skeleton,
   StatCard,
   TableContainer,
@@ -115,13 +119,58 @@ const TAB_TITLES: Record<ReportTab, string> = {
   debts: 'Laporan Hutang & Piutang',
 };
 
-export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+function readReportHashTab(isCashier: boolean): ReportTab {
+  if (typeof window !== 'undefined') {
+    const qIdx = window.location.hash.indexOf('?');
+    if (qIdx !== -1) {
+      const t = new URLSearchParams(window.location.hash.slice(qIdx + 1)).get('tab');
+      if (
+        t === 'sales' ||
+        t === 'purchases' ||
+        t === 'inventory' ||
+        t === 'shifts' ||
+        t === 'debts' ||
+        (t === 'profit_loss' && !isCashier)
+      ) {
+        return t;
+      }
+    }
+  }
+  return isCashier ? 'sales' : 'profit_loss';
+}
+
+export default function ReportsPage({
+  onNavigate,
+}: {
+  onNavigate?: (route: NavRoute, query?: string) => void;
+}) {
   const user = useAppStore((s) => s.user);
   const store = useAppStore((s) => s.store);
   const addToast = useAppStore((s) => s.addToast);
   const isCashier = user?.role === 'CASHIER';
+  const isOwnerOrManager = user?.role === 'OWNER' || user?.role === 'MANAGER';
 
-  const [tab, setTab] = useState<ReportTab>(isCashier ? 'sales' : 'profit_loss');
+  const [tab, setTab] = useState<ReportTab>(() => readReportHashTab(isCashier));
+
+  useEffect(() => {
+    const onHash = () => {
+      const qIdx = window.location.hash.indexOf('?');
+      if (qIdx === -1) return;
+      const t = new URLSearchParams(window.location.hash.slice(qIdx + 1)).get('tab');
+      if (
+        t === 'sales' ||
+        t === 'purchases' ||
+        t === 'inventory' ||
+        t === 'shifts' ||
+        t === 'debts' ||
+        (t === 'profit_loss' && !isCashier)
+      ) {
+        setTab(t);
+      }
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, [isCashier]);
   const [preset, setPreset] = useState<DatePreset>('month');
   const initialRange = useMemo(() => getPresetRange('month'), []);
   const [dateFrom, setDateFrom] = useState(initialRange.from);
@@ -153,10 +202,25 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
   const [shiftPage, setShiftPage] = useState(1);
   const [debts, setDebts] = useState<DebtSummaryReport | null>(null);
 
-  // Detail Modals
+  // Detail Modals + Void/Return inside Sale Detail
   const [saleDetail, setSaleDetail] = useState<SaleDetail | null>(null);
   const [purchaseDetail, setPurchaseDetail] = useState<PurchaseDetail | null>(null);
   const [loadingDetailId, setLoadingDetailId] = useState<string | null>(null);
+
+  const [voidTarget, setVoidTarget] = useState<SaleDetail | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voidPin, setVoidPin] = useState('');
+  const [voidError, setVoidError] = useState('');
+  const [voiding, setVoiding] = useState(false);
+
+  const [returnTarget, setReturnTarget] = useState<SaleDetail | null>(null);
+  const [returnQtys, setReturnQtys] = useState<Record<string, number>>({});
+  const [returnRestock, setReturnRestock] = useState<Record<string, boolean>>({});
+  const [returnMethod, setReturnMethod] = useState<'CASH' | 'TRANSFER' | 'DEBT_REDUCE'>('CASH');
+  const [returnReason, setReturnReason] = useState('');
+  const [returnPin, setReturnPin] = useState('');
+  const [returnError, setReturnError] = useState('');
+  const [returning, setReturning] = useState(false);
 
   const applyPreset = (p: DatePreset) => {
     setPreset(p);
@@ -362,10 +426,113 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
     return <Badge tone="info">{diff} hari lagi</Badge>;
   };
 
-  const saleStatusBadge = (status: string) => {
+  const handleVoidSaleSubmit = async () => {
+    if (!voidTarget) return;
+    if (!voidReason.trim()) {
+      setVoidError('Alasan pembatalan wajib diisi.');
+      return;
+    }
+    if (!isOwnerOrManager && voidPin.length < 4) {
+      setVoidError('Masukkan PIN Pemilik / Manajer (4-6 digit).');
+      return;
+    }
+    setVoiding(true);
+    setVoidError('');
+    try {
+      const updated = await api.sales.void(voidTarget.sale.id, {
+        reason: voidReason.trim(),
+        supervisor_pin: voidPin.trim(),
+      });
+      setVoidTarget(null);
+      setSaleDetail(updated);
+      setVoidReason('');
+      setVoidPin('');
+      addToast({
+        title: 'Transaksi dibatalkan',
+        description: 'Stok barang dan saldo kas telah disesuaikan otomatis.',
+        tone: 'success',
+      });
+      void loadTabData();
+    } catch (err) {
+      setVoidError(err instanceof ApiError ? err.message : 'Gagal membatalkan transaksi.');
+    } finally {
+      setVoiding(false);
+    }
+  };
+
+  const openReturnFromDetail = (detail: SaleDetail) => {
+    const qtyMap: Record<string, number> = {};
+    const restockMap: Record<string, boolean> = {};
+    for (const item of detail.items) {
+      qtyMap[item.id] = 0;
+      restockMap[item.id] = true;
+    }
+    setReturnQtys(qtyMap);
+    setReturnRestock(restockMap);
+    setReturnMethod(detail.sale.debt_amount > 0 ? 'DEBT_REDUCE' : 'CASH');
+    setReturnReason('');
+    setReturnPin('');
+    setReturnError('');
+    setReturnTarget(detail);
+  };
+
+  const handleReturnSaleSubmit = async () => {
+    if (!returnTarget) return;
+    const selectedItems = returnTarget.items
+      .filter((item) => (returnQtys[item.id] ?? 0) > 0)
+      .map((item) => ({
+        sale_item_id: item.id,
+        qty: returnQtys[item.id] ?? 0,
+        restock: returnRestock[item.id] ?? true,
+      }));
+    if (selectedItems.length === 0) {
+      setReturnError('Pilih minimal 1 barang dengan jumlah retur > 0.');
+      return;
+    }
+    if (!returnReason.trim()) {
+      setReturnError('Alasan retur wajib diisi.');
+      return;
+    }
+    if (!isOwnerOrManager && returnPin.length < 4) {
+      setReturnError('Masukkan PIN Pemilik / Manajer (4-6 digit).');
+      return;
+    }
+    setReturning(true);
+    setReturnError('');
+    try {
+      await api.sales.createReturn({
+        sale_id: returnTarget.sale.id,
+        items: selectedItems,
+        refund_method: returnMethod,
+        reason: returnReason.trim(),
+        supervisor_pin: returnPin.trim(),
+      });
+      const saleId = returnTarget.sale.id;
+      setReturnTarget(null);
+      setReturnPin('');
+      addToast({
+        title: 'Retur penjualan berhasil',
+        description: 'Saldo dan stok telah diperbarui.',
+        tone: 'success',
+      });
+      void loadTabData();
+      const refreshed = await api.sales.get(saleId).catch(() => null);
+      if (refreshed) setSaleDetail(refreshed);
+    } catch (err) {
+      setReturnError(err instanceof ApiError ? err.message : 'Gagal memproses retur.');
+    } finally {
+      setReturning(false);
+    }
+  };
+
+  const saleStatusBadge = (status: string, debtAmount = 0) => {
     switch (status) {
       case 'COMPLETED':
-        return <Badge tone="success">Selesai</Badge>;
+        return debtAmount > 0 ? (
+          <Badge tone="warning">Kasbon</Badge>
+        ) : (
+          <Badge tone="success">Lunas</Badge>
+        );
       case 'VOID':
         return <Badge tone="danger">Dibatalkan</Badge>;
       case 'RETURNED':
@@ -575,7 +742,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
               <Card className="xl:col-span-2">
                 <CardHeader
                   title="Rincian Laba Rugi"
-                  subtitle={`${formatDateIndo(profitLoss.period_from)} – ${formatDateIndo(profitLoss.period_to)}`}
+                  subtitle={`${formatDateIndo(profitLoss.period_from)} - ${formatDateIndo(profitLoss.period_to)}`}
                 />
                 <dl className="divide-y divide-[var(--border)] text-sm">
                   <div className="flex items-center justify-between py-2.5">
@@ -833,7 +1000,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                       </td>
                       <td>{sale.customer_name || 'Umum'}</td>
                       <td className="text-xs text-[var(--ink-muted)]">{sale.user_name}</td>
-                      <td>{saleStatusBadge(sale.status)}</td>
+                      <td>{saleStatusBadge(sale.status, sale.debt_amount)}</td>
                       <td className="text-right font-semibold tabular-nums">{formatRupiah(sale.grand_total)}</td>
                       <td className="text-right tabular-nums text-[var(--warning)]">
                         {sale.debt_amount > 0 ? formatRupiah(sale.debt_amount) : '-'}
@@ -966,7 +1133,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
               <StatCard label="Potensi Laba Kotor" value={formatRupiah(inventory.potential_profit)} tone="success" />
             )}
             <StatCard label="Stok Menipis" value={formatNumber(inventory.low_stock_count)} tone={inventory.low_stock_count > 0 ? 'warning' : 'neutral'} />
-            <StatCard label="Stok Habis (0)" value={formatNumber(inventory.out_of_stock_count)} tone={inventory.out_of_stock_count > 0 ? 'danger' : 'neutral'} />
+            <StatCard label="Stok Habis" value={formatNumber(inventory.out_of_stock_count)} tone={inventory.out_of_stock_count > 0 ? 'danger' : 'neutral'} />
           </div>
 
           <Card>
@@ -1138,7 +1305,11 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                 subtitle={`${debts.customer_rows.length} nota belum lunas`}
                 action={
                   onNavigate && (
-                    <Button variant="outline" size="sm" onClick={() => onNavigate('categories')}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => onNavigate('categories', 'tab=customers&filter=debt')}
+                    >
                       Terima Cicilan
                     </Button>
                   )
@@ -1185,7 +1356,11 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                 subtitle={`${debts.supplier_rows.length} faktur belum lunas`}
                 action={
                   onNavigate && (
-                    <Button variant="outline" size="sm" onClick={() => onNavigate('categories')}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => onNavigate('categories', 'tab=suppliers&filter=debt')}
+                    >
                       Bayar Hutang
                     </Button>
                   )
@@ -1238,17 +1413,46 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
         size="lg"
         footer={
           saleDetail && (
-            <>
-              <Button variant="outline" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '58mm')}>
-                Struk 58mm
-              </Button>
-              <Button variant="outline" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '80mm')}>
-                Struk 80mm
-              </Button>
-              <Button variant="primary" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, 'a4')}>
-                Invoice A4
-              </Button>
-            </>
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {saleDetail.sale.status !== 'VOID' && saleDetail.sale.status !== 'RETURNED' && (
+                  <>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => openReturnFromDetail(saleDetail)}
+                    >
+                      Retur
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      leftIcon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => {
+                        setVoidReason('');
+                        setVoidPin('');
+                        setVoidError('');
+                        setVoidTarget(saleDetail);
+                      }}
+                    >
+                      Batalkan
+                    </Button>
+                  </>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '58mm')}>
+                  Struk 58mm
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '80mm')}>
+                  Struk 80mm
+                </Button>
+                <Button variant="primary" size="sm" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, 'a4')}>
+                  Invoice A4
+                </Button>
+              </div>
+            </div>
           )
         }
       >
@@ -1256,7 +1460,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <span>Pelanggan: <strong>{saleDetail.sale.customer_name || 'Umum'}</strong></span>
-              {saleStatusBadge(saleDetail.sale.status)}
+              {saleStatusBadge(saleDetail.sale.status, saleDetail.sale.debt_amount)}
             </div>
             <TableContainer caption="Item dalam nota">
               <thead>
@@ -1319,6 +1523,154 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                 <div className="flex justify-between"><span>Kembalian</span><span className="tabular-nums">{formatRupiah(saleDetail.sale.change_amount)}</span></div>
               </div>
             </div>
+          </div>
+        )}
+      </Dialog>
+
+      {/* Void Sale Dialog */}
+      <Dialog
+        open={Boolean(voidTarget)}
+        onClose={() => setVoidTarget(null)}
+        title="Batalkan Transaksi"
+        description={`Nota ${voidTarget?.sale.invoice_no ?? ''}: stok barang dan kas akan dikembalikan otomatis.`}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setVoidTarget(null)} disabled={voiding}>
+              Batal
+            </Button>
+            <Button variant="danger" loading={voiding} onClick={() => void handleVoidSaleSubmit()}>
+              Konfirmasi Batal
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Input
+            label="Alasan Pembatalan"
+            required
+            value={voidReason}
+            onChange={(e) => setVoidReason(e.target.value)}
+            placeholder="Contoh: salah input barang / pembeli batal"
+            autoFocus
+          />
+          {!isOwnerOrManager && (
+            <PinPad
+              value={voidPin}
+              onChange={setVoidPin}
+              label="PIN Pemilik / Manajer"
+              error={voidError}
+              disabled={voiding}
+            />
+          )}
+          {isOwnerOrManager && voidError && (
+            <p role="alert" className="text-xs font-semibold text-[var(--danger)]">
+              {voidError}
+            </p>
+          )}
+        </div>
+      </Dialog>
+
+      {/* Return Sale Dialog */}
+      <Dialog
+        open={Boolean(returnTarget)}
+        onClose={() => setReturnTarget(null)}
+        title="Retur Barang Penjualan"
+        description={`Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih barang dan jumlah yang diretur.`}
+        size="lg"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setReturnTarget(null)} disabled={returning}>
+              Batal
+            </Button>
+            <Button variant="primary" loading={returning} onClick={() => void handleReturnSaleSubmit()}>
+              Proses Retur
+            </Button>
+          </>
+        }
+      >
+        {returnTarget && (
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+            <div className={isOwnerOrManager ? 'md:col-span-12 space-y-3' : 'md:col-span-7 space-y-3'}>
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                {returnTarget.items.map((item) => {
+                  const maxRet = Math.max(0, Number((item.qty - item.returned_qty).toFixed(3)));
+                  return (
+                    <div key={item.id} className="rounded-xl border border-[var(--border)] p-2.5 space-y-2 text-xs">
+                      <div className="flex justify-between gap-2">
+                        <span className="font-bold text-[var(--ink)]">{item.product_name}</span>
+                        <span className="text-[var(--ink-muted)] tabular-nums">
+                          Bisa retur: {formatNumber(maxRet)} {item.unit_name}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[var(--ink-muted)]">Qty retur:</span>
+                          <input
+                            type="number"
+                            min="0"
+                            max={maxRet}
+                            step="any"
+                            disabled={maxRet <= 0}
+                            value={returnQtys[item.id] ?? 0}
+                            onChange={(e) => {
+                              const v = Math.min(maxRet, Math.max(0, parseFloat(e.target.value) || 0));
+                              setReturnQtys((prev) => ({ ...prev, [item.id]: v }));
+                            }}
+                            className="h-8 w-20 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-center font-bold tabular-nums"
+                          />
+                        </div>
+                        <label className="inline-flex items-center gap-1.5 text-[var(--ink-muted)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={returnRestock[item.id] ?? true}
+                            onChange={(e) =>
+                              setReturnRestock((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                            }
+                          />
+                          Kembalikan ke stok
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Select
+                  label="Metode Pengembalian"
+                  value={returnMethod}
+                  onChange={(e) => setReturnMethod(e.target.value as 'CASH' | 'TRANSFER' | 'DEBT_REDUCE')}
+                >
+                  <option value="CASH">Tunai (dari laci kasir)</option>
+                  <option value="TRANSFER">Transfer Bank</option>
+                  <option value="DEBT_REDUCE">Potong Kasbon Pelanggan</option>
+                </Select>
+                <Input
+                  label="Alasan Retur"
+                  required
+                  value={returnReason}
+                  onChange={(e) => setReturnReason(e.target.value)}
+                  placeholder="Contoh: rusak / kedaluwarsa / tukar"
+                />
+              </div>
+              {isOwnerOrManager && returnError && (
+                <p role="alert" className="text-xs font-semibold text-[var(--danger)]">
+                  {returnError}
+                </p>
+              )}
+            </div>
+            {!isOwnerOrManager && (
+              <div className="md:col-span-5 flex flex-col justify-center rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3">
+                <PinPad
+                  value={returnPin}
+                  onChange={setReturnPin}
+                  label="PIN Pemilik / Manajer"
+                  error={returnError}
+                  disabled={returning}
+                />
+              </div>
+            )}
           </div>
         )}
       </Dialog>

@@ -217,9 +217,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   const [verifyResult, setVerifyResult] = useState<{ fileName: string; manifest: BackupManifest } | null>(null);
   const [verifyingFile, setVerifyingFile] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<BackupInfo | null>(null);
+  const [uploadRestoreFile, setUploadRestoreFile] = useState<File | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [dbDiag, setDbDiag] = useState<DbDiagnostics | null>(null);
   const [optimizingDb, setOptimizingDb] = useState(false);
+  const uploadBackupInputRef = useRef<HTMLInputElement | null>(null);
 
   // Loyalty Points State
   const [loyalty, setLoyalty] = useState<LoyaltySettings>({
@@ -229,7 +231,10 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   });
   const [savingLoyalty, setSavingLoyalty] = useState(false);
 
-  // Hardware ESC/POS Diagnostic State
+  // Hardware ESC/POS Diagnostic & Windows Printers State
+  const [availablePrinters, setAvailablePrinters] = useState<string[]>([]);
+  const [printersLoading, setPrintersLoading] = useState(false);
+  const [manualPrinterMode, setManualPrinterMode] = useState(false);
   const [testingEscpos, setTestingEscpos] = useState(false);
   const [kickingDrawer, setKickingDrawer] = useState(false);
 
@@ -435,12 +440,25 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     }
   }, [isCashier, addToast]);
 
+  const loadPrinters = useCallback(async () => {
+    setPrintersLoading(true);
+    try {
+      const res = await api.printer.list();
+      setAvailablePrinters(res.printers ?? []);
+    } catch {
+      setAvailablePrinters([]);
+    } finally {
+      setPrintersLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (tab === 'payment') void loadBankAccounts();
+    if (tab === 'printer') void loadPrinters();
     if (tab === 'users') void loadUsers();
     if (tab === 'audit') void loadAudit();
     if (tab === 'backup') void loadBackups();
-  }, [tab, loadBankAccounts, loadUsers, loadAudit, loadBackups]);
+  }, [tab, loadBankAccounts, loadPrinters, loadUsers, loadAudit, loadBackups]);
 
   const handleSaveStore = async (subsetLabel = 'Pengaturan toko') => {
     if (!form.name?.trim()) {
@@ -467,6 +485,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         receipt_show_barcode: form.receipt_show_barcode,
         receipt_show_qr: form.receipt_show_qr,
         receipt_qr_text: form.receipt_qr_text,
+        qris_text: form.qris_text,
         printer_mode: form.printer_mode,
         printer_name: form.printer_name,
         open_cash_drawer: form.open_cash_drawer,
@@ -891,16 +910,21 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   };
 
   const handleRestore = async () => {
-    if (!restoreTarget) return;
+    if (!restoreTarget && !uploadRestoreFile) return;
     setRestoring(true);
     try {
-      await api.backups.restore(restoreTarget.file_name);
+      if (uploadRestoreFile) {
+        await api.backups.uploadRestore(uploadRestoreFile);
+      } else if (restoreTarget) {
+        await api.backups.restore(restoreTarget.file_name);
+      }
       addToast({
         title: 'Pemulihan berhasil',
         description: 'Cadangan pengaman sudah disimpan otomatis. Data toko sekarang mengikuti file backup yang dipilih.',
         tone: 'success',
       });
       setRestoreTarget(null);
+      setUploadRestoreFile(null);
       void queryClient.invalidateQueries();
       void loadBackups();
       void loadStore();
@@ -1289,8 +1313,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                     <Input
                       label="Kode / Teks QRIS (Cadangan jika belum unggah gambar)"
                       placeholder="Contoh: 00020101021126... atau tautan pembayaran toko"
-                      value={form.receipt_qr_text ?? ''}
-                      onChange={(e) => setForm({ ...form, receipt_qr_text: e.target.value })}
+                      value={form.qris_text ?? ''}
+                      onChange={(e) => setForm({ ...form, qris_text: e.target.value })}
                       hint="Opsional. Jika belum mengunggah gambar QRIS di samping, teks ini otomatis diubah menjadi QR code saat pembayaran di Kasir Desktop, Kasir HP, dan Layar Pembeli."
                     />
                     <div className="flex justify-end">
@@ -1489,12 +1513,80 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   { value: 'escpos', label: 'Cetak Langsung Thermal (USB)' },
                 ]}
               />
-              <Input
-                label="Nama Printer (Opsional)"
-                placeholder="Contoh: POS-80 / TM-T82"
-                value={form.printer_name ?? ''}
-                onChange={(e) => setForm({ ...form, printer_name: e.target.value })}
-              />
+              <div className="space-y-2">
+                {availablePrinters.length > 0 ? (
+                  <>
+                    <div className="flex items-end gap-1.5">
+                      <Select
+                        label="Nama Printer"
+                        value={
+                          manualPrinterMode ||
+                          (Boolean(form.printer_name) && !availablePrinters.includes(form.printer_name ?? ''))
+                            ? '__manual__'
+                            : (form.printer_name ?? '')
+                        }
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v === '__manual__') {
+                            setManualPrinterMode(true);
+                          } else {
+                            setManualPrinterMode(false);
+                            setForm({ ...form, printer_name: v });
+                          }
+                        }}
+                        wrapperClassName="flex-1"
+                      >
+                        <option value="">Printer Bawaan Windows (Otomatis)</option>
+                        {availablePrinters.map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                        <option value="__manual__">Ketik manual...</option>
+                      </Select>
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        loading={printersLoading}
+                        title="Deteksi ulang printer Windows"
+                        aria-label="Deteksi ulang printer Windows"
+                        onClick={() => void loadPrinters()}
+                      >
+                        <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                    {(manualPrinterMode ||
+                      (Boolean(form.printer_name) &&
+                        !availablePrinters.includes(form.printer_name ?? ''))) && (
+                      <Input
+                        placeholder="Ketik nama printer (mis: POS-80 / TM-T82)"
+                        value={form.printer_name ?? ''}
+                        onChange={(e) => setForm({ ...form, printer_name: e.target.value })}
+                      />
+                    )}
+                  </>
+                ) : (
+                  <div className="flex items-end gap-1.5">
+                    <Input
+                      label="Nama Printer (Opsional)"
+                      placeholder="Contoh: POS-80 / TM-T82"
+                      value={form.printer_name ?? ''}
+                      onChange={(e) => setForm({ ...form, printer_name: e.target.value })}
+                      wrapperClassName="flex-1"
+                    />
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      loading={printersLoading}
+                      title="Deteksi printer Windows"
+                      aria-label="Deteksi printer Windows"
+                      onClick={() => void loadPrinters()}
+                    >
+                      <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                  </div>
+                )}
+              </div>
               <Input
                 label="Teks QR Footer (Opsional)"
                 placeholder="Contoh: WA 0812xxxx"
@@ -1971,17 +2063,6 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   </p>
                 </div>
               </div>
-              {backupHealth.needs_backup && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={creatingBackup}
-                  leftIcon={<Database className="h-4 w-4" aria-hidden="true" />}
-                  onClick={() => void handleCreateBackup()}
-                >
-                  Backup Sekarang
-                </Button>
-              )}
             </div>
           )}
 
@@ -2175,16 +2256,40 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           <Card>
             <CardHeader
               title="Daftar File Backup"
-              subtitle="Simpan salinan ke flashdisk secara berkala"
+              subtitle="Simpan salinan ke flashdisk secara berkala atau pulihkan dari file .zip luar"
               action={
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                  onClick={() => void loadBackups()}
-                >
-                  Segarkan
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={uploadBackupInputRef}
+                    type="file"
+                    accept=".zip,application/zip"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        setRestoreTarget(null);
+                        setUploadRestoreFile(f);
+                      }
+                      if (uploadBackupInputRef.current) uploadBackupInputRef.current.value = '';
+                    }}
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
+                    onClick={() => uploadBackupInputRef.current?.click()}
+                  >
+                    Pulihkan dari File (.zip)
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                    onClick={() => void loadBackups()}
+                  >
+                    Segarkan
+                  </Button>
+                </div>
               }
             />
             {backupLoading ? (
@@ -2245,7 +2350,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                             leftIcon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => void handleDownloadBackup(b)}
                           >
-                            Flashdisk
+                            Simpan (.zip)
                           </Button>
                           <Button
                             variant="danger"
@@ -2568,11 +2673,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
       {/* Restore Aman Confirm Dialog */}
       <ConfirmDialog
-        open={Boolean(restoreTarget)}
-        onClose={() => setRestoreTarget(null)}
+        open={Boolean(restoreTarget || uploadRestoreFile)}
+        onClose={() => {
+          setRestoreTarget(null);
+          setUploadRestoreFile(null);
+        }}
         onConfirm={() => void handleRestore()}
         title="Pulihkan Data dari Backup?"
-        description={`Anda akan memulihkan seluruh data dan foto toko ke file "${restoreTarget?.file_name ?? ''}".`}
+        description={`Anda akan memulihkan seluruh data dan foto toko ke file "${uploadRestoreFile?.name ?? restoreTarget?.file_name ?? ''}".`}
         confirmLabel="Ya, Pulihkan Sekarang"
         tone="danger"
         loading={restoring}

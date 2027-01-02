@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Area,
@@ -71,13 +71,25 @@ function getDateRange(period: PeriodKey): { date_from: string; date_to: string }
   return { date_from: toIsoDateInput(first), date_to: to };
 }
 
-export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) => void }) {
+export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute, query?: string) => void }) {
   const user = useAppStore((s) => s.user);
   const store = useAppStore((s) => s.store);
   const canSeeProfit = user?.role === 'OWNER' || user?.role === 'MANAGER';
 
   const [period, setPeriod] = useState<PeriodKey>('7d');
   const range = useMemo(() => getDateRange(period), [period]);
+
+  // F8 shortcut -> open Kasir directly from Dashboard
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F8') {
+        e.preventDefault();
+        onNavigate('pos');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onNavigate]);
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['dashboard', range.date_from, range.date_to],
@@ -414,15 +426,77 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             <Card className="xl:col-span-5 flex flex-col justify-between space-y-4">
               <div className="space-y-3">
                 <CardHeader
-                  title="Perlu Diurus"
+                  title={data.active_products === 0 && urgentCount === 0 ? 'Mulai Cepat' : 'Perlu Diurus'}
                   action={
-                    <Badge tone={urgentCount > 0 ? 'warning' : 'success'}>
-                      {urgentCount > 0 ? `${urgentCount} Prioritas` : 'Aman'}
+                    <Badge
+                      tone={
+                        urgentCount > 0
+                          ? 'warning'
+                          : data.active_products === 0
+                            ? 'brand'
+                            : 'success'
+                      }
+                    >
+                      {urgentCount > 0
+                        ? `${urgentCount} Prioritas`
+                        : data.active_products === 0
+                          ? '3 Langkah'
+                          : 'Aman'}
                     </Badge>
                   }
                 />
 
-                {urgentCount === 0 ? (
+                {urgentCount === 0 && data.active_products === 0 ? (
+                  <div className="space-y-2.5">
+                    <p className="text-xs text-[var(--ink-muted)]">
+                      Toko Anda masih kosong. Lengkapi 3 langkah singkat berikut untuk mulai berjualan:
+                    </p>
+                    {[
+                      {
+                        step: 1,
+                        title: 'Tambah Daftar Barang',
+                        desc: 'Input barang satu per satu atau import cepat dari Excel.',
+                        actionLabel: 'Tambah Barang',
+                        onClick: () => onNavigate('products'),
+                      },
+                      {
+                        step: 2,
+                        title: 'Atur Struk, Rekening & QRIS',
+                        desc: 'Pasang QRIS toko, rekening transfer, dan ukuran printer struk.',
+                        actionLabel: 'Pengaturan',
+                        onClick: () => onNavigate('settings'),
+                        hide: !canSeeProfit,
+                      },
+                      {
+                        step: 3,
+                        title: 'Buka Shift & Transaksi Kasir',
+                        desc: 'Buka modal laci awal lalu layani pembeli (pintasan F8).',
+                        actionLabel: 'Buka Kasir',
+                        onClick: () => onNavigate('pos'),
+                      },
+                    ]
+                      .filter((it) => !it.hide)
+                      .map((it) => (
+                        <div
+                          key={it.step}
+                          className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--brand)] text-[var(--brand-ink)] text-xs font-extrabold tabular-nums">
+                              {it.step}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[var(--ink)]">{it.title}</div>
+                              <div className="text-[11px] text-[var(--ink-muted)] mt-0.5">{it.desc}</div>
+                            </div>
+                          </div>
+                          <Button size="sm" variant="outline" onClick={it.onClick}>
+                            {it.actionLabel}
+                          </Button>
+                        </div>
+                      ))}
+                  </div>
+                ) : urgentCount === 0 ? (
                   <div className="rounded-xl border border-[var(--success)]/30 bg-[var(--success-soft)] p-4 flex items-start gap-3">
                     <CheckCircle2 className="h-5 w-5 text-[var(--success)] shrink-0 mt-0.5" aria-hidden="true" />
                     <div className="text-xs leading-relaxed">
@@ -446,7 +520,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                               Pesanan dari HP petugas atau kasir siap dibayar
                             </div>
                           </div>
-                          <Button size="sm" onClick={() => onNavigate('pos')}>
+                          <Button size="sm" onClick={() => onNavigate('pos', 'action=holds')}>
                             Buka Kasir
                           </Button>
                         </div>
@@ -507,7 +581,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                         <Button
                           size="sm"
                           variant="secondary"
-                          onClick={() => onNavigate('categories')}
+                          onClick={() => onNavigate('categories', 'tab=customers&filter=debt')}
                         >
                           Lihat Kasbon
                         </Button>
@@ -528,7 +602,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                         <Button
                           size="sm"
                           variant="outline"
-                          onClick={() => onNavigate('products')}
+                          onClick={() => onNavigate('products', 'filter=expiring')}
                         >
                           Cek Barang
                         </Button>
@@ -552,7 +626,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onNavigate('categories')}
+                  onClick={() => onNavigate('categories', 'tab=customers&filter=debt')}
                   className="rounded-lg bg-[var(--surface-muted)] p-2 hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
                 >
                   <div className="text-[11px] text-[var(--ink-muted)]">Piutang Kasbon</div>
@@ -562,7 +636,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onNavigate('categories')}
+                  onClick={() => onNavigate('categories', 'tab=suppliers&filter=debt')}
                   className="rounded-lg bg-[var(--surface-muted)] p-2 hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
                 >
                   <div className="text-[11px] text-[var(--ink-muted)]">Hutang Suplier</div>

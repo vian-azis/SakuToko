@@ -129,7 +129,18 @@ function emptyForm(): ProductFormState {
   };
 }
 
-export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+function readProductsHashFilter(): string | null {
+  if (typeof window === 'undefined') return null;
+  const qIdx = window.location.hash.indexOf('?');
+  if (qIdx === -1) return null;
+  return new URLSearchParams(window.location.hash.slice(qIdx + 1)).get('filter');
+}
+
+export default function ProductsPage({
+  onNavigate,
+}: {
+  onNavigate?: (route: NavRoute, query?: string) => void;
+}) {
   const queryClient = useQueryClient();
   const user = useAppStore((s) => s.user);
   const store = useAppStore((s) => s.store);
@@ -140,15 +151,31 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
   const canManage = user?.role !== 'CASHIER';
 
   // Filters
+  const initialFilter = useMemo(() => readProductsHashFilter(), []);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [categoryId, setCategoryId] = useState('');
-  const [lowStockOnly, setLowStockOnly] = useState(false);
-  const [expiringOnly, setExpiringOnly] = useState(false);
+  const [lowStockOnly, setLowStockOnly] = useState(initialFilter === 'low_stock');
+  const [expiringOnly, setExpiringOnly] = useState(initialFilter === 'expiring');
   const [includeInactive, setIncludeInactive] = useState(false);
   const [sortBy, setSortBy] = useState('newest');
   const [page, setPage] = useState(1);
   const pageSize = 20;
+
+  useEffect(() => {
+    const syncFilter = () => {
+      const f = readProductsHashFilter();
+      if (f === 'expiring') {
+        setExpiringOnly(true);
+        setPage(1);
+      } else if (f === 'low_stock') {
+        setLowStockOnly(true);
+        setPage(1);
+      }
+    };
+    window.addEventListener('hashchange', syncFilter);
+    return () => window.removeEventListener('hashchange', syncFilter);
+  }, []);
 
   // Bulk selection (id -> Product snapshot)
   const [selectedMap, setSelectedMap] = useState<Map<string, Product>>(new Map());
@@ -164,6 +191,8 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
   const [mediaStats, setMediaStats] = useState<MediaSaveResult | null>(null);
   const [barcodeSvg, setBarcodeSvg] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const keepOpenAfterSaveRef = useRef(false);
   const editReqIdRef = useRef(0);
 
   // Delete confirm
@@ -443,15 +472,26 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
     };
 
     setSaving(true);
+    const keepOpen = keepOpenAfterSaveRef.current && !editingId;
+    keepOpenAfterSaveRef.current = false;
     try {
       if (editingId) {
         await api.products.update(editingId, payload);
-        addToast({ title: 'Produk berhasil diperbarui', description: payload.name, tone: 'success' });
+        addToast({ title: 'Barang berhasil diperbarui', description: payload.name, tone: 'success' });
+        setModalOpen(false);
       } else {
         await api.products.create(payload);
-        addToast({ title: 'Produk baru ditambahkan', description: payload.name, tone: 'success' });
+        addToast({ title: 'Barang baru ditambahkan', description: payload.name, tone: 'success' });
+        if (keepOpen) {
+          setForm(emptyForm());
+          setMediaStats(null);
+          setBarcodeSvg('');
+          setModalTab('info');
+          setTimeout(() => nameInputRef.current?.focus(), 60);
+        } else {
+          setModalOpen(false);
+        }
       }
-      setModalOpen(false);
       void queryClient.invalidateQueries({ queryKey: ['products'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
       void queryClient.invalidateQueries({ queryKey: ['categories'] });
@@ -460,8 +500,8 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       void queryClient.invalidateQueries({ queryKey: ['inventory-products-lookup'] });
       void queryClient.invalidateQueries({ queryKey: ['reorder-suggestions'] });
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Gagal menyimpan produk.';
-      addToast({ title: 'Gagal menyimpan produk', description: msg, tone: 'error' });
+      const msg = err instanceof ApiError ? err.message : 'Gagal menyimpan barang.';
+      addToast({ title: 'Gagal menyimpan barang', description: msg, tone: 'error' });
     } finally {
       setSaving(false);
     }
@@ -572,7 +612,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-extrabold text-[var(--ink)] tracking-tight">Katalog Produk</h1>
+          <h1 className="text-xl font-extrabold text-[var(--ink)] tracking-tight">Daftar Barang</h1>
           <p className="text-xs text-[var(--ink-muted)] mt-0.5">
             Kelola barang, stok, harga grosir, dan label barcode.
           </p>
@@ -598,7 +638,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
           )}
           {canManage && (
             <Button leftIcon={<Plus className="h-4 w-4" />} onClick={openCreateModal}>
-              Tambah Produk
+              Tambah Barang
             </Button>
           )}
         </div>
@@ -753,7 +793,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
               action={
                 canManage ? (
                   <Button leftIcon={<Plus className="h-4 w-4" />} onClick={openCreateModal}>
-                    Tambah Produk Pertama
+                    Tambah Barang Pertama
                   </Button>
                 ) : undefined
               }
@@ -761,10 +801,10 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
           </div>
         ) : (
           <>
-            <TableContainer ariaLabel="Tabel katalog produk" className="border-0 rounded-none">
+            <TableContainer ariaLabel="Tabel daftar barang" className="border-0 rounded-none">
               <thead>
                 <tr>
-                  <th className="w-10">
+                  <th className="w-9">
                     <input
                       type="checkbox"
                       aria-label="Pilih semua di halaman ini"
@@ -772,15 +812,17 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                       onChange={toggleSelectAllPage}
                     />
                   </th>
-                  <th>Produk</th>
-                  <th>Kategori</th>
-                  {canSeeCost && <th className="text-right">HPP (Beli)</th>}
+                  <th>Barang</th>
+                  <th className="hidden 2xl:table-cell">Kategori</th>
+                  {canSeeCost && <th className="text-right">Modal</th>}
                   <th className="text-right">Harga Jual</th>
-                  {canSeeCost && <th className="text-right">Margin</th>}
+                  {canSeeCost && <th className="text-right">Untung</th>}
                   <th className="text-right">Stok</th>
-                  <th>Kedaluwarsa</th>
-                  <th>Status</th>
-                  <th className="text-right">Aksi</th>
+                  <th className="hidden xl:table-cell">Kedaluwarsa</th>
+                  <th className="hidden 2xl:table-cell">Status</th>
+                  <th className="text-right sticky right-0 z-10 bg-[var(--surface-muted)] shadow-[-6px_0_10px_-6px_rgba(0,0,0,0.08)]">
+                    Aksi
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -802,36 +844,53 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                         />
                       </td>
                       <td>
-                        <div className="flex items-center gap-3 min-w-[220px]">
-                          <div className="h-10 w-10 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-center overflow-hidden shrink-0">
-                            {thumb ? (
+                        <div className="flex items-center gap-2.5 min-w-[170px] max-w-[260px]">
+                          {thumb && (
+                            <div className="h-9 w-9 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-center overflow-hidden shrink-0">
                               <img src={thumb} alt={p.name} loading="lazy" className="h-full w-full object-cover" />
-                            ) : (
-                              <Package className="h-4.5 w-4.5 text-[var(--ink-subtle)]" aria-hidden="true" />
-                            )}
-                          </div>
+                            </div>
+                          )}
                           <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1">
                               <p className="font-bold text-xs text-[var(--ink)] truncate">{p.name}</p>
                               {isBundle && (
                                 <Badge tone="brand" className="px-1.5 py-0 text-[10px]">
                                   Paket
                                 </Badge>
                               )}
+                              {!p.is_active && (
+                                <Badge tone="neutral" className="px-1.5 py-0 text-[10px] 2xl:hidden">
+                                  Nonaktif
+                                </Badge>
+                              )}
                             </div>
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-subtle)] font-mono">
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--ink-subtle)] font-mono">
                               <span>{p.sku}</span>
-                              {p.barcode && <span>· {p.barcode}</span>}
+                              {p.category_name && (
+                                <span className="font-sans text-[10px] text-[var(--ink-muted)] 2xl:hidden">
+                                  · {p.category_name}
+                                </span>
+                              )}
                               {p.rack_location && (
-                                <span className="font-sans rounded bg-[var(--surface-muted)] px-1.5 py-0 text-[10px]">
+                                <span className="font-sans rounded bg-[var(--surface-muted)] px-1 py-0 text-[10px]">
                                   Rak {p.rack_location}
+                                </span>
+                              )}
+                              {p.expired_date && expDays !== null && expDays <= 30 && (
+                                <span
+                                  className={cn(
+                                    'font-sans font-semibold text-[10px] xl:hidden',
+                                    expDays <= 0 ? 'text-[var(--danger)]' : 'text-[var(--warning)]',
+                                  )}
+                                >
+                                  · Exp {expDays < 0 ? 'Lewat!' : `${expDays}h`}
                                 </span>
                               )}
                             </div>
                           </div>
                         </div>
                       </td>
-                      <td className="text-xs text-[var(--ink-muted)] whitespace-nowrap">
+                      <td className="hidden 2xl:table-cell text-xs text-[var(--ink-muted)] whitespace-nowrap">
                         {p.category_name || '-'}
                       </td>
                       {canSeeCost && (
@@ -841,7 +900,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                       )}
                       <td className="text-right text-xs font-extrabold tabular-nums text-[var(--ink)] whitespace-nowrap">
                         {formatRupiah(p.sell_price)}
-                        <span className="ml-1 font-normal text-[var(--ink-subtle)]">/{p.base_unit}</span>
+                        <span className="ml-0.5 font-normal text-[var(--ink-subtle)]">/{p.base_unit}</span>
                       </td>
                       {canSeeCost && (
                         <td className="text-right text-xs tabular-nums whitespace-nowrap">
@@ -872,7 +931,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                           </Badge>
                         )}
                       </td>
-                      <td className="text-xs whitespace-nowrap">
+                      <td className="hidden xl:table-cell text-xs whitespace-nowrap">
                         {p.expired_date ? (
                           <span
                             className={cn(
@@ -895,13 +954,13 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                           <span className="text-[var(--ink-subtle)]">-</span>
                         )}
                       </td>
-                      <td>
+                      <td className="hidden 2xl:table-cell">
                         <Badge tone={p.is_active ? 'brand' : 'neutral'}>
                           {p.is_active ? 'Aktif' : 'Nonaktif'}
                         </Badge>
                       </td>
-                      <td className="text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
+                      <td className="text-right whitespace-nowrap sticky right-0 bg-[var(--surface)] shadow-[-6px_0_10px_-6px_rgba(0,0,0,0.08)]">
+                        <div className="inline-flex items-center gap-0.5">
                           <Button
                             size="icon"
                             variant="ghost"
@@ -918,7 +977,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                                 size="icon"
                                 variant="ghost"
                                 className="min-h-8 min-w-8"
-                                title="Edit produk"
+                                title="Edit barang"
                                 aria-label={`Edit ${p.name}`}
                                 onClick={() => void openEditModal(p)}
                               >
@@ -929,7 +988,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                                   size="icon"
                                   variant="ghost"
                                   className="min-h-8 min-w-8 text-[var(--danger)]"
-                                  title="Nonaktifkan produk"
+                                  title="Nonaktifkan barang"
                                   aria-label={`Nonaktifkan ${p.name}`}
                                   onClick={() => setDeleteTarget(p)}
                                 >
@@ -970,13 +1029,30 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
             <Button variant="secondary" onClick={() => setModalOpen(false)} disabled={saving}>
               Batal
             </Button>
+            {!editingId && (
+              <Button
+                type="submit"
+                form="product-form"
+                variant="outline"
+                loading={saving}
+                disabled={loadingDetail}
+                onClick={() => {
+                  keepOpenAfterSaveRef.current = true;
+                }}
+              >
+                Simpan &amp; Tambah Lagi
+              </Button>
+            )}
             <Button
               type="submit"
               form="product-form"
               loading={saving}
               disabled={loadingDetail}
+              onClick={() => {
+                keepOpenAfterSaveRef.current = false;
+              }}
             >
-              {editingId ? 'Simpan Perubahan' : 'Tambahkan Produk'}
+              {editingId ? 'Simpan Perubahan' : 'Simpan Barang'}
             </Button>
           </>
         }
@@ -1025,7 +1101,8 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
               <div className="grid grid-cols-1 md:grid-cols-12 items-start gap-x-3.5 gap-y-4 pt-1">
                 <div className="md:col-span-5">
                   <Input
-                    label="Nama Produk"
+                    ref={nameInputRef}
+                    label="Nama Barang"
                     required
                     value={form.name}
                     onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
@@ -1118,17 +1195,22 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                         dangerouslySetInnerHTML={{ __html: barcodeSvg }}
                       />
                     ) : (
-                      <span className="text-[11px] text-neutral-400">Belum ada barcode</span>
+                      <span className="text-[11px] text-slate-600">Belum ada barcode</span>
                     )}
                   </div>
                 </div>
 
-                {/* Pricing */}
-                {canSeeCost && (
-                  <>
-                    <div className="md:col-span-3">
+                {/* Pricing (aligned single-line row) */}
+                <div
+                  className={cn(
+                    'md:col-span-12 grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-end',
+                    canSeeCost ? 'lg:grid-cols-4' : 'lg:grid-cols-2',
+                  )}
+                >
+                  {canSeeCost && (
+                    <>
                       <RupiahInput
-                        label="Harga Beli Rata-rata (HPP)"
+                        label="Harga Modal"
                         leftAddon="Rp"
                         value={form.buy_price_avg}
                         onValueChange={(_, digits) =>
@@ -1139,19 +1221,15 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                           }))
                         }
                       />
-                    </div>
-                    <div className="md:col-span-3">
                       <RupiahInput
-                        label="Harga Beli Terakhir"
+                        label="Beli Terakhir"
                         leftAddon="Rp"
                         value={form.buy_price_last}
                         onValueChange={(_, digits) => setForm((f) => ({ ...f, buy_price_last: digits }))}
                       />
-                    </div>
-                  </>
-                )}
+                    </>
+                  )}
 
-                <div className={canSeeCost ? 'md:col-span-3' : 'md:col-span-6'}>
                   <RupiahInput
                     label="Harga Jual"
                     leftAddon="Rp"
@@ -1160,26 +1238,26 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                     onValueChange={(_, digits) => setForm((f) => ({ ...f, sell_price: digits }))}
                     className="font-bold"
                   />
-                </div>
 
-                {canSeeCost && (
-                  <div className="md:col-span-3 flex flex-col gap-1">
-                    <span className="text-sm font-medium text-[var(--ink)]">Estimasi Margin</span>
-                    <div
-                      className={cn(
-                        'rounded-[10px] border px-3 text-xs min-h-10 flex items-center justify-between gap-2',
-                        marginInfo.profit < 0
-                          ? 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]'
-                          : 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]',
-                      )}
-                    >
-                      <span className="font-extrabold tabular-nums">{marginInfo.pct.toFixed(1)}%</span>
-                      <span className="font-semibold tabular-nums truncate">
-                        {formatRupiah(marginInfo.profit)}
-                      </span>
+                  {canSeeCost && (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-sm font-medium text-[var(--ink)]">Untung</span>
+                      <div
+                        className={cn(
+                          'rounded-[10px] border px-3 text-xs min-h-10 flex items-center justify-between gap-2',
+                          marginInfo.profit < 0
+                            ? 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]'
+                            : 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]',
+                        )}
+                      >
+                        <span className="font-extrabold tabular-nums">{marginInfo.pct.toFixed(1)}%</span>
+                        <span className="font-semibold tabular-nums truncate">
+                          {formatRupiah(marginInfo.profit)}
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
 
                 {/* Stock, Min, Rack, Expired */}
                 <div className="md:col-span-3">
@@ -1791,27 +1869,28 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
               </label>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-end gap-2">
               <Select
                 label="Kolom Stiker"
                 value={String(labelColumns)}
                 onChange={(e) => setLabelColumns(Number(e.target.value))}
-                wrapperClassName="w-36"
+                wrapperClassName="w-32 shrink-0"
               >
                 <option value="2">2 kolom</option>
                 <option value="3">3 kolom</option>
                 <option value="4">4 kolom</option>
                 <option value="5">5 kolom</option>
               </Select>
-              <div className="pt-5 flex gap-1">
+              <div className="flex flex-wrap gap-1.5">
                 {[1, 5, 10].map((n) => (
                   <Button
                     key={n}
                     size="sm"
                     variant="outline"
+                    className="whitespace-nowrap"
                     onClick={() => setLabelItems((prev) => prev.map((it) => ({ ...it, quantity: n })))}
                   >
-                    Semua {n}×
+                    Semua {n}x
                   </Button>
                 ))}
               </div>
@@ -1825,7 +1904,12 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                 >
                   <div className="min-w-0">
                     <p className="font-bold text-[var(--ink)] truncate">{it.name}</p>
-                    <p className="font-mono text-[10px] text-[var(--ink-subtle)]">{it.barcode}</p>
+                    <p className="font-mono text-[10px] text-[var(--ink-subtle)] truncate">
+                      {it.barcode} ·{' '}
+                      <span className="font-sans font-semibold text-[var(--ink-muted)] whitespace-nowrap tabular-nums">
+                        {formatRupiah(it.sell_price)}/{it.base_unit}
+                      </span>
+                    </p>
                   </div>
                   <input
                     type="number"

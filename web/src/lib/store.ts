@@ -258,6 +258,7 @@ interface AppState {
   toggleSidebar: () => void;
   addToast: (input: ToastInput) => void;
   dismissToast: (id: string) => void;
+  clearToasts: () => void;
   setDevicePairing: (token: string, device: PairedDevice | null) => void;
   updateDeviceInfo: (device: PairedDevice | null) => void;
   clearDevicePairing: () => void;
@@ -301,6 +302,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   posDraft: initialPosDraft,
 
   setSession: (token, user, remember = true) => {
+    const prevUserId = get().user?.id;
     const payload = JSON.stringify({ token, user });
     if (remember) {
       writeStorage(window.localStorage, SESSION_KEY, payload);
@@ -309,7 +311,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       writeStorage(window.sessionStorage, SESSION_KEY, payload);
       writeStorage(window.localStorage, SESSION_KEY, null);
     }
-    set({ token, user });
+    set((state) => ({
+      token,
+      user,
+      toasts: prevUserId && prevUserId !== user.id ? [] : state.toasts,
+    }));
   },
 
   clearSession: () => {
@@ -317,7 +323,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       writeStorage(window.sessionStorage, SESSION_KEY, null);
       writeStorage(window.localStorage, SESSION_KEY, null);
     }
-    set({ token: null, user: null, activeShift: null });
+    set({ token: null, user: null, activeShift: null, toasts: [] });
   },
 
   setStore: (store) => set({ store }),
@@ -373,6 +379,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => ({
       toasts: state.toasts.filter((t) => t.id !== id),
     })),
+
+  clearToasts: () => set({ toasts: [] }),
 
   setDevicePairing: (token, device) => {
     if (typeof window !== 'undefined') {

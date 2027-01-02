@@ -63,7 +63,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
       setSession(res.token ?? 'tauri-local', res.user, true);
       setPin('');
       addToast({
-        title: `Shift siap, halo ${res.user.full_name}`,
+        title: `Selamat datang, ${res.user.full_name}`,
         tone: 'success',
         durationMs: 2800,
       });

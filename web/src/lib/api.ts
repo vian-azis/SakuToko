@@ -974,6 +974,10 @@ export const api = {
 
   // Printer & Receipts
   printer: {
+    list: () =>
+      request<{ printers: string[] }>('/api/printer/list', {
+        tauriCmd: 'list_printers',
+      }),
     receiptHtml: (saleId: string, paperWidth?: '58mm' | '80mm') =>
       request<string>(`/api/printer/receipt-html/${saleId}`, {
         query: paperWidth ? { width: paperWidth } : undefined,
@@ -1089,6 +1093,14 @@ export const api = {
         tauriCmd: 'restore_backup',
         tauriArgs: { fileName },
       }),
+    uploadRestore: (file: File) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      return request<BackupManifest>('/api/backups/upload-restore', {
+        method: 'POST',
+        body: fd,
+      });
+    },
     download: (fileName: string) =>
       request<Blob>(`/api/backups/download/${encodeURIComponent(fileName)}`, {
         blob: true,
