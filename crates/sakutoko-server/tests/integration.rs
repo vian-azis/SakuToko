@@ -3109,5 +3109,454 @@ async fn wave2_clear_demo_data_and_onboarding_restore_backup() {
         .unwrap();
     assert_eq!(prods_b["total"], 24);
 
-    let _ = mgr_b.stop().await;
+    let _ = mgr_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn v111_wifi_loopback_cycle_display_replay_online_presence_and_logo_endpoints() {
+    let dir = std::env::temp_dir().join(format!("sakutoko-v111-test-{}", uuid::Uuid::new_v4()));
+    let db = Database::open_at_dir(&dir).expect("buka DB test v1.1.1");
+    let mgr = WifiServerManager::new(db, None, "0.0.0.0", 0).expect("init manager");
+
+    // 1. Start LAN listener pada 0.0.0.0:0
+    let st_lan = mgr
+        .start_with_host("0.0.0.0", 0)
+        .await
+        .expect("start LAN listener");
+    assert!(st_lan.running);
+    assert!(st_lan.lan_enabled);
+    assert_eq!(st_lan.local_port, st_lan.port);
+    let port = st_lan.port;
+    let base = format!("http://127.0.0.1:{port}");
+    let ws_base = format!("ws://127.0.0.1:{port}");
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client");
+
+    // Version harus 1.1.1
+    let health: Value = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["version"], "1.1.1");
+
+    // 2. Onboarding + cek has_demo_data
+    let ob: Value = client
+        .post(format!("{base}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko Uji v1.1.1",
+            "tagline": "Cepat & Rapi",
+            "address": "Jl. Mawar No. 1",
+            "phone": "08123450000",
+            "owner_name": "Pemilik Uji",
+            "owner_username": "owner",
+            "owner_password": "Password123!",
+            "owner_pin": "123456",
+            "seed_demo": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token = ob["token"].as_str().expect("owner token").to_string();
+
+    let store_seeded: Value = client
+        .get(format!("{base}/api/store"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(store_seeded["has_demo_data"], true);
+
+    // Buat akun kasir untuk uji RBAC delete logo
+    let _ = client
+        .post(format!("{base}/api/users"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "username": "kasir_v111",
+            "full_name": "Kasir Uji",
+            "role": "CASHIER",
+            "password": "Password123!",
+            "pin": "654321",
+            "phone": "08120000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cashier_login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({ "username": "kasir_v111", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cashier_token = cashier_login["token"].as_str().unwrap().to_string();
+
+    // 3. Unggah logo toko valid (1x1 PNG)
+    let tiny_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let logo_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(tiny_png).file_name("logo.png"),
+    );
+    let logo_saved: Value = client
+        .post(format!("{base}/api/store/logo"))
+        .bearer_auth(&owner_token)
+        .multipart(logo_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let logo_path = logo_saved["relative_path"].as_str().unwrap().to_string();
+    assert!(logo_path.starts_with("store/"));
+
+    // Endpoint publik /api/onboarding/status harus mengembalikan logo_path untuk LoginPage
+    let ob_status_with_logo: Value = client
+        .get(format!("{base}/api/onboarding/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ob_status_with_logo["logo_path"].as_str(),
+        Some(logo_path.as_str())
+    );
+
+    // 4. Pairing HP harus mengembalikan store_logo_path di /api/wifi/pair & /api/wifi/me
+    let pair_code_resp: Value = client
+        .post(format!("{base}/api/wifi/pairing-code"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "role": "CASHIER",
+            "permissions": ["mobile_pos"],
+            "ttl_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pairing_code = pair_code_resp["pairing_code"].as_str().unwrap().to_string();
+
+    let pair_resp: Value = client
+        .post(format!("{base}/api/wifi/pair"))
+        .json(&json!({ "pairing_code": pairing_code, "device_name": "HP Kasir 1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_token = pair_resp["token"].as_str().unwrap().to_string();
+    let device_id = pair_resp["device"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        pair_resp["store_logo_path"].as_str(),
+        Some(logo_path.as_str())
+    );
+
+    let me_resp: Value = client
+        .get(format!("{base}/api/wifi/me"))
+        .bearer_auth(&device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        me_resp["store_logo_path"].as_str(),
+        Some(logo_path.as_str())
+    );
+
+    // 5. Status online perangkat nyata (offline sebelum WS, online saat WS tersambung)
+    let devs_before: Value = client
+        .get(format!("{base}/api/wifi/devices"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devs_before[0]["id"], device_id);
+    assert_eq!(devs_before[0]["online"], false);
+
+    // Koneksi WS Desktop internal tidak boleh dihitung sebagai HP terhubung di connected_clients
+    let (mut desktop_ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/ws?token={owner_token}"))
+            .await
+            .expect("connect desktop ws");
+    let _ = tokio::time::timeout(Duration::from_secs(3), desktop_ws.next())
+        .await
+        .expect("desktop connected frame");
+    let status_desktop_only: Value = client
+        .get(format!("{base}/api/wifi/status"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_desktop_only["connected_clients"], 0);
+
+    let (mut phone_ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/ws?token={device_token}"))
+            .await
+            .expect("connect phone ws");
+    let _ = tokio::time::timeout(Duration::from_secs(3), phone_ws.next())
+        .await
+        .expect("phone connected frame");
+
+    let status_with_phone: Value = client
+        .get(format!("{base}/api/wifi/status"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_with_phone["connected_clients"], 1);
+
+    let devs_online: Value = client
+        .get(format!("{base}/api/wifi/devices"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devs_online[0]["online"], true);
+    assert!(mgr.list_devices().unwrap()[0].online);
+
+    // 6. Display snapshot caching & replay saat tablet baru tersambung
+    let disp_info: Value = client
+        .get(format!("{base}/api/wifi/display-info"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let display_token = disp_info["display_token"].as_str().unwrap().to_string();
+
+    let pub_resp = client
+        .post(format!("{base}/api/wifi/display"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "mode": "cart", "grand_total": 42000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_resp.status(), StatusCode::OK);
+
+    let (mut display_ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/ws?token={display_token}"))
+            .await
+            .expect("connect display ws after broadcast");
+    let first_frame = tokio::time::timeout(Duration::from_secs(3), display_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMsg::Text(first_txt) = first_frame else {
+        panic!("expected connected frame");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&first_txt).unwrap()["event"],
+        "connected"
+    );
+
+    let replay_frame = tokio::time::timeout(Duration::from_secs(3), display_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMsg::Text(replay_txt) = replay_frame else {
+        panic!("expected replayed display_cart_updated frame");
+    };
+    let replay_json: Value = serde_json::from_str(&replay_txt).unwrap();
+    assert_eq!(replay_json["event"], "display_cart_updated");
+    assert_eq!(replay_json["snapshot"]["grand_total"], 42000);
+    assert_eq!(replay_json["replayed"], true);
+
+    // 7. Thermal receipt HTML harus menyematkan base64 data:image/webp;base64,...
+    let sales_list: Value = client
+        .get(format!("{base}/api/sales"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first_sale_id = sales_list["items"][0]["id"].as_str().unwrap().to_string();
+    let receipt_html = client
+        .get(format!("{base}/api/printer/receipt-html/{first_sale_id}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(receipt_html.contains("data:image/webp;base64,"));
+    assert!(!receipt_html.contains("/api/media/"));
+
+    // 8. Matikan WiFi (stop) -> beralih ke loopback-only 127.0.0.1:{port},
+    //    putus klien WS remote, TETAP layani HTTP lokal Desktop!
+    let st_stopped = mgr.stop().await.expect("stop wifi to loopback-only");
+    assert!(!st_stopped.running);
+    assert!(!st_stopped.lan_enabled);
+    assert!(st_stopped.is_loopback_only);
+    assert_eq!(st_stopped.host, "127.0.0.1");
+    assert_eq!(st_stopped.bind_addr, format!("127.0.0.1:{port}"));
+    assert_eq!(st_stopped.port, port);
+    assert_eq!(st_stopped.local_port, port);
+    assert_eq!(st_stopped.connected_clients, 0);
+    assert!(!mgr.list_devices().unwrap()[0].online);
+
+    // HTTP lokal Desktop (/api/health & /api/media/{logo}) tetap responsif 200 OK!
+    let health_loopback = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_loopback.status(), StatusCode::OK);
+
+    let media_loopback = client
+        .get(format!("{base}/api/media/{logo_path}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(media_loopback.status(), StatusCode::OK);
+
+    // 9. DELETE /api/store/logo (Kasir ditolak 403, Pemilik berhasil)
+    let del_cashier = client
+        .delete(format!("{base}/api/store/logo"))
+        .bearer_auth(&cashier_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_cashier.status(), StatusCode::FORBIDDEN);
+
+    let del_owner: Value = client
+        .delete(format!("{base}/api/store/logo"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(del_owner["logo_path"].is_null());
+
+    let ob_status_no_logo: Value = client
+        .get(format!("{base}/api/onboarding/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ob_status_no_logo["logo_path"].is_null());
+
+    // 10. Nyalakan ulang WiFi (start) pada port yang SAMA -> nol bentrok AddrInUse!
+    let st_restarted = mgr.start(port).await.expect("restart LAN on same port");
+    assert!(st_restarted.running);
+    assert!(st_restarted.lan_enabled);
+    assert_eq!(st_restarted.port, port);
+    assert_eq!(
+        client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 11. Cek field agregat periode pada /api/cash-entries dan /api/purchases
+    let cash_res: Value = client
+        .get(format!("{base}/api/cash-entries?page=1&page_size=1"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cash_res["items"].as_array().unwrap().len(), 1);
+    assert_eq!(cash_res["total"], 3);
+    assert_eq!(cash_res["total_in"], 0);
+    assert_eq!(cash_res["total_out"], 75000);
+    assert_eq!(cash_res["net"], -75000);
+
+    let po_res: Value = client
+        .get(format!("{base}/api/purchases?page=1&page_size=1"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(po_res["total"], 1);
+    assert_eq!(po_res["total_amount"], 1_200_000);
+    assert_eq!(po_res["total_paid"], 500_000);
+    assert_eq!(po_res["total_debt"], 700_000);
+
+    // 12. Clear demo data -> has_demo_data jadi false & safety_backup dikembalikan
+    let cleared_res: Value = client
+        .post(format!("{base}/api/store/clear-demo"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared_res["ok"], true);
+    assert!(cleared_res["safety_backup"]
+        .as_str()
+        .unwrap()
+        .ends_with(".zip"));
+
+    let store_after: Value = client
+        .get(format!("{base}/api/store"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(store_after["has_demo_data"], false);
+
+    let _ = mgr.shutdown().await;
 }

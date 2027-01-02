@@ -2,10 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { KeyRound, Lock, User as UserIcon } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAppStore } from '../lib/store';
-import { BrandLogo, Button, Card, Input, PinPad, Tabs, ThemeToggle } from '../components/ui';
+import { Button, Card, Input, PinPad, StoreLogo, Tabs, ThemeToggle } from '../components/ui';
 
 export interface LoginPageProps {
   storeName?: string;
+  storeLogoPath?: string | null;
   onSuccess: () => void;
 }
 
@@ -36,7 +37,8 @@ function useIndonesianClock(): { time: string; date: string } {
   }, [now]);
 }
 
-export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
+export function LoginPage({ storeName, storeLogoPath, onSuccess }: LoginPageProps) {
+  const store = useAppStore((s) => s.store);
   const setSession = useAppStore((s) => s.setSession);
   const addToast = useAppStore((s) => s.addToast);
   const clock = useIndonesianClock();
@@ -49,6 +51,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
   const [error, setError] = useState<string | null>(null);
 
   const displayStoreName = storeName?.trim() || 'SakuToko';
+  const effectiveLogoPath = store ? store.logo_path : storeLogoPath;
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -104,7 +107,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
       {/* Left store identity panel */}
       <div className="hidden lg:flex lg:col-span-5 xl:col-span-6 bg-[var(--brand)] text-[var(--brand-ink)] p-10 xl:p-14 flex-col justify-between">
         <div className="flex items-center gap-3">
-          <BrandLogo size={42} />
+          <StoreLogo logoPath={effectiveLogoPath} storeName={displayStoreName} size={42} />
           <div>
             <div className="text-xl font-extrabold tracking-tight">SakuToko</div>
             <div className="text-xs opacity-85">Kasir &amp; Stok Toko</div>
@@ -137,8 +140,16 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
       {/* Right login form */}
       <div className="lg:col-span-7 xl:col-span-6 flex flex-col">
         <div className="flex items-center justify-between p-4 sm:px-8">
-          <div className="lg:hidden">
-            <BrandLogo size={34} showText subtitle="Kasir Toko" />
+          <div className="lg:hidden flex items-center gap-2.5 min-w-0">
+            <StoreLogo logoPath={effectiveLogoPath} storeName={displayStoreName} size={34} />
+            <div className="min-w-0 leading-tight">
+              <div className="text-base font-extrabold tracking-tight text-[var(--ink)] truncate">
+                Saku<span className="text-[var(--brand)]">Toko</span>
+              </div>
+              <div className="text-[11px] font-medium text-[var(--ink-subtle)] truncate">
+                Kasir Toko
+              </div>
+            </div>
           </div>
           <div className="ml-auto">
             <ThemeToggle variant="icon" />

@@ -11,7 +11,7 @@ export const GLOBAL_SHORTCUTS: ShortcutItem[] = [
   { keys: 'F2', description: 'Fokus kolom cari / scan barcode (Kasir & Daftar Barang)' },
   { keys: 'F4', description: 'Tahan pesanan aktif (di Kasir)' },
   { keys: 'F6', description: 'Buka daftar pesanan tertahan (di Kasir)' },
-  { keys: 'F8', description: 'Buka layar pembayaran (di Kasir)' },
+  { keys: 'F8', description: 'Buka Kasir (di Beranda) / buka layar pembayaran (di Kasir)' },
   { keys: 'F9', description: 'Cetak ulang struk transaksi terakhir (di Kasir)' },
   { keys: 'Enter', description: 'Tambah barang hasil scan barcode / konfirmasi aksi' },
   { keys: 'Esc', description: 'Tutup dialog atau batalkan pencarian' },

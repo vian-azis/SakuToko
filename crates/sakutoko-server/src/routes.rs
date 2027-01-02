@@ -84,7 +84,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/display/payment-info", get(display_payment_info_handler))
         // Store, Bank Accounts, Loyalty, Users, Audit, System
         .route("/store", get(get_store_handler).put(update_store_handler))
-        .route("/store/logo", post(upload_store_logo_handler))
+        .route(
+            "/store/logo",
+            post(upload_store_logo_handler).delete(delete_store_logo_handler),
+        )
         .route(
             "/store/qris-image",
             post(upload_store_qris_handler).delete(delete_store_qris_handler),
@@ -678,6 +681,14 @@ async fn upload_store_logo_handler(
     Ok(Json(saved))
 }
 
+async fn delete_store_logo_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<StoreProfile>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    Ok(Json(store::clear_store_logo(&state.db, &caller)?))
+}
+
 async fn upload_store_qris_handler(
     State(state): State<AppState>,
     Caller(caller): Caller,
@@ -807,9 +818,12 @@ async fn clear_demo_handler(
     Caller(caller): Caller,
 ) -> ApiResult<Json<Value>> {
     require_role(&caller, &[UserRole::Owner])?;
-    auth::clear_demo_data(&state.db, &caller)?;
+    let safety_backup = auth::clear_demo_data(&state.db, &caller)?;
     state.broadcast_event("stock_updated", json!({ "reason": "clear_demo" }));
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({
+        "ok": true,
+        "safety_backup": safety_backup.file_name,
+    })))
 }
 
 async fn list_users_handler(
@@ -1419,7 +1433,7 @@ async fn list_purchases_handler(
     State(state): State<AppState>,
     Caller(caller): Caller,
     Query(q): Query<PurchaseListQuery>,
-) -> ApiResult<Json<PagedResult<Purchase>>> {
+) -> ApiResult<Json<PurchaseListResult>> {
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
     Ok(Json(inventory::list_purchases(
         &state.db,
@@ -1605,7 +1619,7 @@ async fn list_cash_entries_handler(
     State(state): State<AppState>,
     Caller(caller): Caller,
     Query(filter): Query<CashEntryFilter>,
-) -> ApiResult<Json<PagedResult<CashEntry>>> {
+) -> ApiResult<Json<CashListResult>> {
     require_desktop(&caller)?;
     Ok(Json(inventory::list_cash_entries(&state.db, &filter)?))
 }
@@ -1890,6 +1904,7 @@ async fn receipt_html_handler(
         &detail.items,
         &detail.payments,
         &cfg,
+        Some(state.db.data_dir()),
     );
     Ok((
         StatusCode::OK,
@@ -2213,26 +2228,7 @@ async fn wifi_status_handler(
     Caller(caller): Caller,
 ) -> ApiResult<Json<WifiServerStatus>> {
     require_desktop(&caller)?;
-    let rt = state.runtime_info();
-    let lan_ips = detect_lan_ips();
-    let primary_ip = lan_ips
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let active_devices = auth::list_paired_devices(&state.db)?
-        .into_iter()
-        .filter(|d| d.approved && d.revoked_at.is_none())
-        .count();
-    Ok(Json(WifiServerStatus {
-        running: rt.running,
-        host: rt.host,
-        port: rt.port,
-        lan_ips,
-        url: format!("http://{primary_ip}:{}", rt.port),
-        primary_ip,
-        connected_clients: state.connected_ws_count(),
-        active_devices,
-    }))
+    Ok(Json(state.build_wifi_status()?))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2373,15 +2369,16 @@ async fn wifi_pair_handler(
                 "device_paired",
                 json!({ "device": device, "device_name": device.device_name }),
             );
-            let store_name = store::get_store_profile(&state.db)
-                .map(|s| s.name)
-                .unwrap_or_default();
+            let (store_name, store_logo_path) = store::get_store_profile(&state.db)
+                .map(|s| (s.name, s.logo_path))
+                .unwrap_or_else(|_| (String::new(), None));
             (
                 StatusCode::OK,
                 Json(json!({
                     "token": bearer_token,
                     "device": device,
                     "store_name": store_name,
+                    "store_logo_path": store_logo_path,
                     "server_time": now_iso(),
                 })),
             )
@@ -2403,15 +2400,16 @@ async fn wifi_pair_handler(
                         && device.revoked_at.is_none()
                     {
                         state.reset_pair_rate_limit(&client_ip);
-                        let store_name = store::get_store_profile(&state.db)
-                            .map(|s| s.name)
-                            .unwrap_or_default();
+                        let (store_name, store_logo_path) = store::get_store_profile(&state.db)
+                            .map(|s| (s.name, s.logo_path))
+                            .unwrap_or_else(|_| (String::new(), None));
                         return (
                             StatusCode::OK,
                             Json(json!({
                                 "token": cached_token,
                                 "device": device,
                                 "store_name": store_name,
+                                "store_logo_path": store_logo_path,
                                 "server_time": now_iso(),
                                 "replayed": true,
                             })),
@@ -2430,7 +2428,11 @@ async fn wifi_list_devices_handler(
     Caller(caller): Caller,
 ) -> ApiResult<Json<Vec<PairedDevice>>> {
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
-    Ok(Json(auth::list_paired_devices(&state.db)?))
+    let mut devices = auth::list_paired_devices(&state.db)?;
+    for dev in &mut devices {
+        dev.online = state.is_device_online(&dev.id);
+    }
+    Ok(Json(devices))
 }
 
 async fn wifi_revoke_device_handler(
@@ -2821,12 +2823,13 @@ async fn wifi_me_handler(
             "Sesi perangkat HP tidak valid. Silakan pindai QR baru di komputer kasir.",
         )
     })?;
-    let device = auth::list_paired_devices(&state.db)?
+    let mut device = auth::list_paired_devices(&state.db)?
         .into_iter()
         .find(|d| d.id == device_id && d.approved && d.revoked_at.is_none())
         .ok_or_else(|| {
             ApiError::unauthorized("Akses perangkat HP ini sudah dicabut atau berakhir.")
         })?;
+    device.online = state.is_device_online(&device.id);
     let _ = auth::touch_device_seen(&state.db, &device.id, None);
     let staff_user = if !caller.user_id.starts_with("device:") {
         auth::get_user(&state.db, &caller.user_id)
@@ -2835,14 +2838,15 @@ async fn wifi_me_handler(
     } else {
         None
     };
-    let store_name = store::get_store_profile(&state.db)
-        .map(|s| s.name)
-        .unwrap_or_default();
+    let (store_name, store_logo_path) = store::get_store_profile(&state.db)
+        .map(|s| (s.name, s.logo_path))
+        .unwrap_or_else(|_| (String::new(), None));
     Ok(Json(json!({
         "ok": true,
         "device": device,
         "staff_user": staff_user,
         "store_name": store_name,
+        "store_logo_path": store_logo_path,
         "server_time": now_iso(),
     })))
 }
@@ -2852,42 +2856,42 @@ async fn wifi_diagnostics_handler(
     Caller(caller): Caller,
 ) -> ApiResult<Json<Value>> {
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
-    let rt = state.runtime_info();
-    let lan_ips = detect_lan_ips();
-    let primary_ip = lan_ips
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let st = state.build_wifi_status()?;
     let web_dist_ok = state
         .web_dist
         .as_ref()
         .map(|p| p.join("index.html").exists())
         .unwrap_or(false);
-    let active_devices = auth::list_paired_devices(&state.db)?
-        .into_iter()
-        .filter(|d| d.approved && d.revoked_at.is_none())
-        .count();
     let store_profile = store::get_store_profile(&state.db)?;
     let firewall_cmd = format!(
         "New-NetFirewallRule -DisplayName 'SakuToko WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
-        rt.port
+        st.port
+    );
+    let firewall_cmd_netsh = format!(
+        "netsh advfirewall firewall add rule name=\"SakuToko WiFi LAN\" dir=in action=allow protocol=TCP localport={} profile=private",
+        st.port
     );
 
     Ok(Json(json!({
-        "server_running": rt.running,
-        "host": rt.host,
-        "port": rt.port,
-        "primary_ip": primary_ip,
-        "lan_ips": lan_ips,
-        "url": format!("http://{primary_ip}:{}", rt.port),
+        "server_running": st.running,
+        "lan_enabled": st.lan_enabled,
+        "host": st.host,
+        "port": st.port,
+        "local_port": st.local_port,
+        "bind_addr": st.bind_addr,
+        "primary_ip": st.primary_ip,
+        "lan_ips": st.lan_ips,
+        "url": st.url,
         "web_dist_ready": web_dist_ok,
-        "connected_ws_clients": state.connected_ws_count(),
-        "active_devices": active_devices,
+        "connected_clients": st.connected_clients,
+        "connected_ws_clients": st.connected_clients,
+        "active_devices": st.active_devices,
         "remote_print_available": state.has_remote_print_hook(),
         "printer_name": store_profile.printer_name,
         "startup_notice": state.get_startup_notice(),
         "firewall_ps_command": firewall_cmd,
-        "is_loopback_only": primary_ip == "127.0.0.1",
+        "firewall_cmd_command": firewall_cmd_netsh,
+        "is_loopback_only": st.is_loopback_only,
     })))
 }
 
@@ -2950,6 +2954,7 @@ async fn wifi_display_broadcast_handler(
 ) -> ApiResult<Json<Value>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     let snapshot = body.get("snapshot").cloned().unwrap_or(body);
+    state.set_display_snapshot(snapshot.clone());
     state.broadcast_event("display_cart_updated", json!({ "snapshot": snapshot }));
     Ok(Json(json!({ "ok": true })))
 }

@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
+use std::path::Path;
 
+use base64::Engine as _;
 use qrcode::render::svg;
 use qrcode::QrCode;
 
@@ -647,12 +649,44 @@ fn render_qr_svg_inline(content: &str) -> Option<String> {
     Some(svg_only)
 }
 
+fn build_inline_logo_data_uri(data_dir: &Path, logo_path: &str) -> Option<String> {
+    let trimmed = logo_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = crate::media::read_media_bytes(data_dir, trimmed).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mime = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        "image/png"
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        "image/jpeg"
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".webp") {
+            "image/webp"
+        } else if lower.ends_with(".png") {
+            "image/png"
+        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else {
+            return None;
+        }
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
 pub fn render_receipt_html(
     store: &StoreProfile,
     sale: &Sale,
     items: &[SaleItem],
     payments: &[SalePayment],
     config: &ReceiptConfig,
+    data_dir: Option<&Path>,
 ) -> String {
     let is_80 = config.paper_width == "80mm";
     let mm = if is_80 { "80mm" } else { "58mm" };
@@ -801,13 +835,11 @@ pub fn render_receipt_html(
         String::new()
     };
     let logo_html = if config.show_logo {
-        if let Some(ref lp) = store.logo_path {
-            format!(
-                r#"<img class="logo" src="/api/media/{}" alt="Logo" />"#,
-                escape_html(lp)
-            )
-        } else {
-            String::new()
+        match (data_dir, store.logo_path.as_deref()) {
+            (Some(dir), Some(lp)) => build_inline_logo_data_uri(dir, lp)
+                .map(|uri| format!(r#"<img class="logo" src="{uri}" alt="Logo" />"#))
+                .unwrap_or_default(),
+            _ => String::new(),
         }
     } else {
         String::new()
@@ -1738,6 +1770,7 @@ mod tests {
             return_prefix: "RET".to_string(),
             opname_prefix: "OPN".to_string(),
             updated_at: "2026-12-31T10:00:00Z".to_string(),
+            has_demo_data: false,
         }
     }
 
@@ -1875,7 +1908,7 @@ mod tests {
         let (sale, items, payments) = sample_sale();
         let cfg = ReceiptConfig::from(&store);
 
-        let r_html = render_receipt_html(&store, &sale, &items, &payments, &cfg);
+        let r_html = render_receipt_html(&store, &sale, &items, &payments, &cfg, None);
         assert!(r_html.contains("58mm"));
         assert!(r_html.contains("INV-20261231-0001"));
         assert!(r_html.contains("Rp&nbsp;160.000"));
@@ -1933,7 +1966,7 @@ mod tests {
             "TOKO:Toko Sembako Makmur|INV:INV-20261231-0001|TGL:2026-12-31|TOT:160000"
         );
         // When receipt_qr_text is empty, HTML receipt MUST NOT print raw "QR: TOKO:..." text
-        let html_empty_qr = render_receipt_html(&store, &sale, &items, &payments, &cfg);
+        let html_empty_qr = render_receipt_html(&store, &sale, &items, &payments, &cfg, None);
         assert!(!html_empty_qr.contains("QR: TOKO:"));
         assert!(!html_empty_qr.contains(r#"class="qr-wrap""#));
         assert!(html_empty_qr.contains("white-space: nowrap; flex-shrink: 0;"));
@@ -1943,7 +1976,7 @@ mod tests {
         let mut cfg_qr = cfg.clone();
         cfg_qr.show_barcode = false;
         cfg_qr.qr_text = "https://wa.me/628123456789".to_string();
-        let html_with_qr = render_receipt_html(&store, &sale, &items, &payments, &cfg_qr);
+        let html_with_qr = render_receipt_html(&store, &sale, &items, &payments, &cfg_qr, None);
         assert!(html_with_qr.contains(r#"class="qr-wrap" data-qr="https://wa.me/628123456789""#));
         assert!(html_with_qr.contains("<svg"));
         assert!(!html_with_qr.contains("QR: https://wa.me/"));
@@ -2015,7 +2048,7 @@ mod tests {
         }];
         let cfg = ReceiptConfig::from(&store);
 
-        let html = render_receipt_html(&store, &sale, &items, &payments, &cfg);
+        let html = render_receipt_html(&store, &sale, &items, &payments, &cfg, None);
         assert!(html.contains("Rekening Toko: BRI - 9876543210 (a.n. Vian Azis)"));
         assert!(html.contains("Ref Pelanggan: Budi-TF-9981"));
 
@@ -2032,5 +2065,56 @@ mod tests {
         let wa = format_whatsapp_receipt(&store, &sale, &items, &payments);
         assert!(wa.contains("Rekening Toko: BRI - 9876543210 (a.n. Vian Azis)"));
         assert!(wa.contains("Ref Pelanggan: Budi-TF-9981"));
+    }
+
+    #[test]
+    fn receipt_html_embeds_inline_base64_logo_data_uri() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (sale, items, payments) = sample_sale();
+
+        // Buat PNG 8x8 valid dan simpan sebagai logo WebP lewat crate::media::save_store_logo
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgba([15, 118, 110, 255]),
+        ));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        let png_raw = png_bytes.into_inner();
+
+        let saved = crate::media::save_store_logo(tmp.path(), &png_raw).expect("save logo");
+        let mut store = sample_store();
+        store.logo_path = Some(saved.relative_path.clone());
+        let cfg = ReceiptConfig::from(&store);
+
+        let html_webp =
+            render_receipt_html(&store, &sale, &items, &payments, &cfg, Some(tmp.path()));
+        assert!(html_webp.contains(r#"<img class="logo" src="data:image/webp;base64,"#));
+        assert!(!html_webp.contains("/api/media/"));
+
+        // Pastikan PNG dan JPEG langsung juga didukung
+        let store_dir = tmp.path().join("media").join("store");
+        std::fs::write(store_dir.join("custom.png"), &png_raw).expect("write png");
+        store.logo_path = Some("store/custom.png".to_string());
+        let html_png =
+            render_receipt_html(&store, &sale, &items, &payments, &cfg, Some(tmp.path()));
+        assert!(html_png.contains(r#"<img class="logo" src="data:image/png;base64,"#));
+
+        let mut jpg_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img.to_rgb8())
+            .write_to(&mut jpg_bytes, image::ImageFormat::Jpeg)
+            .expect("encode jpg");
+        std::fs::write(store_dir.join("custom.jpg"), jpg_bytes.into_inner()).expect("write jpg");
+        store.logo_path = Some("store/custom.jpg".to_string());
+        let html_jpg =
+            render_receipt_html(&store, &sale, &items, &payments, &cfg, Some(tmp.path()));
+        assert!(html_jpg.contains(r#"<img class="logo" src="data:image/jpeg;base64,"#));
+
+        // Jika file logo hilang di disk, jangan tampilkan tag <img> rusak
+        store.logo_path = Some("store/tidak_ada.webp".to_string());
+        let html_missing =
+            render_receipt_html(&store, &sale, &items, &payments, &cfg, Some(tmp.path()));
+        assert!(!html_missing.contains(r#"class="logo""#));
     }
 }

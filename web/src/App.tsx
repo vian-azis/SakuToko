@@ -488,6 +488,7 @@ export function App() {
       <>
         <LoginPage
           storeName={store?.name || onboardingData?.store_name}
+          storeLogoPath={onboardingData?.logo_path}
           onSuccess={() => {
             const freshToken = useAppStore.getState().token;
             if (freshToken) setVerifiedToken(freshToken);

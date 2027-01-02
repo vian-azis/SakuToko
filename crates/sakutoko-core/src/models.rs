@@ -37,6 +37,89 @@ impl<T> PagedResult<T> {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CashListResult {
+    pub items: Vec<CashEntry>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub total_pages: i64,
+    #[serde(default)]
+    pub fuzzy_matched: bool,
+    #[serde(default)]
+    pub total_in: i64,
+    #[serde(default)]
+    pub total_out: i64,
+    #[serde(default)]
+    pub net: i64,
+}
+
+impl CashListResult {
+    pub fn new(
+        items: Vec<CashEntry>,
+        total: i64,
+        page: i64,
+        page_size: i64,
+        total_in: i64,
+        total_out: i64,
+    ) -> Self {
+        let paged = PagedResult::new(items, total, page, page_size);
+        Self {
+            items: paged.items,
+            total: paged.total,
+            page: paged.page,
+            page_size: paged.page_size,
+            total_pages: paged.total_pages,
+            fuzzy_matched: paged.fuzzy_matched,
+            total_in,
+            total_out,
+            net: total_in - total_out,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PurchaseListResult {
+    pub items: Vec<Purchase>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub total_pages: i64,
+    #[serde(default)]
+    pub fuzzy_matched: bool,
+    #[serde(default)]
+    pub total_amount: i64,
+    #[serde(default)]
+    pub total_paid: i64,
+    #[serde(default)]
+    pub total_debt: i64,
+}
+
+impl PurchaseListResult {
+    pub fn new(
+        items: Vec<Purchase>,
+        total: i64,
+        page: i64,
+        page_size: i64,
+        total_amount: i64,
+        total_paid: i64,
+        total_debt: i64,
+    ) -> Self {
+        let paged = PagedResult::new(items, total, page, page_size);
+        Self {
+            items: paged.items,
+            total: paged.total,
+            page: paged.page,
+            page_size: paged.page_size,
+            total_pages: paged.total_pages,
+            fuzzy_matched: paged.fuzzy_matched,
+            total_amount,
+            total_paid,
+            total_debt,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Roles, Auth & Users
 // ---------------------------------------------------------------------------
@@ -185,6 +268,8 @@ pub struct OnboardingStatus {
     pub has_users: bool,
     pub onboarding_completed: bool,
     pub store_name: String,
+    #[serde(default)]
+    pub logo_path: Option<String>,
     pub portable_mode: bool,
     pub data_dir: String,
 }
@@ -295,6 +380,8 @@ pub struct StoreProfile {
     pub return_prefix: String,
     pub opname_prefix: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub has_demo_data: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1487,6 +1574,8 @@ pub struct PairedDevice {
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub revoked_at: Option<String>,
+    #[serde(default)]
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

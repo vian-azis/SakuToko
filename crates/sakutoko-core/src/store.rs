@@ -48,18 +48,22 @@ fn map_store_profile(row: &Row<'_>) -> rusqlite::Result<StoreProfile> {
         return_prefix: row.get("return_prefix")?,
         opname_prefix: row.get("opname_prefix")?,
         updated_at: row.get("updated_at")?,
+        has_demo_data: false,
     })
 }
 
+fn load_store_profile_conn(conn: &Connection) -> AppResult<StoreProfile> {
+    let mut profile = conn.query_row(
+        "SELECT * FROM store_profile WHERE id = 1",
+        [],
+        map_store_profile,
+    )?;
+    profile.has_demo_data = crate::auth::has_demo_data_conn(conn)?;
+    Ok(profile)
+}
+
 pub fn get_store_profile(db: &Database) -> AppResult<StoreProfile> {
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT * FROM store_profile WHERE id = 1",
-            [],
-            map_store_profile,
-        )
-        .map_err(Into::into)
-    })
+    db.with_conn(load_store_profile_conn)
 }
 
 pub fn update_store_profile(
@@ -196,11 +200,7 @@ pub fn update_store_profile(
             ],
         )?;
 
-        let updated = tx.query_row(
-            "SELECT * FROM store_profile WHERE id = 1",
-            [],
-            map_store_profile,
-        )?;
+        let updated = load_store_profile_conn(tx)?;
         write_audit(
             tx,
             actor,
@@ -212,6 +212,56 @@ pub fn update_store_profile(
         )?;
         Ok(updated)
     })
+}
+
+pub fn clear_store_logo(db: &Database, actor: &AuthContext) -> AppResult<StoreProfile> {
+    if !actor.role.is_owner() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik yang dapat menghapus logo toko.".to_string(),
+        ));
+    }
+    let now = now_iso();
+    let (updated, old_logo_path) = db.with_tx(|tx| {
+        let old_path: Option<String> = tx
+            .query_row(
+                "SELECT logo_path FROM store_profile WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
+            "UPDATE store_profile SET logo_path = NULL, updated_at = ?1 WHERE id = 1",
+            params![now],
+        )?;
+        let updated = load_store_profile_conn(tx)?;
+        write_audit(
+            tx,
+            actor,
+            "STORE_LOGO_CLEAR",
+            "store_profile",
+            Some("1"),
+            "Logo toko dihapus",
+            old_path
+                .as_ref()
+                .map(|p| json!({ "previous_logo_path": p }))
+                .as_ref(),
+        )?;
+        Ok((updated, old_path))
+    })?;
+
+    if let Some(old_path) = old_logo_path {
+        let normalized = old_path.trim().replace('\\', "/");
+        let rel = normalized
+            .trim_start_matches('/')
+            .strip_prefix("media/")
+            .unwrap_or(normalized.trim_start_matches('/'));
+        if rel.starts_with("store/") {
+            let _ = crate::media::delete_media_file_if_safe(db.data_dir(), rel);
+        }
+    }
+
+    Ok(updated)
 }
 
 pub fn set_store_qris_image(
@@ -236,11 +286,7 @@ pub fn set_store_qris_image(
             "UPDATE store_profile SET qris_image_path = ?1, updated_at = ?2 WHERE id = 1",
             params![clean, now],
         )?;
-        let updated = tx.query_row(
-            "SELECT * FROM store_profile WHERE id = 1",
-            [],
-            map_store_profile,
-        )?;
+        let updated = load_store_profile_conn(tx)?;
         write_audit(
             tx,
             actor,
@@ -266,11 +312,7 @@ pub fn clear_store_qris_image(db: &Database, actor: &AuthContext) -> AppResult<S
             "UPDATE store_profile SET qris_image_path = NULL, updated_at = ?1 WHERE id = 1",
             params![now],
         )?;
-        let updated = tx.query_row(
-            "SELECT * FROM store_profile WHERE id = 1",
-            [],
-            map_store_profile,
-        )?;
+        let updated = load_store_profile_conn(tx)?;
         write_audit(
             tx,
             actor,

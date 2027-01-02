@@ -72,7 +72,7 @@ async fn main() {
     println!("Tekan Ctrl+C untuk menghentikan server dengan aman.");
 
     shutdown_signal().await;
-    let _ = manager.stop().await;
+    let _ = manager.shutdown().await;
     println!("Server SakuToko berhenti dengan aman.");
 }
 

@@ -216,6 +216,7 @@ export default function ProductsPage({
   const [barcodeSvg, setBarcodeSvg] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const keepOpenAfterSaveRef = useRef(false);
   const editReqIdRef = useRef(0);
 
@@ -254,6 +255,20 @@ export default function ProductsPage({
     }, 200);
     return () => clearTimeout(t);
   }, [search]);
+
+  // F2 keyboard shortcut to focus product search input
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        if (modalOpen || bulkModalOpen || labelsOpen || Boolean(deleteTarget)) return;
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modalOpen, bulkModalOpen, labelsOpen, deleteTarget]);
 
   const categoriesQuery = useQuery({
     queryKey: ['categories', false],
@@ -828,10 +843,11 @@ export default function ProductsPage({
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
           <search className="md:col-span-5">
             <Input
+              ref={searchInputRef}
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari nama, kode barang, atau barcode..."
+              placeholder="Cari nama, kode barang, atau barcode... (F2)"
               leftAddon={<Search className="h-4 w-4" aria-hidden="true" />}
               aria-label="Cari barang"
             />
@@ -998,7 +1014,7 @@ export default function ProductsPage({
                   <th className="text-right whitespace-nowrap">Stok</th>
                   <th className="hidden 2xl:table-cell whitespace-nowrap">Kedaluwarsa</th>
                   <th className="hidden 2xl:table-cell">Status</th>
-                  <th className="text-right sticky right-0 z-10 bg-[var(--surface-muted)]">
+                  <th className="text-right sticky right-0 z-10 bg-[var(--surface-muted)] border-l border-[var(--border)]">
                     Aksi
                   </th>
                 </tr>
@@ -1012,7 +1028,7 @@ export default function ProductsPage({
                   const marginRp = p.sell_price - p.buy_price_avg;
                   const marginPct = p.sell_price > 0 ? (marginRp / p.sell_price) * 100 : 0;
                   return (
-                    <tr key={p.id} className={!p.is_active ? 'opacity-65' : undefined}>
+                    <tr key={p.id} className={cn('group', !p.is_active && 'opacity-65')}>
                       <td>
                         <input
                           type="checkbox"
@@ -1022,9 +1038,9 @@ export default function ProductsPage({
                         />
                       </td>
                       <td>
-                        <div className="flex items-center gap-2.5 min-w-[160px] max-w-[260px]">
+                        <div className="flex items-start gap-2.5 min-w-[160px] max-w-[260px]">
                           {thumb && (
-                            <div className="h-9 w-9 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-center overflow-hidden shrink-0">
+                            <div className="h-9 w-9 mt-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-center overflow-hidden shrink-0">
                               <img
                                 src={thumb}
                                 alt={p.name}
@@ -1033,22 +1049,27 @@ export default function ProductsPage({
                               />
                             </div>
                           )}
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1">
-                              <p className="font-bold text-xs text-[var(--ink)] truncate">
-                                {p.name}
-                              </p>
-                              {isBundle && (
-                                <Badge tone="brand" className="px-1.5 py-0 text-[10px]">
-                                  Paket
-                                </Badge>
-                              )}
-                              {!p.is_active && (
-                                <Badge tone="neutral" className="px-1.5 py-0 text-[10px] 2xl:hidden">
-                                  Nonaktif
-                                </Badge>
-                              )}
-                            </div>
+                          <div className="min-w-0 flex-1">
+                            <p
+                              className="font-bold text-xs text-[var(--ink)] leading-snug line-clamp-2 break-words"
+                              title={p.name}
+                            >
+                              {p.name}
+                            </p>
+                            {(isBundle || !p.is_active) && (
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                                {isBundle && (
+                                  <Badge tone="brand" className="px-1.5 py-0 text-[10px]">
+                                    Paket
+                                  </Badge>
+                                )}
+                                {!p.is_active && (
+                                  <Badge tone="neutral" className="px-1.5 py-0 text-[10px] 2xl:hidden">
+                                    Nonaktif
+                                  </Badge>
+                                )}
+                              </div>
+                            )}
                             <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--ink-subtle)] font-mono">
                               <span>{p.sku}</span>
                               {p.category_name && (
@@ -1149,7 +1170,7 @@ export default function ProductsPage({
                           {p.is_active ? 'Aktif' : 'Nonaktif'}
                         </Badge>
                       </td>
-                      <td className="text-right whitespace-nowrap sticky right-0 bg-[var(--surface)]">
+                      <td className="text-right whitespace-nowrap sticky right-0 bg-[var(--surface)] group-hover:bg-[var(--surface-muted)] border-l border-[var(--border)] transition-colors">
                         <div className="inline-flex items-center gap-0.5">
                           <Button
                             size="icon"

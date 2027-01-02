@@ -7,10 +7,11 @@ use crate::db::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AuthContext, CashEntry, CashEntryFilter, CreateCashEntryRequest, CreateDebtPaymentRequest,
-    CreateOpnameRequest, CreatePurchaseRequest, DebtPayment, HppMethod, ManualStockAdjustRequest,
-    PagedResult, Purchase, PurchaseDetail, PurchaseItem, StockMovement, StockMovementFilter,
-    StockOpname, StockOpnameDetail, StockOpnameItem, UpsertOpnameCountRequest,
+    AuthContext, CashEntry, CashEntryFilter, CashListResult, CreateCashEntryRequest,
+    CreateDebtPaymentRequest, CreateOpnameRequest, CreatePurchaseRequest, DebtPayment, HppMethod,
+    ManualStockAdjustRequest, PagedResult, Purchase, PurchaseDetail, PurchaseItem,
+    PurchaseListResult, StockMovement, StockMovementFilter, StockOpname, StockOpnameDetail,
+    StockOpnameItem, UpsertOpnameCountRequest,
 };
 use crate::sales::get_active_shift_conn;
 
@@ -363,7 +364,7 @@ pub fn list_purchases(
     supplier_id: Option<&str>,
     page: i64,
     page_size: i64,
-) -> AppResult<PagedResult<Purchase>> {
+) -> AppResult<PurchaseListResult> {
     let pg = page.max(1);
     let ps = page_size.clamp(1, 200);
     let offset = (pg - 1) * ps;
@@ -387,9 +388,14 @@ pub fn list_purchases(
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let count_sql = format!("SELECT COUNT(*) FROM purchases {where_sql}");
+        let agg_sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(grand_total), 0), COALESCE(SUM(paid_amount), 0), COALESCE(SUM(debt_amount), 0) FROM purchases {where_sql}"
+        );
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-        let total: i64 = conn.query_row(&count_sql, refs.as_slice(), |r| r.get(0))?;
+        let (total, total_amount, total_paid, total_debt): (i64, i64, i64, i64) =
+            conn.query_row(&agg_sql, refs.as_slice(), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
 
         let sql = format!(
             "SELECT * FROM purchases {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?"
@@ -401,7 +407,15 @@ pub fn list_purchases(
         let items = stmt
             .query_map(refs2.as_slice(), map_purchase)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(PagedResult::new(items, total, pg, ps))
+        Ok(PurchaseListResult::new(
+            items,
+            total,
+            pg,
+            ps,
+            total_amount,
+            total_paid,
+            total_debt,
+        ))
     })
 }
 
@@ -1381,10 +1395,7 @@ pub fn create_cash_entry(
     })
 }
 
-pub fn list_cash_entries(
-    db: &Database,
-    filter: &CashEntryFilter,
-) -> AppResult<PagedResult<CashEntry>> {
+pub fn list_cash_entries(db: &Database, filter: &CashEntryFilter) -> AppResult<CashListResult> {
     let page = filter.page.unwrap_or(1).max(1);
     let page_size = filter.page_size.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1) * page_size;
@@ -1412,9 +1423,17 @@ pub fn list_cash_entries(
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let count_sql = format!("SELECT COUNT(*) FROM cash_entries {where_sql}");
+        let agg_sql = format!(
+            "SELECT COUNT(*), \
+             COALESCE(SUM(CASE WHEN entry_type = 'INCOME' THEN amount ELSE 0 END), 0), \
+             COALESCE(SUM(CASE WHEN entry_type = 'EXPENSE' THEN amount ELSE 0 END), 0) \
+             FROM cash_entries {where_sql}"
+        );
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-        let total: i64 = conn.query_row(&count_sql, refs.as_slice(), |r| r.get(0))?;
+        let (total, total_in, total_out): (i64, i64, i64) =
+            conn.query_row(&agg_sql, refs.as_slice(), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
 
         let sql = format!("SELECT * FROM cash_entries {where_sql} ORDER BY entry_date DESC, created_at DESC LIMIT ? OFFSET ?");
         args.push(Box::new(page_size));
@@ -1438,7 +1457,9 @@ pub fn list_cash_entries(
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(PagedResult::new(items, total, page, page_size))
+        Ok(CashListResult::new(
+            items, total, page, page_size, total_in, total_out,
+        ))
     })
 }
 

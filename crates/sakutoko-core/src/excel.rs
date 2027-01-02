@@ -4152,6 +4152,7 @@ BRS-1;;Duplikat Dalam File;Sembako;Zak;60000;70000;2;1;;;;\n";
             return_prefix: "RET".to_string(),
             opname_prefix: "OPN".to_string(),
             updated_at: "2026-12-31T10:00:00Z".to_string(),
+            has_demo_data: false,
         };
 
         // Empty list produces valid workbook with Ringkasan PO sheet

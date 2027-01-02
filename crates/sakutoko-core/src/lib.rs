@@ -3636,4 +3636,285 @@ mod tests {
         })
         .expect("verify trigger restored");
     }
+
+    #[test]
+    fn test_has_demo_data_lifecycle_and_safety_backup_on_clear() {
+        // 1. Toko kosong baru -> has_demo_data == false
+        let (db, owner) = setup_owner_db();
+        let initial_profile = store::get_store_profile(&db).expect("initial profile");
+        assert!(!initial_profile.has_demo_data);
+        assert!(backup::list_backups(db.data_dir())
+            .expect("backups")
+            .is_empty());
+
+        // 2. Setelah seed_demo_data -> has_demo_data == true
+        let seeded = auth::seed_demo_data(&db, &owner).expect("seed demo");
+        assert_eq!(seeded, 24);
+        let seeded_profile = store::get_store_profile(&db).expect("seeded profile");
+        assert!(seeded_profile.has_demo_data);
+
+        // 3. Setelah clear_demo_data -> has_demo_data == false DAN backup pengaman tercipta valid!
+        let safety_backup = auth::clear_demo_data(&db, &owner).expect("clear demo");
+        let cleared_profile = store::get_store_profile(&db).expect("cleared profile");
+        assert!(!cleared_profile.has_demo_data);
+
+        let backups = backup::list_backups(db.data_dir()).expect("list backups");
+        assert!(
+            backups
+                .iter()
+                .any(|b| b.file_name == safety_backup.file_name),
+            "Arsip backup pengaman sebelum clear_demo_data harus tersimpan di folder backups"
+        );
+        let manifest = backup::verify_backup(std::path::Path::new(&safety_backup.file_path))
+            .expect("verify safety backup");
+        assert_eq!(manifest.row_counts.get("products").copied(), Some(24));
+
+        // 4. Produk buatan pemilik toko nyata (walau memakai SKU mirip) tetap has_demo_data == false
+        let _real_prod = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("BRS-001".to_string()),
+                barcode: None,
+                name: "Beras Asli Toko Saya".to_string(),
+                category_id: None,
+                base_unit: "Kg".to_string(),
+                buy_price_avg: 12_000,
+                buy_price_last: None,
+                sell_price: 14_000,
+                stock_qty: 20.0,
+                min_stock: 5.0,
+                rack_location: "A1".to_string(),
+                description: "Stok asli pemilik".to_string(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: false,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: None,
+            },
+        )
+        .expect("real product");
+        let real_profile = store::get_store_profile(&db).expect("real profile");
+        assert!(!real_profile.has_demo_data);
+    }
+
+    #[test]
+    fn test_clear_store_logo_owner_only_and_deletes_file() {
+        let (db, owner) = setup_owner_db();
+        let manager = auth::create_user(
+            &db,
+            &owner,
+            &CreateUserRequest {
+                username: "mgr_logo".to_string(),
+                full_name: "Manajer Logo".to_string(),
+                role: UserRole::Manager,
+                password: "password123".to_string(),
+                pin: None,
+                phone: String::new(),
+            },
+        )
+        .expect("manager");
+        let manager_ctx = AuthContext {
+            user_id: manager.id,
+            username: manager.username,
+            full_name: manager.full_name,
+            role: UserRole::Manager,
+            device_id: None,
+            permissions: vec!["*".to_string()],
+        };
+
+        // Simpan logo valid 8x8 PNG -> WebP
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgba([20, 120, 100, 255]),
+        ));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png)
+            .expect("encode png");
+        let saved =
+            media::save_store_logo(db.data_dir(), &png_buf.into_inner()).expect("save logo");
+        let updated = store::update_store_profile(
+            &db,
+            &owner,
+            &UpdateStoreProfileRequest {
+                logo_path: Some(saved.relative_path.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("set logo");
+        assert_eq!(
+            updated.logo_path.as_deref(),
+            Some(saved.relative_path.as_str())
+        );
+        assert!(media::read_media_bytes(db.data_dir(), &saved.relative_path).is_ok());
+
+        // Manajer dilarang menghapus logo
+        assert!(matches!(
+            store::clear_store_logo(&db, &manager_ctx),
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Pemilik berhasil menghapus logo beserta berkasnya
+        let cleared = store::clear_store_logo(&db, &owner).expect("owner clears logo");
+        assert!(cleared.logo_path.is_none());
+        assert!(media::read_media_bytes(db.data_dir(), &saved.relative_path).is_err());
+
+        let audits = auth::list_audit_logs(
+            &db,
+            &AuditFilter {
+                action: Some("STORE_LOGO_CLEAR".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("audit");
+        assert_eq!(audits.total, 1);
+    }
+
+    #[test]
+    fn test_cash_and_purchase_list_period_aggregates_span_all_pages() {
+        let (db, owner) = setup_owner_db();
+        let sup = store::create_supplier(
+            &db,
+            &owner,
+            &UpsertSupplierRequest {
+                code: Some("SUP-AGG".to_string()),
+                name: "Supplier Uji Agregat".to_string(),
+                contact_person: "Pak Agus".to_string(),
+                phone: "0812345".to_string(),
+                address: "Jl. Gudang".to_string(),
+                notes: String::new(),
+                is_active: true,
+            },
+        )
+        .expect("supplier");
+        let prod = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("AGG-001".to_string()),
+                barcode: None,
+                name: "Barang Uji Agregat".to_string(),
+                category_id: None,
+                base_unit: "Pcs".to_string(),
+                buy_price_avg: 10_000,
+                buy_price_last: None,
+                sell_price: 15_000,
+                stock_qty: 0.0,
+                min_stock: 1.0,
+                rack_location: String::new(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: false,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: None,
+            },
+        )
+        .expect("prod");
+
+        // 3 transaksi kas pada periode yang sama
+        for (etype, cat, amt, date) in [
+            ("INCOME", "Modal Tambahan", 250_000, "2026-06-10"),
+            ("EXPENSE", "Listrik", 60_000, "2026-06-11"),
+            ("EXPENSE", "Plastik", 40_000, "2026-06-12"),
+        ] {
+            inventory::create_cash_entry(
+                &db,
+                &owner,
+                &CreateCashEntryRequest {
+                    entry_type: etype.to_string(),
+                    category: cat.to_string(),
+                    amount: amt,
+                    payment_method: "CASH".to_string(),
+                    description: cat.to_string(),
+                    entry_date: Some(date.to_string()),
+                },
+            )
+            .expect("cash entry");
+        }
+
+        let cash_p1 = inventory::list_cash_entries(
+            &db,
+            &CashEntryFilter {
+                date_from: Some("2026-06-01".to_string()),
+                date_to: Some("2026-06-30".to_string()),
+                page: Some(1),
+                page_size: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("cash page 1");
+        assert_eq!(cash_p1.items.len(), 1);
+        assert_eq!(cash_p1.total, 3);
+        assert_eq!(cash_p1.total_in, 250_000);
+        assert_eq!(cash_p1.total_out, 100_000);
+        assert_eq!(cash_p1.net, 150_000);
+
+        let cash_p2 = inventory::list_cash_entries(
+            &db,
+            &CashEntryFilter {
+                date_from: Some("2026-06-01".to_string()),
+                date_to: Some("2026-06-30".to_string()),
+                page: Some(2),
+                page_size: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("cash page 2");
+        assert_eq!(cash_p2.items.len(), 1);
+        assert_eq!(cash_p2.total_in, 250_000);
+        assert_eq!(cash_p2.total_out, 100_000);
+        assert_eq!(cash_p2.net, 150_000);
+
+        // 3 transaksi pembelian/kulakan (bayar lunas, sebagian kasbon, penuh kasbon)
+        for (qty, paid, method) in [
+            (10.0, 100_000, "CASH"),
+            (5.0, 20_000, "DEBT"),
+            (4.0, 0, "DEBT"),
+        ] {
+            inventory::create_purchase(
+                &db,
+                &owner,
+                &CreatePurchaseRequest {
+                    supplier_id: Some(sup.id.clone()),
+                    invoice_ref: String::new(),
+                    hpp_method: None,
+                    payment_method: method.to_string(),
+                    discount_amount: 0,
+                    tax_amount: 0,
+                    paid_amount: Some(paid),
+                    due_date: None,
+                    notes: String::new(),
+                    items: vec![PurchaseItemInput {
+                        product_id: prod.product.id.clone(),
+                        unit_name: None,
+                        qty,
+                        unit_cost: 10_000,
+                        expired_date: None,
+                    }],
+                },
+            )
+            .expect("purchase");
+        }
+
+        let po_p1 = inventory::list_purchases(&db, None, None, Some(&sup.id), 1, 1).expect("po p1");
+        assert_eq!(po_p1.items.len(), 1);
+        assert_eq!(po_p1.total, 3);
+        assert_eq!(po_p1.total_amount, 190_000);
+        assert_eq!(po_p1.total_paid, 120_000);
+        assert_eq!(po_p1.total_debt, 70_000);
+
+        let po_p2 = inventory::list_purchases(&db, None, None, Some(&sup.id), 2, 1).expect("po p2");
+        assert_eq!(po_p2.items.len(), 1);
+        assert_eq!(po_p2.total_amount, 190_000);
+        assert_eq!(po_p2.total_paid, 120_000);
+        assert_eq!(po_p2.total_debt, 70_000);
+    }
 }

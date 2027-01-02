@@ -12,6 +12,7 @@ import type {
   BarcodeLookupResult,
   CashEntry,
   CashEntryFilter,
+  CashListResult,
   CashierShift,
   Category,
   CheckoutRequest,
@@ -55,8 +56,8 @@ import type {
   ProductDetail,
   ProductFilter,
   ProfitLossReport,
-  Purchase,
   PurchaseDetail,
+  PurchaseListResult,
   RawPrinterActionResult,
   RealtimeEvent,
   RemotePrintResult,
@@ -90,6 +91,7 @@ import type {
   VoidSaleRequest,
   WhatsappMessageResponse,
   WifiDiagnostics,
+  WifiFirewallResult,
   WifiPermission,
   WifiServerStatus,
 } from '../types';
@@ -110,6 +112,8 @@ export function isTauri(): boolean {
   if (typeof window === 'undefined') return false;
   return Boolean(window.__TAURI_INTERNALS__?.invoke || window.__TAURI__?.core?.invoke);
 }
+
+export const isTauriRuntime = isTauri;
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const invokeFn = window.__TAURI_INTERNALS__?.invoke ?? window.__TAURI__?.core?.invoke;
@@ -135,13 +139,37 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   }
 }
 
-function getApiBase(): string {
+export function getLocalServerOrigin(): string {
   if (typeof window === 'undefined') return '';
-  if (isTauri()) {
+  if (isTauriRuntime()) {
     const port = useAppStore.getState().apiPort || 8787;
     return `http://127.0.0.1:${port}`;
   }
+  return window.location.origin;
+}
+
+function getApiBase(): string {
+  if (typeof window === 'undefined') return '';
+  if (isTauriRuntime()) {
+    return getLocalServerOrigin();
+  }
   return '';
+}
+
+function normalizeWifiStatus(status: WifiServerStatus): WifiServerStatus {
+  const activePort = status.local_port || status.port;
+  if (typeof activePort === 'number' && activePort > 0) {
+    useAppStore.getState().setApiPort(activePort);
+  }
+  const clients =
+    typeof status.connected_clients === 'number'
+      ? status.connected_clients
+      : (status.connected_ws_clients ?? 0);
+  return {
+    ...status,
+    connected_clients: clients,
+    connected_ws_clients: status.connected_ws_clients ?? clients,
+  };
 }
 
 type MobileAuthExpiredListener = (reason?: string) => void;
@@ -285,11 +313,15 @@ async function request<T>(path: string, opts: HttpOptions = {}): Promise<T> {
 }
 
 export function resolveMediaUrl(path: string | null | undefined): string | null {
-  if (!path) return null;
-  if (/^(https?:|data:|blob:)/.test(path)) return path;
-  if (path.startsWith('/api/media/') || path.startsWith('/media/')) return `${getApiBase()}${path}`;
-  if (path.startsWith('/')) return `${getApiBase()}${path}`;
-  return `${getApiBase()}/api/media/${path}`;
+  const trimmed = path?.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|data:|blob:)/.test(trimmed)) return trimmed;
+  const normalized = trimmed.replace(/\\/g, '/');
+  if (normalized.startsWith('/api/media/') || normalized.startsWith('/media/')) {
+    return `${getApiBase()}${normalized}`;
+  }
+  if (normalized.startsWith('/')) return `${getApiBase()}${normalized}`;
+  return `${getApiBase()}/api/media/${normalized}`;
 }
 
 export function downloadBlob(blob: Blob, fileName: string): void {
@@ -378,7 +410,14 @@ export const api = {
         method: 'POST',
         tauriCmd: 'seed_demo_data',
       }),
-    restoreBackup: (file: File) => {
+    restoreBackup: async (file: File): Promise<BackupManifest> => {
+      if (isTauriRuntime()) {
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        return tauriInvoke<BackupManifest>('onboarding_restore_backup', {
+          fileName: file.name,
+          bytes,
+        });
+      }
       const fd = new FormData();
       fd.append('file', file);
       return request<BackupManifest>('/api/onboarding/restore-backup', {
@@ -447,6 +486,11 @@ export const api = {
         body: fd,
       });
     },
+    deleteLogo: () =>
+      request<StoreProfile>('/api/store/logo', {
+        method: 'DELETE',
+        tauriCmd: 'delete_store_logo',
+      }),
     uploadQrisImage: (file: File) => {
       const fd = new FormData();
       fd.append('file', file);
@@ -644,7 +688,7 @@ export const api = {
   // Products & Media
   products: {
     list: (filter?: ProductFilter, preferDeviceToken = false) =>
-      request<PagedResult<Product>>('/api/products', {
+      request<PagedResult<ProductDetail>>('/api/products', {
         query: filter,
         preferDeviceToken,
         tauriCmd: 'list_products',
@@ -805,7 +849,7 @@ export const api = {
   // Purchases
   purchases: {
     list: (params?: { date_from?: string; date_to?: string; supplier_id?: string; page?: number; page_size?: number }) =>
-      request<PagedResult<Purchase>>('/api/purchases', {
+      request<PurchaseListResult>('/api/purchases', {
         query: params,
         tauriCmd: 'list_purchases',
         tauriArgs: params,
@@ -898,7 +942,7 @@ export const api = {
   },
   cashEntries: {
     list: (filter?: CashEntryFilter) =>
-      request<PagedResult<CashEntry>>('/api/cash-entries', {
+      request<CashListResult>('/api/cash-entries', {
         query: filter,
         tauriCmd: 'list_cash_entries',
         tauriArgs: { filter },
@@ -1107,7 +1151,14 @@ export const api = {
         tauriCmd: 'restore_backup',
         tauriArgs: { fileName },
       }),
-    uploadRestore: (file: File) => {
+    uploadRestore: async (file: File): Promise<BackupManifest> => {
+      if (isTauriRuntime()) {
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        return tauriInvoke<BackupManifest>('upload_restore_backup', {
+          fileName: file.name,
+          bytes,
+        });
+      }
       const fd = new FormData();
       fd.append('file', file);
       return request<BackupManifest>('/api/backups/upload-restore', {
@@ -1123,26 +1174,49 @@ export const api = {
 
   // Local WiFi Companion Hub
   wifi: {
-    status: () =>
-      request<WifiServerStatus>('/api/wifi/status', {
-        tauriCmd: 'wifi_status',
-      }),
+    status: async () =>
+      normalizeWifiStatus(
+        await request<WifiServerStatus>('/api/wifi/status', {
+          tauriCmd: 'wifi_status',
+        }),
+      ),
     diagnostics: () =>
       request<WifiDiagnostics>('/api/wifi/diagnostics', {
         tauriCmd: 'wifi_diagnostics',
       }),
-    start: (port?: number) =>
-      request<WifiServerStatus>('/api/wifi/start', {
-        method: 'POST',
-        body: port ? { port } : {},
-        tauriCmd: 'wifi_start',
-        tauriArgs: { port },
-      }),
-    stop: () =>
-      request<WifiServerStatus>('/api/wifi/stop', {
-        method: 'POST',
-        tauriCmd: 'wifi_stop',
-      }),
+    start: async (port?: number) =>
+      normalizeWifiStatus(
+        await request<WifiServerStatus>('/api/wifi/start', {
+          method: 'POST',
+          body: port ? { port } : {},
+          tauriCmd: 'wifi_start',
+          tauriArgs: { port },
+        }),
+      ),
+    stop: async () =>
+      normalizeWifiStatus(
+        await request<WifiServerStatus>('/api/wifi/stop', {
+          method: 'POST',
+          tauriCmd: 'wifi_stop',
+        }),
+      ),
+    allowFirewall: async (): Promise<WifiFirewallResult> => {
+      if (isTauriRuntime()) {
+        const res = await tauriInvoke<WifiFirewallResult | string>('wifi_allow_firewall', {});
+        if (typeof res === 'string') {
+          return { ok: true, message: res };
+        }
+        return {
+          ok: res?.ok ?? true,
+          message: res?.message,
+        };
+      }
+      throw new ApiError(
+        'Pengaturan izin Windows Firewall otomatis hanya tersedia di aplikasi desktop SakuToko.',
+        400,
+        'DESKTOP_ONLY',
+      );
+    },
     createPairing: (data: {
       role: UserRole;
       permissions: WifiPermission[];

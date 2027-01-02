@@ -12,8 +12,8 @@ use crate::db::{
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AuditFilter, AuditLog, AuthContext, CreateUserRequest, LoginPasswordRequest, LoginPinRequest,
-    LoginResponse, OnboardingRequest, OnboardingStatus, PagedResult, PairedDevice,
+    AuditFilter, AuditLog, AuthContext, BackupInfo, CreateUserRequest, LoginPasswordRequest,
+    LoginPinRequest, LoginResponse, OnboardingRequest, OnboardingStatus, PagedResult, PairedDevice,
     PairingCodeRecord, UpdateUserRequest, User, UserRole,
 };
 
@@ -87,16 +87,17 @@ fn map_user(row: &Row<'_>) -> rusqlite::Result<User> {
 pub fn onboarding_status(db: &Database) -> AppResult<OnboardingStatus> {
     db.with_conn(|conn| {
         let user_count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
-        let (store_name, completed): (String, i64) = conn.query_row(
-            "SELECT name, onboarding_completed FROM store_profile WHERE id = 1",
+        let (store_name, completed, logo_path): (String, i64, Option<String>) = conn.query_row(
+            "SELECT name, onboarding_completed, logo_path FROM store_profile WHERE id = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         Ok(OnboardingStatus {
             initialized: user_count > 0 && completed != 0,
             has_users: user_count > 0,
             onboarding_completed: completed != 0,
             store_name,
+            logo_path,
             portable_mode: db.is_portable(),
             data_dir: db.data_dir().to_string_lossy().to_string(),
         })
@@ -658,6 +659,7 @@ fn map_paired_device(row: &Row<'_>) -> rusqlite::Result<PairedDevice> {
         created_at: row.get("created_at")?,
         last_seen_at: row.get("last_seen_at")?,
         revoked_at: row.get("revoked_at")?,
+        online: false,
     })
 }
 
@@ -1284,15 +1286,60 @@ pub fn seed_demo_data(db: &Database, actor: &AuthContext) -> AppResult<usize> {
     })
 }
 
+/// Daftar SKU produk contoh resmi yang dibuat oleh `seed_demo_data`.
+pub const DEMO_PRODUCT_SKUS: &[&str] = &[
+    "BRS-001", "BRS-002", "GUL-001", "TPG-001", "TLR-001", "MYK-001", "MYK-002", "KCP-001",
+    "GRM-001", "PYD-001", "MIE-001", "MIE-002", "MIE-003", "SRD-001", "MNM-001", "MNM-002",
+    "MNM-003", "MNM-004", "PPK-001", "PPK-002", "BNH-001", "OBT-001", "RMH-001", "RMH-002",
+];
+
+/// Memeriksa apakah database saat ini masih mengandung data contoh hasil `seed_demo_data`.
+/// Mengembalikan `false` pada toko kosong atau setelah `clear_demo_data`, serta menghindari
+/// positif palsu bila pemilik toko nyata kebetulan memakai SKU serupa tanpa jejak seeder.
+pub fn has_demo_data_conn(conn: &Connection) -> rusqlite::Result<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM products
+            WHERE sku IN (
+                'BRS-001','BRS-002','GUL-001','TPG-001','TLR-001',
+                'MYK-001','MYK-002','KCP-001','GRM-001','PYD-001',
+                'MIE-001','MIE-002','MIE-003','SRD-001',
+                'MNM-001','MNM-002','MNM-003','MNM-004',
+                'PPK-001','PPK-002','BNH-001','OBT-001',
+                'RMH-001','RMH-002'
+            )
+            AND description LIKE 'Produk contoh SakuToko - %'
+        ) OR EXISTS(
+            SELECT 1 FROM stock_movements WHERE reference_type = 'demo_seed'
+        ) OR EXISTS(
+            SELECT 1 FROM sales WHERE invoice_no = 'INV-DEMO-KB01'
+        ) OR EXISTS(
+            SELECT 1 FROM purchases WHERE purchase_no = 'PO-DEMO-0001'
+        )",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 /// Menghapus seluruh data contoh/transaksional & katalog dalam satu transaksi atomik
 /// (hanya untuk Pemilik), sambil mempertahankan profil toko, akun pengguna, rekening toko,
 /// perangkat HP terhubung, pengaturan aplikasi (`app_kv`), dan riwayat aktivitas (`audit_logs`).
-pub fn clear_demo_data(db: &Database, actor: &AuthContext) -> AppResult<()> {
+/// Secara otomatis membuat arsip backup pengaman terlebih dahulu sebelum mengosongkan tabel.
+pub fn clear_demo_data(db: &Database, actor: &AuthContext) -> AppResult<BackupInfo> {
     if !actor.role.is_owner() {
         return Err(AppError::Forbidden(
             "Hanya Pemilik yang dapat membersihkan data contoh.".to_string(),
         ));
     }
+
+    // Buat snapshot pengaman penuh sebelum menghapus data operasional.
+    let safety_backup = crate::backup::create_backup(
+        db,
+        None,
+        "Backup pengaman otomatis sebelum reset data toko",
+        false,
+    )?;
 
     db.with_tx(|tx| {
         // Lepas sementara trigger anti-hapus pada stock_movements di dalam transaksi atomik ini,
@@ -1343,9 +1390,11 @@ pub fn clear_demo_data(db: &Database, actor: &AuthContext) -> AppResult<()> {
             "store_profile",
             Some("1"),
             "Membersihkan seluruh data contoh (barang, transaksi, dan relasi) untuk mulai dari awal",
-            None,
+            Some(&json!({ "safety_backup": safety_backup.file_name })),
         )?;
 
         Ok(())
-    })
+    })?;
+
+    Ok(safety_backup)
 }

@@ -131,7 +131,7 @@ export function ColorThemePicker({
             title={`${opt.name}: ${opt.description}`}
             onClick={() => setColorTheme(opt.id)}
             className={cn(
-              'flex h-10 w-10 items-center justify-center rounded-full border-2 transition-transform cursor-pointer',
+              'flex h-11 w-11 items-center justify-center rounded-full border-2 transition-transform cursor-pointer',
               active
                 ? 'border-[var(--ink)] scale-105'
                 : 'border-transparent hover:scale-105',
@@ -216,7 +216,7 @@ export function ThemeToggle({
           : `Mode ${resolvedTheme === 'dark' ? 'Gelap' : 'Terang'}, klik untuk ubah`
       }
       className={cn(
-        'inline-flex h-10 w-10 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] transition-colors cursor-pointer',
+        'inline-flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] transition-colors cursor-pointer',
         className,
       )}
     >

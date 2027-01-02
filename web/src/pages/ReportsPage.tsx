@@ -191,7 +191,14 @@ export default function ReportsPage({
   // Report Data
   const [profitLoss, setProfitLoss] = useState<ProfitLossReport | null>(null);
   const [salesSummary, setSalesSummary] = useState<SalesSummaryReport | null>(null);
-  const [purchases, setPurchases] = useState<{ items: Purchase[]; total: number; page: number }>({
+  const [purchases, setPurchases] = useState<{
+    items: Purchase[];
+    total: number;
+    page: number;
+    total_amount?: number;
+    total_paid?: number;
+    total_debt?: number;
+  }>({
     items: [],
     total: 0,
     page: 1,
@@ -253,7 +260,14 @@ export default function ReportsPage({
       } else if (tab === 'purchases') {
         const res = await api.purchases.list({ ...filter, page: purchasePage, page_size: 20 });
         if (loadSeqRef.current !== reqId) return;
-        setPurchases({ items: res.items, total: res.total, page: res.page });
+        setPurchases({
+          items: res.items,
+          total: res.total,
+          page: res.page,
+          total_amount: res.total_amount ?? res.summary?.total_amount,
+          total_paid: res.total_paid ?? res.summary?.total_paid,
+          total_debt: res.total_debt ?? res.summary?.total_debt,
+        });
       } else if (tab === 'inventory') {
         const data = await api.reports.inventoryValuation();
         if (loadSeqRef.current !== reqId) return;
@@ -405,11 +419,20 @@ export default function ReportsPage({
   }, [shifts.items]);
 
   const purchaseSummary = useMemo(() => {
-    const grandTotal = purchases.items.reduce((a, p) => a + p.grand_total, 0);
-    const paidTotal = purchases.items.reduce((a, p) => a + p.paid_amount, 0);
-    const debtTotal = purchases.items.reduce((a, p) => a + p.debt_amount, 0);
-    return { grandTotal, paidTotal, debtTotal };
-  }, [purchases.items]);
+    const pageGrand = purchases.items.reduce((a, p) => a + p.grand_total, 0);
+    const pagePaid = purchases.items.reduce((a, p) => a + p.paid_amount, 0);
+    const pageDebt = purchases.items.reduce((a, p) => a + p.debt_amount, 0);
+    const hasBackendTotals =
+      typeof purchases.total_amount === 'number' ||
+      typeof purchases.total_paid === 'number' ||
+      typeof purchases.total_debt === 'number';
+    return {
+      grandTotal: typeof purchases.total_amount === 'number' ? purchases.total_amount : pageGrand,
+      paidTotal: typeof purchases.total_paid === 'number' ? purchases.total_paid : pagePaid,
+      debtTotal: typeof purchases.total_debt === 'number' ? purchases.total_debt : pageDebt,
+      hasBackendTotals,
+    };
+  }, [purchases]);
 
   // Distinct semantic colors for Laba Rugi chart bars (Omzet, Harga Modal, Biaya, Laba Bersih)
   const profitChartData = useMemo(() => {
@@ -562,7 +585,7 @@ export default function ReportsPage({
         {store?.address && <p className="text-xs text-slate-700">{store.address}</p>}
         <p className="mt-1 text-sm font-semibold text-black">{TAB_TITLES[tab]}</p>
         <p className="text-xs text-slate-600">
-          Periode: {dateFrom ? formatDateIndo(dateFrom) : 'Awal'} s/d{' '}
+          Periode: {dateFrom ? formatDateIndo(dateFrom) : 'Awal'} s.d.{' '}
           {dateTo ? formatDateIndo(dateTo) : 'Sekarang'}
         </p>
       </div>
@@ -680,7 +703,7 @@ export default function ReportsPage({
                 }}
                 className="min-h-10 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 px-2.5 text-xs text-[var(--ink)]"
               />
-              <span className="text-[var(--ink-subtle)]">s/d</span>
+              <span className="text-[var(--ink-subtle)]">s.d.</span>
               <input
                 type="date"
                 aria-label="Tanggal selesai"
@@ -1183,13 +1206,13 @@ export default function ReportsPage({
             items={[
               {
                 label: 'Total Faktur',
-                value: formatNumber(purchases.items.length, 0),
-                sub: `Dari total ${purchases.total} faktur`,
+                value: formatNumber(purchases.total, 0),
+                sub: `${purchases.items.length} tampil di halaman ini`,
               },
               {
                 label: 'Nilai Kulakan',
                 value: formatRupiah(purchaseSummary.grandTotal),
-                sub: 'Pada halaman ini',
+                sub: purchaseSummary.hasBackendTotals ? 'Total periode terpilih' : 'Pada halaman ini',
                 tone: 'brand',
               },
               {
@@ -1438,7 +1461,7 @@ export default function ReportsPage({
                             <div>{formatDateTimeIndo(sh.opened_at)}</div>
                             {sh.closed_at && (
                               <div className="text-[var(--ink-subtle)]">
-                                s/d {formatDateTimeIndo(sh.closed_at)}
+                                s.d. {formatDateTimeIndo(sh.closed_at)}
                               </div>
                             )}
                           </td>
@@ -1693,7 +1716,7 @@ export default function ReportsPage({
                   size="sm"
                   onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, 'a4')}
                 >
-                  Faktur A4
+                  Nota A4
                 </Button>
               </div>
             </div>

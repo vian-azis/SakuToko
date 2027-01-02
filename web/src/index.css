@@ -604,6 +604,25 @@ body {
   .tl-touch {
     min-height: 44px;
   }
+
+  /* Native Top-Layer manual popover reset for ToastViewport (prevents UA centering/borders) */
+  .tl-toast-viewport[popover] {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    overflow: visible;
+    width: auto;
+    height: auto;
+    max-width: none;
+    max-height: none;
+    inset: auto;
+  }
+
+  .tl-toast-viewport[popover]::backdrop {
+    display: none;
+  }
 }
 
 /* Accessible visually hidden utility */

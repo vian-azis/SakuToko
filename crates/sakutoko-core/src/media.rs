@@ -298,6 +298,29 @@ pub fn read_media_bytes(data_dir: &Path, relative_path: &str) -> AppResult<Vec<u
     fs::read(&canon_target).map_err(Into::into)
 }
 
+/// Menghapus satu berkas media di dalam `data_dir/media/<relative_path>` secara aman
+/// (terlindungi dari path traversal). Mengembalikan `true` jika berkas berhasil dihapus.
+pub fn delete_media_file_if_safe(data_dir: &Path, relative_path: &str) -> bool {
+    let media_root = data_dir.join("media");
+    let Ok(rel) = normalize_rel_media_path(relative_path) else {
+        return false;
+    };
+    let candidate = media_root.join(&rel);
+    if !candidate.exists() {
+        return false;
+    }
+    let Ok(canon_root) = fs::canonicalize(&media_root) else {
+        return false;
+    };
+    let Ok(canon_target) = fs::canonicalize(&candidate) else {
+        return false;
+    };
+    if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+        return false;
+    }
+    fs::remove_file(&canon_target).is_ok()
+}
+
 /// Menghapus berkas gambar di `media/products`, `media/store`, dan `media/qris` yang sudah tidak direferensikan DB.
 pub fn delete_orphan_media(db: &Database) -> AppResult<usize> {
     let referenced: HashSet<String> = db.with_conn(|conn| {

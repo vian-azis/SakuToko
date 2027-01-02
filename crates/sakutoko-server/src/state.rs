@@ -50,6 +50,7 @@ pub struct SessionEntry {
 #[derive(Debug, Clone)]
 pub struct ServerRuntimeInfo {
     pub running: bool,
+    pub lan_enabled: bool,
     pub host: String,
     pub port: u16,
 }
@@ -59,11 +60,20 @@ pub struct WifiServerStatus {
     pub running: bool,
     pub host: String,
     pub port: u16,
+    pub bind_addr: String,
     pub lan_ips: Vec<String>,
     pub primary_ip: String,
     pub url: String,
     pub connected_clients: usize,
     pub active_devices: usize,
+    pub is_loopback_only: bool,
+    pub lan_enabled: bool,
+    pub local_port: u16,
+}
+
+pub fn is_lan_host(host: &str) -> bool {
+    let h = host.trim();
+    !h.is_empty() && h != "127.0.0.1" && h != "::1" && !h.eq_ignore_ascii_case("localhost")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,9 +166,12 @@ pub struct AppState {
     pub sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
     pub events_tx: broadcast::Sender<String>,
     pub revoked_tx: broadcast::Sender<String>,
+    pub ws_shutdown_tx: broadcast::Sender<()>,
     pub connected_ws: Arc<AtomicUsize>,
     pub runtime: Arc<RwLock<ServerRuntimeInfo>>,
     pub startup_notice: Arc<RwLock<Option<String>>>,
+    last_display_snapshot: Arc<RwLock<Option<(Value, Instant)>>>,
+    connected_devices: Arc<RwLock<HashMap<String, usize>>>,
     remote_print_hook: Arc<RwLock<Option<RemotePrintHook>>>,
     list_printers_hook: Arc<RwLock<Option<ListPrintersHook>>>,
     pair_attempts: Arc<Mutex<PairAttemptTracker>>,
@@ -178,19 +191,24 @@ impl AppState {
         let _ = load_or_create_hmac_secret(&db)?;
         let (events_tx, _) = broadcast::channel(512);
         let (revoked_tx, _) = broadcast::channel(64);
+        let (ws_shutdown_tx, _) = broadcast::channel(16);
         Ok(Self {
             db,
             web_dist,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
             revoked_tx,
+            ws_shutdown_tx,
             connected_ws: Arc::new(AtomicUsize::new(0)),
             runtime: Arc::new(RwLock::new(ServerRuntimeInfo {
                 running: false,
+                lan_enabled: false,
                 host,
                 port,
             })),
             startup_notice: Arc::new(RwLock::new(None)),
+            last_display_snapshot: Arc::new(RwLock::new(None)),
+            connected_devices: Arc::new(RwLock::new(HashMap::new())),
             remote_print_hook: Arc::new(RwLock::new(None)),
             list_printers_hook: Arc::new(RwLock::new(None)),
             pair_attempts: Arc::new(Mutex::new(PairAttemptTracker::default())),
@@ -198,6 +216,73 @@ impl AppState {
             recent_pairings: Arc::new(Mutex::new(HashMap::new())),
             last_device_touch: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn set_display_snapshot(&self, snapshot: Value) {
+        *self.last_display_snapshot.write() = Some((snapshot, Instant::now()));
+    }
+
+    /// Mengembalikan snapshot layar pembeli terakhir bila masih relevan untuk replay:
+    /// - mode `paid`: valid < 15 detik
+    /// - mode `cart`: valid < 30 menit
+    /// - mode `idle`: selalu valid agar tablet yang baru reconnect ikut bersih
+    pub fn get_recent_display_snapshot(&self) -> Option<Value> {
+        let guard = self.last_display_snapshot.read();
+        let (snapshot, updated_at) = guard.as_ref()?;
+        let elapsed = updated_at.elapsed();
+        let mode = snapshot
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cart")
+            .to_ascii_lowercase();
+        let fresh = match mode.as_str() {
+            "paid" => elapsed < Duration::from_secs(15),
+            "cart" => elapsed < Duration::from_secs(30 * 60),
+            "idle" => true,
+            _ => elapsed < Duration::from_secs(30 * 60),
+        };
+        if fresh {
+            Some(snapshot.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_device_connected(&self, device_id: &str) {
+        let mut map = self.connected_devices.write();
+        *map.entry(device_id.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn mark_device_disconnected(&self, device_id: &str) {
+        let mut map = self.connected_devices.write();
+        if let Some(cnt) = map.get_mut(device_id) {
+            if *cnt <= 1 {
+                map.remove(device_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    pub fn is_device_online(&self, device_id: &str) -> bool {
+        self.connected_devices
+            .read()
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub fn online_device_count(&self) -> usize {
+        self.connected_devices
+            .read()
+            .values()
+            .filter(|&&cnt| cnt > 0)
+            .count()
+    }
+
+    pub fn clear_connected_devices(&self) {
+        self.connected_devices.write().clear();
     }
 
     pub fn set_startup_notice(&self, notice: Option<String>) {
@@ -493,6 +578,7 @@ impl AppState {
     pub fn on_database_restored(&self) {
         self.recent_pairings.lock().clear();
         self.last_device_touch.lock().clear();
+        *self.last_display_snapshot.write() = None;
 
         let active_devices: std::collections::HashSet<String> = auth::list_paired_devices(&self.db)
             .unwrap_or_default()
@@ -525,8 +611,14 @@ impl AppState {
     }
 
     pub fn set_running(&self, running: bool, host: String, port: u16) {
+        let lan_enabled = running && is_lan_host(&host);
+        self.set_running_mode(running, lan_enabled, host, port);
+    }
+
+    pub fn set_running_mode(&self, running: bool, lan_enabled: bool, host: String, port: u16) {
         let mut rt = self.runtime.write();
         rt.running = running;
+        rt.lan_enabled = lan_enabled;
         rt.host = host;
         rt.port = port;
     }
@@ -537,6 +629,44 @@ impl AppState {
 
     pub fn connected_ws_count(&self) -> usize {
         self.connected_ws.load(Ordering::Relaxed)
+    }
+
+    pub fn build_wifi_status(&self) -> AppResult<WifiServerStatus> {
+        let rt = self.runtime_info();
+        let lan_ips = detect_lan_ips();
+        let primary_ip = lan_ips
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let is_loopback_only = !rt.lan_enabled || primary_ip == "127.0.0.1";
+        let url = if rt.lan_enabled && primary_ip != "127.0.0.1" {
+            format!("http://{primary_ip}:{}", rt.port)
+        } else {
+            format!("http://127.0.0.1:{}", rt.port)
+        };
+        let active_devices = auth::list_paired_devices(&self.db)?
+            .into_iter()
+            .filter(|d| d.approved && d.revoked_at.is_none())
+            .count();
+        let connected_clients = if rt.running && rt.lan_enabled {
+            self.online_device_count()
+        } else {
+            0
+        };
+        Ok(WifiServerStatus {
+            running: rt.running,
+            host: rt.host.clone(),
+            port: rt.port,
+            bind_addr: format!("{}:{}", rt.host, rt.port),
+            lan_ips,
+            primary_ip,
+            url,
+            connected_clients,
+            active_devices,
+            is_loopback_only,
+            lan_enabled: rt.lan_enabled,
+            local_port: rt.port,
+        })
     }
 
     pub fn get_or_create_display_token(&self) -> AppResult<String> {

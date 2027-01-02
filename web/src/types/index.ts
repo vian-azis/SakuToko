@@ -88,6 +88,7 @@ export interface OnboardingStatus {
   has_users: boolean;
   onboarding_completed: boolean;
   store_name: string;
+  logo_path?: string | null;
   portable_mode: boolean;
   data_dir: string;
 }
@@ -156,6 +157,7 @@ export interface StoreProfile {
   last_auto_backup_at: string | null;
   hpp_method: HppMethod;
   onboarding_completed: boolean;
+  has_demo_data?: boolean;
   invoice_prefix: string;
   purchase_prefix: string;
   return_prefix: string;
@@ -666,6 +668,19 @@ export interface PurchaseDetail {
   items: PurchaseItem[];
 }
 
+export interface PurchaseListSummary {
+  total_amount?: number;
+  total_paid?: number;
+  total_debt?: number;
+}
+
+export type PurchaseListResult = PagedResult<Purchase> & {
+  total_amount?: number;
+  total_paid?: number;
+  total_debt?: number;
+  summary?: PurchaseListSummary;
+};
+
 export interface PurchaseItemInput {
   product_id: string;
   unit_name?: string;
@@ -844,6 +859,19 @@ export interface CashEntryFilter {
   page?: number;
   page_size?: number;
 }
+
+export interface CashListSummary {
+  total_in?: number;
+  total_out?: number;
+  net?: number;
+}
+
+export type CashListResult = PagedResult<CashEntry> & {
+  total_in?: number;
+  total_out?: number;
+  net?: number;
+  summary?: CashListSummary;
+};
 
 export interface ReportFilter {
   date_from?: string;
@@ -1176,10 +1204,23 @@ export interface WifiServerStatus {
   running: boolean;
   host?: string;
   port: number;
+  local_port?: number;
   lan_ips: string[];
+  primary_ip?: string;
+  url?: string;
+  bind_addr?: string;
+  connected_clients: number;
   connected_ws_clients?: number;
+  active_devices?: number;
   paired_device_count?: number;
   uptime_secs?: number;
+  is_loopback_only?: boolean;
+  lan_enabled?: boolean;
+}
+
+export interface WifiFirewallResult {
+  ok: boolean;
+  message?: string;
 }
 
 export interface PairingCodeResponse {
@@ -1196,6 +1237,7 @@ export interface PairExchangeResponse {
   token: string;
   device: PairedDevice;
   store_name?: string;
+  store_logo_path?: string | null;
 }
 
 export interface MobileMeResponse {
@@ -1203,6 +1245,7 @@ export interface MobileMeResponse {
   device: PairedDevice;
   staff_user?: User | null;
   store_name?: string;
+  store_logo_path?: string | null;
   server_time?: string;
 }
 

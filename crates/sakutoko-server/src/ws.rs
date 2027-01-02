@@ -1,5 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -43,19 +42,29 @@ fn default_mode() -> String {
     "pos".to_string()
 }
 
-/// Guard RAII agar penghitung koneksi WebSocket selalu turun walau task dibatalkan.
-struct WsConnectionGuard(Arc<AtomicUsize>);
+/// Guard RAII agar penghitung koneksi WebSocket dan status online perangkat
+/// selalu turun walau task dibatalkan.
+struct WsConnectionGuard {
+    state: AppState,
+    device_id: Option<String>,
+}
 
 impl WsConnectionGuard {
-    fn acquire(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter)
+    fn acquire(state: AppState, device_id: Option<String>) -> Self {
+        state.connected_ws.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref dev_id) = device_id {
+            state.mark_device_connected(dev_id);
+        }
+        Self { state, device_id }
     }
 }
 
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.state.connected_ws.fetch_sub(1, Ordering::Relaxed);
+        if let Some(ref dev_id) = self.device_id {
+            self.state.mark_device_disconnected(dev_id);
+        }
     }
 }
 
@@ -147,10 +156,11 @@ async fn handle_display_device_socket(
     state: AppState,
     device_id: Option<String>,
 ) {
-    let _guard = WsConnectionGuard::acquire(state.connected_ws.clone());
+    let _guard = WsConnectionGuard::acquire(state.clone(), device_id.clone());
     let (mut sender, mut receiver) = socket.split();
     let mut events_rx = state.events_tx.subscribe();
     let mut revoked_rx = state.revoked_tx.subscribe();
+    let mut shutdown_rx = state.ws_shutdown_tx.subscribe();
 
     let welcome = json!({
         "event": "connected",
@@ -164,8 +174,30 @@ async fn handle_display_device_socket(
         }
     }
 
+    // Kirim ulang snapshot layar pembeli terbaru agar tablet yang baru reconnect langsung sinkron.
+    if let Some(snapshot) = state.get_recent_display_snapshot() {
+        let replay = json!({
+            "event": "display_cart_updated",
+            "snapshot": snapshot,
+            "replayed": true,
+            "ts": now_iso(),
+        });
+        if let Ok(text) = serde_json::to_string(&replay) {
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+
     loop {
         tokio::select! {
+            _ = shutdown_rx.recv() => {
+                let _ = sender.send(Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: "Server jaringan sedang dimuat ulang".into(),
+                }))).await;
+                break;
+            }
             ev = events_rx.recv() => {
                 match ev {
                     Ok(text) => {
@@ -235,10 +267,11 @@ async fn handle_display_device_socket(
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) {
-    let _guard = WsConnectionGuard::acquire(state.connected_ws.clone());
+    let _guard = WsConnectionGuard::acquire(state.clone(), caller.device_id.clone());
     let (mut sender, mut receiver) = socket.split();
     let mut events_rx = state.events_tx.subscribe();
     let mut revoked_rx = state.revoked_tx.subscribe();
+    let mut shutdown_rx = state.ws_shutdown_tx.subscribe();
 
     let client_type = if caller.device_id.is_some() {
         "device"
@@ -262,6 +295,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
 
     loop {
         tokio::select! {
+            _ = shutdown_rx.recv() => {
+                let _ = sender.send(Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: "Server jaringan sedang dimuat ulang".into(),
+                }))).await;
+                break;
+            }
             ev = events_rx.recv() => {
                 match ev {
                     Ok(text) => {
@@ -343,6 +383,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
                                 }
                             } else if kind == "display_cart_updated" && caller.device_id.is_none() {
                                 if let Some(snapshot) = cmd.snapshot {
+                                    state.set_display_snapshot(snapshot.clone());
                                     state.broadcast_event(
                                         "display_cart_updated",
                                         json!({ "snapshot": snapshot }),

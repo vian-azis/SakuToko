@@ -1,6 +1,9 @@
 export const DISPLAY_CHANNEL_NAME = 'sakutoko-display';
 const DISPLAY_STORAGE_KEY = 'sakutoko-display-snapshot';
 
+export const PAID_SNAPSHOT_TTL_MS = 15_000;
+export const CART_SNAPSHOT_TTL_MS = 30 * 60_000;
+
 export type CustomerDisplayMode = 'idle' | 'cart' | 'paid';
 
 export interface CustomerDisplayItem {
@@ -107,13 +110,35 @@ export function publishCustomerDisplay(snapshot: CustomerDisplaySnapshot): void 
   }
 }
 
+export function isCustomerDisplaySnapshotFresh(
+  snapshot: CustomerDisplaySnapshot,
+  nowMs = Date.now(),
+): boolean {
+  if (snapshot.mode === 'idle') return true;
+  const updatedMs = Date.parse(snapshot.updated_at);
+  if (!Number.isFinite(updatedMs)) return false;
+  const ageMs = nowMs - updatedMs;
+  if (snapshot.mode === 'paid') {
+    return ageMs <= PAID_SNAPSHOT_TTL_MS;
+  }
+  if (snapshot.mode === 'cart') {
+    return ageMs <= CART_SNAPSHOT_TTL_MS;
+  }
+  return true;
+}
+
 export function readLastCustomerDisplaySnapshot(): CustomerDisplaySnapshot | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(DISPLAY_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CustomerDisplaySnapshot;
-    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.items)) {
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray(parsed.items) &&
+      isCustomerDisplaySnapshotFresh(parsed)
+    ) {
       return parsed;
     }
   } catch {

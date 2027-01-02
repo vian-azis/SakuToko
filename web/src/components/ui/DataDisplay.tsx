@@ -229,7 +229,7 @@ export function StatCard({
               </span>
             )}
             {sublabel && (
-              <span className="min-w-0 break-all" title={sublabel}>
+              <span className="min-w-0 break-words" title={sublabel}>
                 {sublabel}
               </span>
             )}

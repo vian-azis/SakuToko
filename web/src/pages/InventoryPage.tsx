@@ -552,27 +552,42 @@ export default function InventoryPage({
     return { subtotal, disc, tax, grand, paid, debt };
   }, [purRows, purDiscount, purTax, purPayMethod, purPaidInput]);
 
-  // Purchases page summary for MetricStrip
+  // Purchases period summary for MetricStrip (uses backend period totals with page fallback)
   const purchasePageMetrics: MetricStripItem[] = useMemo(() => {
-    const rows = purchasesQuery.data?.items ?? [];
-    const totalVal = rows.reduce((s, r) => s + r.grand_total, 0);
-    const totalDebt = rows.reduce((s, r) => s + r.debt_amount, 0);
+    const res = purchasesQuery.data;
+    const rows = res?.items ?? [];
+    const pageVal = rows.reduce((s, r) => s + r.grand_total, 0);
+    const pageDebt = rows.reduce((s, r) => s + r.debt_amount, 0);
+    const backendAmount = res?.total_amount ?? res?.summary?.total_amount;
+    const backendPaid = res?.total_paid ?? res?.summary?.total_paid;
+    const backendDebt = res?.total_debt ?? res?.summary?.total_debt;
+    const hasBackendTotals =
+      typeof backendAmount === 'number' ||
+      typeof backendPaid === 'number' ||
+      typeof backendDebt === 'number';
+    const totalVal = typeof backendAmount === 'number' ? backendAmount : pageVal;
+    const totalDebt = typeof backendDebt === 'number' ? backendDebt : pageDebt;
+    const totalPaid =
+      typeof backendPaid === 'number' ? backendPaid : Math.max(0, totalVal - totalDebt);
     return [
       {
         label: 'Faktur Kulakan',
-        value: formatNumber(purchasesQuery.data?.total ?? 0, 0),
+        value: formatNumber(res?.total ?? 0, 0),
         sub: `${rows.length} tampil di halaman ini`,
       },
       {
         label: 'Total Kulakan',
         value: formatRupiah(totalVal),
-        sub: 'Pada halaman ini',
+        sub: hasBackendTotals ? 'Total periode terpilih' : 'Pada halaman ini',
         tone: 'brand',
       },
       {
         label: 'Sisa Utang Suplier',
         value: formatRupiah(totalDebt),
-        sub: totalDebt > 0 ? 'Belum lunas pada halaman ini' : 'Lunas semua',
+        sub:
+          totalDebt > 0
+            ? `Terbayar ${formatRupiah(totalPaid)}`
+            : 'Lunas semua',
         tone: totalDebt > 0 ? 'warning' : 'success',
       },
     ];

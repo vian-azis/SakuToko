@@ -187,7 +187,7 @@ export function CashExpensesPage(_props: { onNavigate?: (route: NavRoute, query?
 
   const periodLabel = useMemo(() => {
     if (periodPreset === 'custom') {
-      if (dateFrom && dateTo) return `${formatDateIndo(dateFrom)} s/d ${formatDateIndo(dateTo)}`;
+      if (dateFrom && dateTo) return `${formatDateIndo(dateFrom)} s.d. ${formatDateIndo(dateTo)}`;
       if (dateFrom) return `Mulai ${formatDateIndo(dateFrom)}`;
       if (dateTo) return `Sampai ${formatDateIndo(dateTo)}`;
       return 'Periode pilihan';
@@ -196,10 +196,11 @@ export function CashExpensesPage(_props: { onNavigate?: (route: NavRoute, query?
   }, [periodPreset, dateFrom, dateTo]);
 
   const metrics = useMemo(() => {
-    const rows = summaryQuery.data?.items ?? [];
-    let expense = 0;
+    const res = summaryQuery.data;
+    const rows = res?.items ?? [];
+    let pageExpense = 0;
     let expenseCount = 0;
-    let income = 0;
+    let pageIncome = 0;
     let incomeCount = 0;
     let drawerOut = 0;
     let drawerIn = 0;
@@ -208,17 +209,29 @@ export function CashExpensesPage(_props: { onNavigate?: (route: NavRoute, query?
       const isExpense = row.entry_type === 'EXPENSE';
       const isCash = (row.payment_method || '').toUpperCase() === 'CASH';
       if (isExpense) {
-        expense += row.amount;
+        pageExpense += row.amount;
         expenseCount += 1;
         if (isCash) drawerOut += row.amount;
       } else {
-        income += row.amount;
+        pageIncome += row.amount;
         incomeCount += 1;
         if (isCash) drawerIn += row.amount;
       }
     }
 
-    const net = income - expense;
+    const backendIncome = res?.total_in ?? res?.summary?.total_in;
+    const backendExpense = res?.total_out ?? res?.summary?.total_out;
+    const backendNet = res?.net ?? res?.summary?.net;
+    const hasBackendTotals =
+      typeof backendIncome === 'number' ||
+      typeof backendExpense === 'number' ||
+      typeof backendNet === 'number';
+    const income = typeof backendIncome === 'number' ? backendIncome : pageIncome;
+    const expense = typeof backendExpense === 'number' ? backendExpense : pageExpense;
+    const net = typeof backendNet === 'number' ? backendNet : income - expense;
+    const totalRecords = res?.total ?? rows.length;
+    const isRowWindowCapped = totalRecords > rows.length;
+
     return {
       expense,
       expenseCount,
@@ -227,6 +240,9 @@ export function CashExpensesPage(_props: { onNavigate?: (route: NavRoute, query?
       net,
       drawerOut,
       drawerIn,
+      hasBackendTotals,
+      totalRecords,
+      isRowWindowCapped,
     };
   }, [summaryQuery.data]);
 
@@ -411,7 +427,10 @@ export function CashExpensesPage(_props: { onNavigate?: (route: NavRoute, query?
           {
             label: 'Total Pengeluaran',
             value: formatRupiah(metrics.expense),
-            sub: `${metrics.expenseCount} catatan (${periodLabel})`,
+            sub:
+              metrics.isRowWindowCapped && metrics.hasBackendTotals
+                ? `Seluruh periode (${periodLabel})`
+                : `${metrics.expenseCount} catatan (${periodLabel})`,
             tone: metrics.expense > 0 ? 'danger' : 'default',
             onClick: () => {
               setTypeFilter((prev) => (prev === 'EXPENSE' ? '' : 'EXPENSE'));
@@ -421,7 +440,10 @@ export function CashExpensesPage(_props: { onNavigate?: (route: NavRoute, query?
           {
             label: 'Total Kas Masuk',
             value: formatRupiah(metrics.income),
-            sub: `${metrics.incomeCount} catatan (${periodLabel})`,
+            sub:
+              metrics.isRowWindowCapped && metrics.hasBackendTotals
+                ? `Seluruh periode (${periodLabel})`
+                : `${metrics.incomeCount} catatan (${periodLabel})`,
             tone: metrics.income > 0 ? 'success' : 'default',
             onClick: () => {
               setTypeFilter((prev) => (prev === 'INCOME' ? '' : 'INCOME'));
@@ -497,7 +519,7 @@ export function CashExpensesPage(_props: { onNavigate?: (route: NavRoute, query?
               onChange={(e) => handleDateChange('from', e.target.value)}
               wrapperClassName="w-[152px]"
             />
-            <span className="text-xs font-medium text-[var(--ink-subtle)]">s/d</span>
+            <span className="text-xs font-medium text-[var(--ink-subtle)]">s.d.</span>
             <Input
               type="date"
               aria-label="Tanggal akhir"

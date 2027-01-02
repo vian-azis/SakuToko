@@ -84,6 +84,7 @@ export function DashboardPage({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'F8') {
+        if (useAppStore.getState().shortcutsOpen) return;
         e.preventDefault();
         onNavigate('pos');
       }
@@ -279,6 +280,7 @@ export function DashboardPage({
           size="md"
           variant="primary"
           onClick={() => onNavigate('pos')}
+          title="Buka halaman Kasir (pintasan keyboard F8)"
           leftIcon={<ShoppingCart className="h-4 w-4" aria-hidden="true" />}
         >
           Buka Kasir (F8)

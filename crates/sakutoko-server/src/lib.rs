@@ -117,20 +117,20 @@ impl WifiServerManager {
         self.state.set_startup_notice(notice);
     }
 
-    pub async fn start_with_host(&self, host: &str, port: u16) -> AppResult<WifiServerStatus> {
-        let mut guard = self.running.lock().await;
-        if let Some(ref active) = *guard {
-            if active.port == port && active.host == host {
-                return self.build_status(true, &active.host, active.port);
-            }
-            // Stop previous listener cleanly before binding the new port.
-            if let Some(prev) = guard.take() {
-                let _ = prev.shutdown_tx.send(());
-                let _ = prev.task.await;
-                self.state.set_running(false, prev.host, prev.port);
-            }
+    async fn stop_running_server(&self, mut server: RunningServer) {
+        let _ = self.state.ws_shutdown_tx.send(());
+        let _ = server.shutdown_tx.send(());
+        if tokio::time::timeout(std::time::Duration::from_secs(3), &mut server.task)
+            .await
+            .is_err()
+        {
+            server.task.abort();
+            let _ = server.task.await;
         }
+        self.state.clear_connected_devices();
+    }
 
+    async fn spawn_listener(&self, host: &str, port: u16) -> AppResult<RunningServer> {
         let bind_addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
             tracing::error!("Alamat bind jaringan tidak valid ({host}:{port}): {e}");
             AppError::Validation(format!("Alamat jaringan tidak valid ({host}:{port})."))
@@ -156,58 +156,124 @@ impl WifiServerManager {
             }
         });
 
-        self.state.set_running(true, host.to_string(), actual_port);
-        *guard = Some(RunningServer {
+        Ok(RunningServer {
             shutdown_tx,
             task,
             host: host.to_string(),
             port: actual_port,
-        });
-
-        self.build_status(true, host, actual_port)
+        })
     }
 
+    pub async fn start_with_host(&self, host: &str, port: u16) -> AppResult<WifiServerStatus> {
+        let mut guard = self.running.lock().await;
+        let want_lan = state::is_lan_host(host);
+        if let Some(ref active) = *guard {
+            let rt = self.state.runtime_info();
+            if active.port == port
+                && active.host == host
+                && rt.running
+                && rt.lan_enabled == want_lan
+            {
+                return self.state.build_wifi_status();
+            }
+        }
+
+        // Hentikan listener sebelumnya (termasuk mode loopback) secara bersih sebelum bind baru.
+        let prev = guard.take();
+        let prev_port = prev.as_ref().map(|p| p.port);
+        if let Some(prev_server) = prev {
+            self.stop_running_server(prev_server).await;
+        }
+
+        match self.spawn_listener(host, port).await {
+            Ok(server) => {
+                let actual_port = server.port;
+                self.state
+                    .set_running_mode(true, want_lan, host.to_string(), actual_port);
+                *guard = Some(server);
+                self.state.build_wifi_status()
+            }
+            Err(err) => {
+                // Upaya terbaik memulihkan listener loopback lokal agar fitur Desktop tetap hidup.
+                if let Some(restore_port) = prev_port {
+                    if let Ok(restored) = self.spawn_listener("127.0.0.1", restore_port).await {
+                        let local_port = restored.port;
+                        self.state.set_running_mode(
+                            false,
+                            false,
+                            "127.0.0.1".to_string(),
+                            local_port,
+                        );
+                        *guard = Some(restored);
+                        return Err(err);
+                    }
+                }
+                self.state
+                    .set_running_mode(false, false, host.to_string(), port);
+                Err(err)
+            }
+        }
+    }
+
+    /// Mematikan akses WiFi LAN (`0.0.0.0`) dan beralih ke mode loopback lokal (`127.0.0.1`)
+    /// agar endpoint Desktop (/api/media, struk, label, Excel, unggah) tetap berfungsi penuh
+    /// sementara seluruh koneksi HP jarak jauh diputus.
     pub async fn stop(&self) -> AppResult<WifiServerStatus> {
+        let mut guard = self.running.lock().await;
+        if let Some(ref active) = *guard {
+            let rt = self.state.runtime_info();
+            if active.host == "127.0.0.1" && !rt.running && !rt.lan_enabled {
+                return self.state.build_wifi_status();
+            }
+        }
+
+        let prev = guard.take();
+        let target_port = prev
+            .as_ref()
+            .map(|p| p.port)
+            .unwrap_or_else(|| self.state.runtime_info().port);
+
+        if let Some(server) = prev {
+            self.stop_running_server(server).await;
+        }
+
+        let loopback_server = match self.spawn_listener("127.0.0.1", target_port).await {
+            Ok(srv) => Some(srv),
+            Err(_) => self.spawn_listener("127.0.0.1", 0).await.ok(),
+        };
+
+        if let Some(srv) = loopback_server {
+            let local_port = srv.port;
+            self.state
+                .set_running_mode(false, false, "127.0.0.1".to_string(), local_port);
+            *guard = Some(srv);
+        } else {
+            self.state
+                .set_running_mode(false, false, "127.0.0.1".to_string(), target_port);
+        }
+
+        self.state.build_wifi_status()
+    }
+
+    /// Menghentikan server HTTP/WS secara penuh tanpa menyalakan ulang listener loopback
+    /// (digunakan saat proses standalone berhenti lewat Ctrl+C / SIGTERM).
+    pub async fn shutdown(&self) -> AppResult<WifiServerStatus> {
         let prev = self.running.lock().await.take();
         if let Some(server) = prev {
-            let _ = server.shutdown_tx.send(());
-            let _ = server.task.await;
+            let prev_host = server.host.clone();
+            let prev_port = server.port;
+            self.stop_running_server(server).await;
             self.state
-                .set_running(false, server.host.clone(), server.port);
-            return self.build_status(false, &server.host, server.port);
+                .set_running_mode(false, false, prev_host, prev_port);
+            return self.state.build_wifi_status();
         }
         let rt = self.state.runtime_info();
-        self.state.set_running(false, rt.host.clone(), rt.port);
-        self.build_status(false, &rt.host, rt.port)
+        self.state.set_running_mode(false, false, rt.host, rt.port);
+        self.state.build_wifi_status()
     }
 
     pub fn status(&self) -> AppResult<WifiServerStatus> {
-        let rt = self.state.runtime_info();
-        self.build_status(rt.running, &rt.host, rt.port)
-    }
-
-    fn build_status(&self, running: bool, host: &str, port: u16) -> AppResult<WifiServerStatus> {
-        let lan_ips = detect_lan_ips();
-        let primary_ip = lan_ips
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        let url = format!("http://{primary_ip}:{port}");
-        let active_devices = auth::list_paired_devices(&self.state.db)?
-            .into_iter()
-            .filter(|d| d.approved && d.revoked_at.is_none())
-            .count();
-
-        Ok(WifiServerStatus {
-            running,
-            host: host.to_string(),
-            port,
-            lan_ips,
-            primary_ip,
-            url,
-            connected_clients: self.state.connected_ws_count(),
-            active_devices,
-        })
+        self.state.build_wifi_status()
     }
 
     pub fn create_pairing_code(
@@ -223,7 +289,11 @@ impl WifiServerManager {
     }
 
     pub fn list_devices(&self) -> AppResult<Vec<PairedDevice>> {
-        auth::list_paired_devices(&self.state.db)
+        let mut devices = auth::list_paired_devices(&self.state.db)?;
+        for dev in &mut devices {
+            dev.online = self.state.is_device_online(&dev.id);
+        }
+        Ok(devices)
     }
 
     pub fn revoke_device(&self, actor: &AuthContext, device_id: &str) -> AppResult<()> {

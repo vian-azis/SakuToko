@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Check,
@@ -16,6 +17,7 @@ import {
   History,
   KeyRound,
   Landmark,
+  Lock,
   Maximize2,
   Plus,
   Power,
@@ -73,6 +75,7 @@ import {
   RupiahInput,
   Select,
   Skeleton,
+  StoreLogo,
   TableContainer,
   Tabs,
   Textarea,
@@ -322,6 +325,7 @@ export default function SettingsPage({
 }) {
   const queryClient = useQueryClient();
   const currentUser = useAppStore((s) => s.user);
+  const storeGlobal = useAppStore((s) => s.store);
   const setStoreGlobal = useAppStore((s) => s.setStore);
   const addToast = useAppStore((s) => s.addToast);
 
@@ -342,10 +346,13 @@ export default function SettingsPage({
   });
   const [profileLoading, setProfileLoading] = useState(true);
   const [savingStore, setSavingStore] = useState(false);
+  const [savingQrisText, setSavingQrisText] = useState(false);
 
   // Store & Printer Form State
   const [form, setForm] = useState<Partial<StoreProfile>>({});
   const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [deletingLogo, setDeletingLogo] = useState(false);
+  const [confirmDeleteLogo, setConfirmDeleteLogo] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Rekening & QRIS State
@@ -428,6 +435,7 @@ export default function SettingsPage({
   const [optimizingDb, setOptimizingDb] = useState(false);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const [clearDemoConfirmOpen, setClearDemoConfirmOpen] = useState(false);
+  const [clearDemoConfirmText, setClearDemoConfirmText] = useState('');
   const [clearingDemo, setClearingDemo] = useState(false);
   const uploadBackupInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -567,17 +575,24 @@ export default function SettingsPage({
     try {
       const mm = form.receipt_paper_width === '58mm' ? 58 : 80;
       const res = await api.printer.escposTestPage(mm);
+      const needsModeSwitch = form.printer_mode !== 'escpos';
+      const modeHint = needsModeSwitch
+        ? ' Ubah Mode Cetak ke "Cetak Langsung USB (ESC/POS)" lalu simpan agar tombol cetak USB muncul di Kasir.'
+        : '';
       if (res.blob) {
         downloadBlob(res.blob, `tes_thermal_${mm}mm.bin`);
         addToast({
           title: `File tes printer thermal (${mm}mm) diunduh`,
+          description: needsModeSwitch ? modeHint.trim() : undefined,
           tone: 'success',
+          durationMs: needsModeSwitch ? 7000 : 4200,
         });
       } else {
         addToast({
           title: 'Halaman tes thermal terkirim',
-          description: res.message || `Printer: ${res.printer_name || 'Utama'}.`,
+          description: `${res.message || `Printer: ${res.printer_name || 'Utama'}.`}${modeHint}`,
           tone: 'success',
+          durationMs: needsModeSwitch ? 7000 : 4200,
         });
       }
     } catch (err) {
@@ -646,18 +661,36 @@ export default function SettingsPage({
   };
 
   const handleClearDemo = async () => {
+    if (clearDemoConfirmText.trim() !== 'HAPUS') {
+      addToast({
+        title: 'Konfirmasi belum sesuai',
+        description: 'Ketik HAPUS (huruf besar) untuk melanjutkan.',
+        tone: 'warning',
+      });
+      return;
+    }
     setClearingDemo(true);
     try {
       await api.store.clearDemo();
       setClearDemoConfirmOpen(false);
+      setClearDemoConfirmText('');
+      const refreshed = await api.store.get().catch(() => null);
+      if (refreshed) {
+        setForm(refreshed);
+        setStoreGlobal(refreshed);
+      } else {
+        setForm((prev) => ({ ...prev, has_demo_data: false }));
+        const cur = useAppStore.getState().store;
+        if (cur) setStoreGlobal({ ...cur, has_demo_data: false });
+      }
       addToast({
         title: 'Data contoh berhasil dibersihkan',
-        description: 'Toko Anda siap diisi barang dan transaksi asli.',
+        description: 'Backup pengaman otomatis tersimpan. Toko Anda siap diisi data asli.',
         tone: 'success',
       });
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
       void queryClient.invalidateQueries();
       void loadBackups();
-      void loadStore();
     } catch (err) {
       addToast({
         title: 'Gagal membersihkan data contoh',
@@ -757,12 +790,42 @@ export default function SettingsPage({
     }
   };
 
+  const handleSaveQrisText = async () => {
+    setSavingQrisText(true);
+    try {
+      const updated = await api.store.update({
+        qris_text: (form.qris_text ?? '').trim(),
+      });
+      setForm(updated);
+      setStoreGlobal(updated);
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+      addToast({ title: 'Teks QRIS cadangan disimpan', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menyimpan teks QRIS',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setSavingQrisText(false);
+    }
+  };
+
   const handleUploadLogo = async (file: File | null | undefined) => {
     if (!file) return;
     setUploadingLogo(true);
     try {
       const res = await api.store.uploadLogo(file);
-      setForm((prev) => ({ ...prev, logo_path: res.relative_path }));
+      const updated = await api.store.get().catch(() => null);
+      if (updated) {
+        setForm(updated);
+        setStoreGlobal(updated);
+      } else {
+        setForm((prev) => ({ ...prev, logo_path: res.relative_path }));
+        const cur = useAppStore.getState().store;
+        if (cur) setStoreGlobal({ ...cur, logo_path: res.relative_path });
+      }
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
       addToast({ title: 'Logo toko tersimpan', tone: 'success' });
     } catch (err) {
       addToast({
@@ -774,6 +837,26 @@ export default function SettingsPage({
     } finally {
       setUploadingLogo(false);
       if (logoInputRef.current) logoInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteLogo = async () => {
+    setDeletingLogo(true);
+    try {
+      const updated = await api.store.deleteLogo();
+      setForm(updated);
+      setStoreGlobal(updated);
+      setConfirmDeleteLogo(false);
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
+      addToast({ title: 'Logo toko dihapus', tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal menghapus logo toko',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setDeletingLogo(false);
     }
   };
 
@@ -995,27 +1078,58 @@ export default function SettingsPage({
     }
   };
 
-  const handleTestPrint = () => {
+  const handleTestPrint = async () => {
     const width = form.receipt_paper_width === '58mm' ? '58mm' : '80mm';
+    const currentLogoUrl = resolveMediaUrl(form.logo_path);
+    const sampleSubtotal = 142000;
+    const sampleTax = form.tax_enabled
+      ? Math.round((sampleSubtotal * Number(form.tax_percent ?? 0)) / 100)
+      : 0;
+    const sampleGrand = sampleSubtotal + sampleTax;
+    const sampleCash = 200000;
+    const sampleChange = Math.max(0, sampleCash - sampleGrand);
+
+    let qrDataUrl = '';
+    if (form.receipt_show_qr) {
+      const qrPayload = (form.receipt_qr_text || form.name || 'SakuToko').trim();
+      try {
+        qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 112, margin: 1 });
+      } catch {
+        qrDataUrl = '';
+      }
+    }
+
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>Tes Struk</title>
       <style>
         body { font-family: ui-monospace, monospace; font-size: ${width === '58mm' ? '10px' : '11.5px'}; width: ${width === '58mm' ? '54mm' : '74mm'}; margin: 0 auto; color: #000; }
-        .center { text-align: center; } .line { border-top: 1px dashed #333; margin: 6px 0; } .row { display: flex; justify-content: space-between; }
+        .center { text-align: center; } .line { border-top: 1px dashed #333; margin: 6px 0; } .row { display: flex; justify-content: space-between; gap: 6px; }
+        .muted { font-size: 9.5px; color: #444; }
+        .barcode { height: 26px; width: 150px; margin: 4px auto 2px; background: repeating-linear-gradient(90deg,#000 0 2px,#fff 2px 4px,#000 4px 5px,#fff 5px 8px); }
       </style></head><body>
-      <div class="center"><strong>${escapeHtml(form.name || 'SakuToko')}</strong><br>${escapeHtml(form.address || '')}<br>${escapeHtml(form.phone || '')}</div>
-      ${form.receipt_header ? `<div class="center" style="margin-top:4px">${escapeHtml(form.receipt_header)}</div>` : ''}
+      <div class="center">
+        ${form.receipt_show_logo && currentLogoUrl ? `<img src="${escapeHtml(currentLogoUrl)}" alt="Logo" style="display:block;margin:0 auto 4px;height:44px;width:44px;object-fit:contain;filter:grayscale(100%)" />` : ''}
+        <strong>${escapeHtml(form.name || 'SakuToko')}</strong>
+        ${form.tagline ? `<div class="muted">${escapeHtml(form.tagline)}</div>` : ''}
+        ${form.address ? `<div>${escapeHtml(form.address)}</div>` : ''}
+        ${form.phone ? `<div>Telp: ${escapeHtml(form.phone)}</div>` : ''}
+      </div>
+      ${form.receipt_header ? `<div class="center muted" style="margin-top:4px;font-style:italic">${escapeHtml(form.receipt_header)}</div>` : ''}
       <div class="line"></div>
-      <div class="row"><span>TES CETAK</span><span>${width}</span></div>
+      <div class="row"><span>No. Nota: INV-001</span><span>${width}</span></div>
       ${form.receipt_show_cashier ? `<div class="row"><span>Kasir</span><span>${escapeHtml(currentUser?.full_name || 'Admin')}</span></div>` : ''}
       <div class="line"></div>
       <div class="row"><span>Beras Premium 5kg x1</span><span>Rp 72.000</span></div>
       <div class="row"><span>Minyak Goreng 2L x2</span><span>Rp 70.000</span></div>
       <div class="line"></div>
-      <div class="row"><strong>TOTAL</strong><strong>Rp 142.000</strong></div>
-      <div class="row"><span>Tunai</span><span>Rp 150.000</span></div>
-      <div class="row"><span>Kembalian</span><span>Rp 8.000</span></div>
+      <div class="row"><span>Subtotal</span><span>${formatRupiah(sampleSubtotal)}</span></div>
+      ${form.tax_enabled ? `<div class="row"><span>PPN (${Number(form.tax_percent ?? 0)}%)</span><span>${formatRupiah(sampleTax)}</span></div>` : ''}
+      <div class="row"><strong>TOTAL</strong><strong>${formatRupiah(sampleGrand)}</strong></div>
+      <div class="row"><span>Tunai</span><span>${formatRupiah(sampleCash)}</span></div>
+      <div class="row"><span>Kembalian</span><span>${formatRupiah(sampleChange)}</span></div>
       <div class="line"></div>
-      <div class="center">${escapeHtml(form.receipt_footer || 'Terima kasih sudah berbelanja!')}</div>
+      ${form.receipt_show_barcode ? `<div class="center"><div class="barcode"></div><div class="muted" style="letter-spacing:2px">INV20261231001</div></div>` : ''}
+      ${form.receipt_show_qr ? `<div class="center" style="margin-top:6px">${qrDataUrl ? `<img src="${qrDataUrl}" alt="QR Footer" style="display:block;margin:0 auto;height:72px;width:72px" />` : ''}${form.receipt_qr_text ? `<div class="muted" style="margin-top:2px">${escapeHtml(form.receipt_qr_text)}</div>` : ''}</div>` : ''}
+      <div class="center" style="margin-top:6px">${escapeHtml(form.receipt_footer || 'Terima kasih sudah berbelanja!')}</div>
       </body></html>`;
     printHtmlDocument(html, width);
     addToast({ title: `Mengirim tes cetak (${width})`, tone: 'info' });
@@ -1219,6 +1333,7 @@ export default function SettingsPage({
 
   const logoUrl = resolveMediaUrl(form.logo_path);
   const qrisImageUrl = resolveMediaUrl(form.qris_image_path);
+  const hasDemoData = Boolean(form.has_demo_data ?? storeGlobal?.has_demo_data);
   const paperWidth = form.receipt_paper_width === '58mm' ? '58mm' : '80mm';
   const taxSample = form.tax_enabled
     ? Math.round((142000 * Number(form.tax_percent ?? 0)) / 100)
@@ -1287,16 +1402,23 @@ export default function SettingsPage({
 
             <Card>
               <CardHeader title="Profil Toko &amp; Pajak (PPN)" subtitle="Ditampilkan pada struk dan faktur" />
+              {!isOwner && (
+                <div className="mb-4 flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/70 px-3.5 py-2.5 text-xs font-medium text-[var(--ink-muted)]">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" aria-hidden="true" />
+                  <span>Hanya Pemilik yang dapat mengubah pengaturan ini.</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
                 {/* Logo Upload */}
                 <div className="space-y-3">
                   <p className="text-sm font-medium text-[var(--ink)]">Logo Toko</p>
                   <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/50 p-6 text-center gap-3">
-                    {logoUrl ? (
-                      <img
-                        src={logoUrl}
-                        alt="Logo toko"
-                        className="h-28 w-28 rounded-xl object-contain bg-white p-2 border border-[var(--border)]"
+                    {form.logo_path ? (
+                      <StoreLogo
+                        logoPath={form.logo_path}
+                        storeName={form.name}
+                        size={112}
+                        className="p-2"
                       />
                     ) : (
                       <div className="flex h-24 w-24 items-center justify-center rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)]">
@@ -1310,16 +1432,30 @@ export default function SettingsPage({
                       className="sr-only"
                       onChange={(e) => void handleUploadLogo(e.target.files?.[0])}
                     />
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      loading={uploadingLogo}
-                      disabled={isCashier}
-                      leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
-                      onClick={() => logoInputRef.current?.click()}
-                    >
-                      Unggah Logo
-                    </Button>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        loading={uploadingLogo}
+                        disabled={!isOwner}
+                        leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
+                        onClick={() => logoInputRef.current?.click()}
+                      >
+                        Unggah Logo
+                      </Button>
+                      {Boolean(form.logo_path) && isOwner && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={uploadingLogo || deletingLogo}
+                          className="text-[var(--danger)] border-[var(--danger)]/30 hover:bg-[var(--danger-soft)]"
+                          leftIcon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => setConfirmDeleteLogo(true)}
+                        >
+                          Hapus Logo
+                        </Button>
+                      )}
+                    </div>
                     <p className="text-[11px] text-[var(--ink-subtle)]">
                       Format JPG, PNG, atau WebP (maks. 10 MB).
                     </p>
@@ -1331,33 +1467,33 @@ export default function SettingsPage({
                   <Input
                     label="Nama Toko"
                     required
-                    disabled={isCashier}
+                    disabled={!isOwner}
                     value={form.name ?? ''}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
                   />
                   <Input
                     label="Tagline / Slogan"
-                    disabled={isCashier}
+                    disabled={!isOwner}
                     value={form.tagline ?? ''}
                     onChange={(e) => setForm({ ...form, tagline: e.target.value })}
                     placeholder="Contoh: Lengkap, Murah & Terpercaya"
                   />
                   <Input
                     label="No. Telepon / WhatsApp"
-                    disabled={isCashier}
+                    disabled={!isOwner}
                     value={form.phone ?? ''}
                     onChange={(e) => setForm({ ...form, phone: e.target.value })}
                   />
                   <Input
                     label="NPWP (Opsional)"
-                    disabled={isCashier}
+                    disabled={!isOwner}
                     value={form.npwp ?? ''}
                     onChange={(e) => setForm({ ...form, npwp: e.target.value })}
                   />
                   <div className="sm:col-span-2">
                     <Textarea
                       label="Alamat Toko"
-                      disabled={isCashier}
+                      disabled={!isOwner}
                       rows={2}
                       value={form.address ?? ''}
                       onChange={(e) => setForm({ ...form, address: e.target.value })}
@@ -1365,7 +1501,7 @@ export default function SettingsPage({
                   </div>
                   <Select
                     label="Metode Hitung Harga Modal"
-                    disabled={isCashier}
+                    disabled={!isOwner}
                     value={form.hpp_method ?? 'AVERAGE'}
                     onChange={(e) => setForm({ ...form, hpp_method: e.target.value as HppMethod })}
                     options={[
@@ -1376,13 +1512,13 @@ export default function SettingsPage({
                   <div className="grid grid-cols-2 gap-2.5">
                     <Input
                       label="Awalan No. Nota"
-                      disabled={isCashier}
+                      disabled={!isOwner}
                       value={form.invoice_prefix ?? 'INV'}
                       onChange={(e) => setForm({ ...form, invoice_prefix: e.target.value })}
                     />
                     <Input
                       label="Awalan Kulakan"
-                      disabled={isCashier}
+                      disabled={!isOwner}
                       value={form.purchase_prefix ?? 'PO'}
                       onChange={(e) => setForm({ ...form, purchase_prefix: e.target.value })}
                     />
@@ -1393,7 +1529,7 @@ export default function SettingsPage({
                     <label className="flex min-h-10 items-center gap-2.5 text-sm font-semibold text-[var(--ink)] cursor-pointer">
                       <input
                         type="checkbox"
-                        disabled={isCashier}
+                        disabled={!isOwner}
                         checked={Boolean(form.tax_enabled)}
                         onChange={(e) => setForm({ ...form, tax_enabled: e.target.checked })}
                         className="h-4 w-4"
@@ -1406,14 +1542,14 @@ export default function SettingsPage({
                       step="0.5"
                       min="0"
                       max="100"
-                      disabled={isCashier || !form.tax_enabled}
+                      disabled={!isOwner || !form.tax_enabled}
                       value={form.tax_percent ?? 11}
                       onChange={(e) => setForm({ ...form, tax_percent: Number(e.target.value) })}
                     />
                   </div>
                 </div>
               </div>
-              {!isCashier && (
+              {isOwner && (
                 <div className="mt-6 flex justify-end border-t border-[var(--border)] pt-4">
                   <Button
                     variant="primary"
@@ -1627,9 +1763,9 @@ export default function SettingsPage({
                       <Button
                         variant="outline"
                         size="sm"
-                        loading={savingStore}
+                        loading={savingQrisText}
                         leftIcon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-                        onClick={() => void handleSaveStore('Teks QRIS cadangan')}
+                        onClick={() => void handleSaveQrisText()}
                       >
                         Simpan Teks QRIS
                       </Button>
@@ -1794,9 +1930,16 @@ export default function SettingsPage({
               title="Layout Struk &amp; Printer"
               subtitle="Perubahan langsung terlihat pada pratinjau struk di samping"
             />
+            {!isOwner && (
+              <div className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/70 px-3.5 py-2.5 text-xs font-medium text-[var(--ink-muted)]">
+                <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" aria-hidden="true" />
+                <span>Hanya Pemilik yang dapat mengubah pengaturan ini.</span>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <Select
                 label="Ukuran Kertas Struk"
+                disabled={!isOwner}
                 value={paperWidth}
                 onChange={(e) => setForm({ ...form, receipt_paper_width: e.target.value })}
                 options={[
@@ -1806,11 +1949,12 @@ export default function SettingsPage({
               />
               <Select
                 label="Mode Cetak"
+                disabled={!isOwner}
                 value={form.printer_mode ?? 'browser'}
                 onChange={(e) => setForm({ ...form, printer_mode: e.target.value })}
                 options={[
                   { value: 'browser', label: 'Cetak Lewat Browser / PDF' },
-                  { value: 'escpos', label: 'Cetak Langsung Thermal (USB)' },
+                  { value: 'escpos', label: 'Cetak Langsung USB (ESC/POS)' },
                 ]}
               />
               <div className="space-y-2">
@@ -1819,6 +1963,7 @@ export default function SettingsPage({
                     <div className="flex items-end gap-1.5">
                       <Select
                         label="Printer Windows"
+                        disabled={!isOwner}
                         value={
                           manualPrinterMode ||
                           (Boolean(form.printer_name) &&
@@ -1848,6 +1993,7 @@ export default function SettingsPage({
                       <Button
                         variant="outline"
                         size="icon"
+                        disabled={!isOwner}
                         loading={printersLoading}
                         title="Deteksi ulang printer Windows"
                         aria-label="Deteksi ulang printer Windows"
@@ -1860,6 +2006,7 @@ export default function SettingsPage({
                       (Boolean(form.printer_name) &&
                         !availablePrinters.includes(form.printer_name ?? ''))) && (
                       <Input
+                        disabled={!isOwner}
                         placeholder="Ketik nama printer (mis: POS-80 / TM-T82)"
                         value={form.printer_name ?? ''}
                         onChange={(e) => setForm({ ...form, printer_name: e.target.value })}
@@ -1870,6 +2017,7 @@ export default function SettingsPage({
                   <div className="flex items-end gap-1.5">
                     <Input
                       label="Nama Printer (Opsional)"
+                      disabled={!isOwner}
                       placeholder="Contoh: POS-80 / TM-T82"
                       value={form.printer_name ?? ''}
                       onChange={(e) => setForm({ ...form, printer_name: e.target.value })}
@@ -1878,6 +2026,7 @@ export default function SettingsPage({
                     <Button
                       variant="outline"
                       size="icon"
+                      disabled={!isOwner}
                       loading={printersLoading}
                       title="Deteksi printer Windows"
                       aria-label="Deteksi printer Windows"
@@ -1890,6 +2039,7 @@ export default function SettingsPage({
               </div>
               <Input
                 label="Teks QR Footer (Opsional)"
+                disabled={!isOwner}
                 placeholder="Contoh: WA 0812xxxx"
                 value={form.receipt_qr_text ?? ''}
                 onChange={(e) => setForm({ ...form, receipt_qr_text: e.target.value })}
@@ -1897,6 +2047,7 @@ export default function SettingsPage({
               <div className="sm:col-span-2">
                 <Textarea
                   label="Header Struk (Di bawah alamat)"
+                  disabled={!isOwner}
                   rows={2}
                   value={form.receipt_header ?? ''}
                   onChange={(e) => setForm({ ...form, receipt_header: e.target.value })}
@@ -1906,6 +2057,7 @@ export default function SettingsPage({
               <div className="sm:col-span-2">
                 <Textarea
                   label="Footer Struk"
+                  disabled={!isOwner}
                   rows={2}
                   value={form.receipt_footer ?? ''}
                   onChange={(e) => setForm({ ...form, receipt_footer: e.target.value })}
@@ -1918,6 +2070,7 @@ export default function SettingsPage({
               <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={!isOwner}
                   checked={Boolean(form.receipt_show_logo)}
                   onChange={(e) => setForm({ ...form, receipt_show_logo: e.target.checked })}
                   className="h-4 w-4"
@@ -1927,6 +2080,7 @@ export default function SettingsPage({
               <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={!isOwner}
                   checked={Boolean(form.receipt_show_cashier)}
                   onChange={(e) => setForm({ ...form, receipt_show_cashier: e.target.checked })}
                   className="h-4 w-4"
@@ -1936,6 +2090,7 @@ export default function SettingsPage({
               <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={!isOwner}
                   checked={Boolean(form.receipt_show_barcode)}
                   onChange={(e) => setForm({ ...form, receipt_show_barcode: e.target.checked })}
                   className="h-4 w-4"
@@ -1945,6 +2100,7 @@ export default function SettingsPage({
               <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={!isOwner}
                   checked={Boolean(form.receipt_show_qr)}
                   onChange={(e) => setForm({ ...form, receipt_show_qr: e.target.checked })}
                   className="h-4 w-4"
@@ -1954,6 +2110,7 @@ export default function SettingsPage({
               <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer sm:col-span-2">
                 <input
                   type="checkbox"
+                  disabled={!isOwner}
                   checked={Boolean(form.open_cash_drawer)}
                   onChange={(e) => setForm({ ...form, open_cash_drawer: e.target.checked })}
                   className="h-4 w-4"
@@ -1968,7 +2125,7 @@ export default function SettingsPage({
                   variant="outline"
                   size="sm"
                   leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
-                  onClick={handleTestPrint}
+                  onClick={() => void handleTestPrint()}
                 >
                   Tes Cetak Browser
                 </Button>
@@ -1991,7 +2148,7 @@ export default function SettingsPage({
                   Tes Laci Kas
                 </Button>
               </div>
-              {!isCashier && (
+              {isOwner && (
                 <Button
                   variant="primary"
                   loading={savingStore}
@@ -2563,26 +2720,32 @@ export default function SettingsPage({
             )}
           </Card>
 
-          {/* Bersihkan Data Contoh Card */}
-          <Card className="border-[var(--danger)]/30">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="min-w-0">
-                <h3 className="text-sm font-extrabold text-[var(--ink)]">Bersihkan Data Contoh</h3>
-                <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                  Hapus seluruh barang, transaksi, kasbon, utang, dan riwayat stok untuk mulai dari
-                  nol. Profil toko, akun pengguna, rekening &amp; QRIS tetap disimpan.
-                </p>
+          {/* Bersihkan Data Contoh Card (hanya tampil untuk Pemilik jika data contoh masih terdeteksi) */}
+          {isOwner && hasDemoData && (
+            <Card className="border-[var(--danger)]/30">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-extrabold text-[var(--ink)]">Bersihkan Data Contoh</h3>
+                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                    Hapus seluruh barang, transaksi, kasbon, utang, dan riwayat stok untuk mulai dari
+                    nol. Cadangan pengaman (.zip) otomatis dibuat sebelum data dibersihkan. Profil
+                    toko, akun pengguna, rekening &amp; QRIS tetap disimpan.
+                  </p>
+                </div>
+                <Button
+                  variant="danger"
+                  leftIcon={<Eraser className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => {
+                    setClearDemoConfirmText('');
+                    setClearDemoConfirmOpen(true);
+                  }}
+                  className="shrink-0"
+                >
+                  Bersihkan Data Contoh
+                </Button>
               </div>
-              <Button
-                variant="danger"
-                leftIcon={<Eraser className="h-4 w-4" aria-hidden="true" />}
-                onClick={() => setClearDemoConfirmOpen(true)}
-                className="shrink-0"
-              >
-                Bersihkan Data Contoh
-              </Button>
-            </div>
-          </Card>
+            </Card>
+          )}
 
           {/* Collapsed Perawatan Lanjutan Accordion */}
           <Card padding="none" className="overflow-hidden">
@@ -3025,6 +3188,18 @@ export default function SettingsPage({
         </div>
       </Dialog>
 
+      {/* Confirm Hapus Logo Toko */}
+      <ConfirmDialog
+        open={confirmDeleteLogo}
+        onClose={() => setConfirmDeleteLogo(false)}
+        onConfirm={() => void handleDeleteLogo()}
+        title="Hapus Logo Toko?"
+        description="Logo toko akan dihapus dari sidebar, halaman masuk, struk, dan Layar Pembeli. Anda dapat mengunggah logo baru kapan saja."
+        confirmLabel="Ya, Hapus Logo"
+        tone="danger"
+        loading={deletingLogo}
+      />
+
       {/* Confirm Hapus Gambar QRIS */}
       <ConfirmDialog
         open={confirmDeleteQris}
@@ -3049,29 +3224,80 @@ export default function SettingsPage({
         loading={deletingBank}
       />
 
-      {/* Confirm Bersihkan Data Contoh */}
-      <ConfirmDialog
+      {/* Confirm Bersihkan Data Contoh (wajib ketik HAPUS + backup otomatis) */}
+      <Dialog
         open={clearDemoConfirmOpen}
-        onClose={() => setClearDemoConfirmOpen(false)}
-        onConfirm={() => void handleClearDemo()}
+        onClose={() => {
+          if (!clearingDemo) {
+            setClearDemoConfirmOpen(false);
+            setClearDemoConfirmText('');
+          }
+        }}
         title="Bersihkan Semua Data Contoh?"
         description="Tindakan ini akan mengosongkan seluruh daftar barang, kategori, suplier, pelanggan, transaksi, kulakan, stok, kasbon, dan kas operasional."
-        confirmLabel="Ya, Bersihkan Data"
-        tone="danger"
-        loading={clearingDemo}
+        size="sm"
+        closedBy={clearingDemo ? 'none' : 'closerequest'}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setClearDemoConfirmOpen(false);
+                setClearDemoConfirmText('');
+              }}
+              disabled={clearingDemo}
+            >
+              Batal
+            </Button>
+            <Button
+              variant="danger"
+              loading={clearingDemo}
+              disabled={clearDemoConfirmText.trim() !== 'HAPUS'}
+              onClick={() => void handleClearDemo()}
+            >
+              Ya, Bersihkan Data
+            </Button>
+          </>
+        }
       >
-        <div className="flex items-start gap-2.5 rounded-xl bg-[var(--danger-soft)] p-3 text-xs text-[var(--ink)]">
-          <AlertTriangle
-            className="h-4 w-4 text-[var(--danger)] shrink-0 mt-0.5"
-            aria-hidden="true"
+        <div className="space-y-3.5">
+          <div className="flex items-start gap-2.5 rounded-xl bg-[var(--info-soft)] p-3 text-xs text-[var(--ink)]">
+            <CheckCircle2
+              className="h-4 w-4 text-[var(--info)] shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <p>
+              <strong>Backup Otomatis:</strong> Sebelum menghapus, SakuToko otomatis membuat file
+              backup pengaman (.zip) di daftar backup sehingga data tetap bisa dipulihkan bila perlu.
+            </p>
+          </div>
+          <div className="flex items-start gap-2.5 rounded-xl bg-[var(--danger-soft)] p-3 text-xs text-[var(--ink)]">
+            <AlertTriangle
+              className="h-4 w-4 text-[var(--danger)] shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <p>
+              Profil toko, akun pengguna, rekening &amp; QRIS, serta perangkat HP tetap
+              dipertahankan.
+            </p>
+          </div>
+          <Input
+            label="Ketik HAPUS untuk konfirmasi"
+            placeholder="HAPUS"
+            value={clearDemoConfirmText}
+            onChange={(e) => setClearDemoConfirmText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && clearDemoConfirmText.trim() === 'HAPUS' && !clearingDemo) {
+                e.preventDefault();
+                void handleClearDemo();
+              }
+            }}
+            hint="Ketik kata HAPUS dengan huruf besar untuk mengaktifkan tombol hapus."
+            className="font-mono uppercase tracking-wider"
+            autoFocus
           />
-          <p>
-            <strong>Perhatian:</strong> Data yang sudah dibersihkan tidak dapat dikembalikan kecuali
-            Anda sudah membuat file backup (.zip). Profil toko, akun pengguna, rekening &amp; QRIS,
-            serta perangkat HP tetap dipertahankan.
-          </p>
         </div>
-      </ConfirmDialog>
+      </Dialog>
 
       {/* Restore Aman Confirm Dialog */}
       <ConfirmDialog

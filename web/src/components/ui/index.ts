@@ -34,6 +34,8 @@ export { PinPad } from './PinPad';
 export type { PinPadProps } from './PinPad';
 
 export { BrandLogo } from './BrandLogo';
+export { StoreLogo } from './StoreLogo';
+export type { StoreLogoProps } from './StoreLogo';
 export { COLOR_THEMES, ColorThemePicker, ThemeToggle } from './ThemeToggle';
 export type { ColorThemeOption } from './ThemeToggle';
 export { ErrorBoundary } from './ErrorBoundary';

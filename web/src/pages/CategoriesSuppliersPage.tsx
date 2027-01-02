@@ -1090,7 +1090,7 @@ export default function CategoriesSuppliersPage({
                 <thead>
                   <tr>
                     <th>Pelanggan</th>
-                    <th>Telepon / Alamat</th>
+                    <th className="hidden xl:table-cell">Telepon / Alamat</th>
                     <th className="min-w-[165px]">Kasbon &amp; Limit</th>
                     {loyaltyEnabled && <th className="text-center">Poin</th>}
                     <th className="hidden 2xl:table-cell">Status</th>
@@ -1104,20 +1104,41 @@ export default function CategoriesSuppliersPage({
                     const over = c.credit_limit > 0 && c.total_debt > c.credit_limit;
                     return (
                       <tr key={c.id} className={!c.is_active ? 'opacity-65' : undefined}>
-                        <td className="max-w-[180px]">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <p className="font-bold text-sm text-[var(--ink)] truncate">{c.name}</p>
+                        <td className="min-w-[165px] max-w-[230px]">
+                          <div className="flex flex-wrap items-start gap-1">
+                            <p
+                              className="font-bold text-sm text-[var(--ink)] leading-snug line-clamp-2 break-words"
+                              title={c.name}
+                            >
+                              {c.name}
+                            </p>
                             {!c.is_active && (
-                              <Badge tone="neutral" className="px-1.5 py-0 text-[10px] 2xl:hidden">
+                              <Badge tone="neutral" className="px-1.5 py-0 text-[10px] 2xl:hidden shrink-0">
                                 Nonaktif
                               </Badge>
                             )}
                           </div>
                           <p className="font-mono text-[11px] text-[var(--ink-subtle)]">{c.code}</p>
+                          {(c.phone || c.address) && (
+                            <div className="xl:hidden mt-0.5 space-y-0.5 text-[11px] text-[var(--ink-muted)]">
+                              {c.phone && <p className="truncate">{c.phone}</p>}
+                              {c.address && (
+                                <p
+                                  className="text-[var(--ink-subtle)] line-clamp-1 break-words"
+                                  title={c.address}
+                                >
+                                  {c.address}
+                                </p>
+                              )}
+                            </div>
+                          )}
                         </td>
-                        <td className="text-xs max-w-[155px]">
+                        <td className="hidden xl:table-cell text-xs max-w-[170px]">
                           <p className="text-[var(--ink)] truncate">{c.phone || '-'}</p>
-                          <p className="text-[var(--ink-muted)] truncate">
+                          <p
+                            className="text-[var(--ink-muted)] line-clamp-2 break-words"
+                            title={c.address || undefined}
+                          >
                             {c.address || ''}
                           </p>
                         </td>

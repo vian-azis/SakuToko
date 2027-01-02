@@ -376,7 +376,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold text-[var(--ink)]">
-                          Mulai Kosong (Disarankan)
+                          Mulai Kosong
                         </span>
                         <Badge tone="brand">Disarankan</Badge>
                       </div>

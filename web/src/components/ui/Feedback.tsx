@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AlertCircle, CheckCircle2, Info, Loader2, X, AlertTriangle } from 'lucide-react';
 import { cn } from '../../lib/cn';
 
@@ -61,6 +61,11 @@ export interface ToastMessage {
   tone: ToastTone;
 }
 
+type PopoverDivElement = HTMLDivElement & {
+  showPopover?: () => void;
+  hidePopover?: () => void;
+};
+
 export function ToastViewport({
   toasts,
   onDismiss,
@@ -68,6 +73,39 @@ export function ToastViewport({
   toasts: ToastMessage[];
   onDismiss: (id: string) => void;
 }) {
+  const popoverRef = useRef<PopoverDivElement | null>(null);
+  const toastIdsKey = toasts.map((t) => t.id).join('|');
+
+  useEffect(() => {
+    const el = popoverRef.current;
+    if (!el) return;
+
+    if (toasts.length === 0) {
+      try {
+        if (el.matches?.(':popover-open')) {
+          el.hidePopover?.();
+        }
+      } catch {
+        // Ignore when Popover API or :popover-open is unsupported
+      }
+      return;
+    }
+
+    // Re-promote to top of browser Top Layer so toasts stack above open <dialog> showModal() overlays.
+    try {
+      if (el.matches?.(':popover-open')) {
+        el.hidePopover?.();
+      }
+    } catch {
+      // Ignore when Popover API or :popover-open is unsupported
+    }
+    try {
+      el.showPopover?.();
+    } catch {
+      // Fallback cleanly to fixed z-50 stacking on older browsers
+    }
+  }, [toasts.length, toastIdsKey]);
+
   if (toasts.length === 0) return null;
 
   const iconMap: Record<ToastTone, React.ReactNode> = {
@@ -86,7 +124,9 @@ export function ToastViewport({
 
   return (
     <div
-      className="tl-toast-viewport fixed bottom-20 inset-x-3 sm:bottom-auto sm:top-[4.5rem] sm:left-auto sm:right-4 z-50 flex flex-col gap-2 sm:w-[min(calc(100vw-2rem),24rem)] pointer-events-none"
+      ref={popoverRef}
+      popover="manual"
+      className="tl-toast-viewport fixed m-0 p-0 border-0 bg-transparent overflow-visible inset-auto top-[calc(4rem+env(safe-area-inset-top,0px))] inset-x-3 sm:inset-x-auto sm:top-auto sm:bottom-5 sm:right-5 z-50 flex flex-col gap-2 w-auto sm:w-[min(calc(100vw-2rem),24rem)] pointer-events-none"
       aria-live="polite"
       aria-atomic="false"
     >

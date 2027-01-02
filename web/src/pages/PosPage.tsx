@@ -13,6 +13,7 @@ import {
   Copy,
   CreditCard,
   Download,
+  ExternalLink,
   FileText,
   Gift,
   History,
@@ -29,6 +30,7 @@ import {
   Printer,
   QrCode,
   Receipt,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings,
@@ -89,6 +91,7 @@ import type {
   CheckoutPaymentInput,
   Customer,
   DiscountType,
+  DisplayInfoResponse,
   NavRoute,
   PaymentMethod,
   Product,
@@ -284,6 +287,7 @@ export default function PosPage({
   const posDraft = useAppStore((s) => s.posDraft);
   const setPosDraft = useAppStore((s) => s.setPosDraft);
   const resetPosDraft = useAppStore((s) => s.resetPosDraft);
+  const isOwner = user?.role === 'OWNER';
   const isOwnerOrManager = user?.role === 'OWNER' || user?.role === 'MANAGER';
 
   const wifiStatusQuery = useQuery({
@@ -292,7 +296,8 @@ export default function PosPage({
     refetchInterval: 15_000,
     retry: false,
   });
-  const connectedPhoneCount = wifiStatusQuery.data?.connected_ws_clients ?? 0;
+  const connectedPhoneCount =
+    wifiStatusQuery.data?.connected_clients ?? wifiStatusQuery.data?.connected_ws_clients ?? 0;
 
   const storeProfileQuery = useQuery({
     queryKey: ['store-profile'],
@@ -416,10 +421,17 @@ export default function PosPage({
   const [singleRef, setSingleRef] = useState('');
   const [singleBankAccountId, setSingleBankAccountId] = useState('');
   const [checkoutSupervisorPin, setCheckoutSupervisorPin] = useState('');
+  const [showCheckoutPinPad, setShowCheckoutPinPad] = useState(false);
   const [copiedBankId, setCopiedBankId] = useState<string | null>(null);
   const [qrisZoomOpen, setQrisZoomOpen] = useState(false);
   const [qrisZoomAmount, setQrisZoomAmount] = useState<number | null>(null);
   const [generatedQrisDataUrl, setGeneratedQrisDataUrl] = useState('');
+  const [displayChooserOpen, setDisplayChooserOpen] = useState(false);
+  const [displayInfo, setDisplayInfo] = useState<DisplayInfoResponse | null>(null);
+  const [displayInfoLoading, setDisplayInfoLoading] = useState(false);
+  const [displayInfoError, setDisplayInfoError] = useState<string | null>(null);
+  const [displayQrUrl, setDisplayQrUrl] = useState('');
+  const [displayUrlCopied, setDisplayUrlCopied] = useState(false);
   const [debtDueDate, setDebtDueDate] = useState('');
   const [splitPayments, setSplitPayments] = useState<PaymentDraft[]>([]);
   const [checkingOut, setCheckingOut] = useState(false);
@@ -888,11 +900,62 @@ export default function PosPage({
     };
   }, [receiptPaper, receiptOpen, receiptSaleId]);
 
+  const loadDisplayChooserInfo = useCallback(async () => {
+    setDisplayInfoLoading(true);
+    setDisplayInfoError(null);
+    try {
+      const info = await api.wifi.displayInfo();
+      setDisplayInfo(info);
+    } catch (err) {
+      setDisplayInfo(null);
+      setDisplayInfoError(
+        err instanceof ApiError
+          ? err.message
+          : 'Aktifkan server WiFi di menu Kasir HP (WiFi) untuk membuka Layar Pembeli di tablet atau HP.',
+      );
+    } finally {
+      setDisplayInfoLoading(false);
+    }
+  }, []);
+
+  const openDisplayChooser = useCallback(() => {
+    setDisplayUrlCopied(false);
+    setDisplayChooserOpen(true);
+    void loadDisplayChooserInfo();
+  }, [loadDisplayChooserInfo]);
+
+  useEffect(() => {
+    if (!displayChooserOpen || !displayInfo?.url) {
+      setDisplayQrUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toString(displayInfo.url, {
+      type: 'svg',
+      width: 220,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((svg) => {
+        if (!cancelled) {
+          setDisplayQrUrl(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDisplayQrUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [displayChooserOpen, displayInfo?.url]);
+
   const anyModalOpen =
     openShiftModal ||
     closeShiftModal ||
     checkoutOpen ||
     qrisZoomOpen ||
+    displayChooserOpen ||
     holdModalOpen ||
     heldListOpen ||
     historyOpen ||
@@ -910,6 +973,7 @@ export default function PosPage({
     setSingleAmountInput(String(cartSummary.grandTotal));
     setSingleRef('');
     setCheckoutSupervisorPin('');
+    setShowCheckoutPinPad(false);
     setSingleBankAccountId(defaultBankAccountId);
     const d = new Date();
     d.setDate(d.getDate() + 14);
@@ -968,6 +1032,7 @@ export default function PosPage({
     const onKeyDown = (e: KeyboardEvent) => {
       // F1 is handled globally by AppShell toggle so pressing F1 opens AND closes cleanly
       if (e.key === 'F2') {
+        if (anyModalOpen) return;
         e.preventDefault();
         setMobilePane('catalog');
         searchInputRef.current?.focus();
@@ -975,12 +1040,14 @@ export default function PosPage({
         return;
       }
       if (e.key === 'F4') {
+        if (anyModalOpen) return;
         e.preventDefault();
         if (cart.length > 0) setHoldModalOpen(true);
         else addToast({ title: 'Keranjang kosong', description: 'Tidak ada item untuk ditahan.', tone: 'info' });
         return;
       }
       if (e.key === 'F6') {
+        if (anyModalOpen) return;
         e.preventDefault();
         setHeldListOpen(true);
         return;
@@ -1325,7 +1392,7 @@ export default function PosPage({
         })),
         subtotal: cartSummary.subtotal,
         discount_total: cartSummary.itemDiscountTotal + cartSummary.cartDiscountAmount + loyaltyCalc.discountAmount,
-        tax_amount: cartSummary.taxAmount,
+        tax_amount: loyaltyCalc.taxAmount,
         grand_total: loyaltyCalc.netPayable,
         updated_at: new Date().toISOString(),
       });
@@ -1334,6 +1401,7 @@ export default function PosPage({
   }, [
     cartSummary,
     loyaltyCalc.discountAmount,
+    loyaltyCalc.taxAmount,
     loyaltyCalc.netPayable,
     activeDisplayPayment,
     displayBankAccounts,
@@ -1359,8 +1427,9 @@ export default function PosPage({
     (!splitMode && singleMethod === 'DEBT') ||
     (checkoutCalc.hasDebt && checkoutCalc.debtAdded === checkoutCalc.paidTotal);
 
-  const handleCheckoutSubmit = async () => {
+  const handleCheckoutSubmit = async (pinOverride?: string) => {
     if (cart.length === 0) return;
+    const effectiveSupervisorPin = (pinOverride ?? checkoutSupervisorPin).trim();
     if (checkoutCalc.remaining > 0) {
       playBeep('error');
       addToast({
@@ -1379,7 +1448,7 @@ export default function PosPage({
       });
       return;
     }
-    if (needsDiscountSupervisorPin && checkoutSupervisorPin.trim().length < 4) {
+    if (needsDiscountSupervisorPin && effectiveSupervisorPin.length < 4) {
       playBeep('error');
       addToast({
         title: 'Butuh PIN Pemilik / Manajer',
@@ -1411,7 +1480,7 @@ export default function PosPage({
         hold_sale_id: activeHoldId,
         notes: cartNotes.trim() || undefined,
         redeem_points: loyaltyCalc.appliedPoints > 0 ? loyaltyCalc.appliedPoints : undefined,
-        supervisor_pin: needsDiscountSupervisorPin ? checkoutSupervisorPin.trim() : undefined,
+        supervisor_pin: needsDiscountSupervisorPin ? effectiveSupervisorPin : undefined,
       });
 
       const earned = detail.sale.points_earned ?? 0;
@@ -1918,18 +1987,18 @@ export default function PosPage({
   const heldCount = heldQuery.data?.length ?? 0;
 
   return (
-    <div className="flex flex-col h-[calc(100dvh-5.5rem)] min-h-[580px] gap-3">
+    <div className="flex flex-col h-[calc(100dvh-5.75rem)] min-h-[540px] gap-2.5">
       {/* Top POS Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-2">
-          {/* Shift pill shown only on mobile (< md) since desktop topbar already has it */}
+          {/* Show Buka Shift on all viewports when no shift is open; show active shift pill only on mobile */}
           <button
             type="button"
             onClick={() => triggerOpenShiftDialog()}
             className={cn(
-              'md:hidden inline-flex min-h-10 items-center gap-2 rounded-full border px-3 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-90',
+              'inline-flex min-h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-90',
               activeShift
-                ? 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]'
+                ? 'md:hidden border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]'
                 : 'border-[var(--warning)]/40 bg-[var(--warning-soft)] text-[var(--warning)]',
             )}
           >
@@ -1978,12 +2047,9 @@ export default function PosPage({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => {
-              const url = `${window.location.origin}${window.location.pathname}#/display`;
-              window.open(url, 'sakutoko-display', 'noopener,width=1024,height=720');
-            }}
+            onClick={openDisplayChooser}
             leftIcon={<Monitor className="h-3.5 w-3.5" aria-hidden="true" />}
-            title="Buka Layar Pembeli di monitor kedua atau tab baru"
+            title="Buka Layar Pembeli di layar kedua PC atau tablet/HP lewat WiFi"
           >
             Layar Pembeli
           </Button>
@@ -1991,11 +2057,15 @@ export default function PosPage({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => openCloseShiftDialog(true)}
+              onClick={() => openCloseShiftDialog(isOwner)}
               leftIcon={<Store className="h-3.5 w-3.5" aria-hidden="true" />}
-              title="Tutup kasir, hitung laci, dan buat backup data"
+              title={
+                isOwner
+                  ? 'Tutup kasir, hitung laci, dan buat backup data'
+                  : 'Tutup shift kasir dan hitung uang fisik di laci'
+              }
             >
-              Tutup Toko
+              {isOwner ? 'Tutup Toko' : 'Tutup Shift'}
             </Button>
           )}
           <Button
@@ -2003,19 +2073,22 @@ export default function PosPage({
             size="sm"
             onClick={() => void handleReprintLast()}
             leftIcon={<Printer className="h-3.5 w-3.5" aria-hidden="true" />}
-            className="hidden sm:inline-flex"
+            title="Cetak ulang struk transaksi terakhir (F9)"
+            aria-label="Cetak ulang struk terakhir (F9)"
+            className="hidden sm:inline-flex px-2 xl:px-3"
           >
-            Struk (F9)
+            <span className="hidden xl:inline">Struk (F9)</span>
           </Button>
           <Button
             variant="ghost"
             size="sm"
             onClick={() => setShortcutsOpen(true)}
             leftIcon={<Keyboard className="h-3.5 w-3.5" aria-hidden="true" />}
-            aria-label="Panduan tombol pintas"
-            className="hidden lg:inline-flex"
+            title="Panduan pintasan keyboard (F1)"
+            aria-label="Panduan tombol pintas (F1)"
+            className="hidden lg:inline-flex px-2 xl:px-3"
           >
-            F1
+            <span className="hidden xl:inline">F1</span>
           </Button>
         </div>
       </div>
@@ -2320,7 +2393,7 @@ export default function PosPage({
           )}
         >
           {/* Cart Header & Customer Picker */}
-          <div className="p-3 border-b border-[var(--border)] space-y-2 shrink-0 bg-[var(--surface-muted)]/35">
+          <div className="p-2.5 border-b border-[var(--border)] space-y-1.5 shrink-0 bg-[var(--surface-muted)]/35">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <ShoppingCart className="h-4.5 w-4.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
@@ -2415,10 +2488,16 @@ export default function PosPage({
                   <div key={line.key} className="px-2.5 py-1.5 space-y-1.5 hover:bg-[var(--surface-muted)]/30">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <p className="text-xs font-bold text-[var(--ink)] leading-snug truncate">
-                            {line.name}
-                          </p>
+                        <p
+                          className="text-xs font-bold text-[var(--ink)] leading-snug line-clamp-2 break-words"
+                          title={line.name}
+                        >
+                          {line.name}
+                        </p>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-medium text-[var(--ink-muted)] tabular-nums">
+                            {formatRupiah(calc.resolvedPrice)}/{line.unitName}
+                          </span>
                           {line.isBundle && (
                             <Badge tone="brand" className="px-1 py-0 text-[9px] shrink-0">
                               Paket
@@ -2429,11 +2508,6 @@ export default function PosPage({
                               {calc.tierLabel}
                             </Badge>
                           )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[11px] font-medium text-[var(--ink-muted)] tabular-nums">
-                            {formatRupiah(calc.resolvedPrice)}/{line.unitName}
-                          </span>
                           {line.discountAmount > 0 && (
                             <span className="text-[10px] font-bold text-[var(--success)] tabular-nums">
                               Disc -{formatRupiah(line.discountAmount)}
@@ -2568,8 +2642,8 @@ export default function PosPage({
           </div>
 
           {/* Cart Totals & Checkout Controls */}
-          <div className="border-t border-[var(--border)] bg-[var(--surface-muted)]/45 p-3 space-y-2.5 shrink-0">
-            <div className="space-y-1.5 text-xs">
+          <div className="border-t border-[var(--border)] bg-[var(--surface-muted)]/45 p-2.5 space-y-2 shrink-0">
+            <div className="space-y-1 text-xs">
               <div className="flex justify-between text-[var(--ink-muted)]">
                 <span>Subtotal ({formatNumber(cartSummary.totalItems)} barang)</span>
                 <span className="font-semibold tabular-nums">{formatRupiah(cartSummary.subtotal)}</span>
@@ -2619,6 +2693,12 @@ export default function PosPage({
                 </div>
               </div>
 
+              {needsDiscountSupervisorPin && (
+                <p className="rounded-lg bg-[var(--warning-soft)] px-2 py-1 text-[11px] font-semibold text-[var(--warning)]">
+                  Diskon perlu PIN Pemilik/Manajer saat bayar
+                </p>
+              )}
+
               {/* Tax toggle (only shown when tax is enabled in store settings) */}
               {(Boolean(store?.tax_enabled) || applyTax) && (
                 <div className="flex items-center justify-between gap-2">
@@ -2637,9 +2717,9 @@ export default function PosPage({
                 </div>
               )}
 
-              <div className="flex items-baseline justify-between border-t border-[var(--border)] pt-2">
+              <div className="flex items-baseline justify-between border-t border-[var(--border)] pt-1.5">
                 <span className="text-sm font-extrabold text-[var(--ink)]">Total Bayar</span>
-                <span className="text-2xl font-black text-[var(--brand)] tabular-nums">
+                <span className="text-xl xl:text-2xl font-black text-[var(--brand)] tabular-nums">
                   {formatRupiah(cartSummary.grandTotal)}
                 </span>
               </div>
@@ -2648,19 +2728,19 @@ export default function PosPage({
             <div className="grid grid-cols-3 gap-2">
               <Button
                 variant="secondary"
-                size="lg"
+                size="md"
                 disabled={cart.length === 0}
                 onClick={() => setHoldModalOpen(true)}
                 leftIcon={<PauseCircle className="h-4 w-4" aria-hidden="true" />}
-                className="text-xs px-2"
+                className="min-h-11 text-xs px-2"
               >
                 Tahan (F4)
               </Button>
               <Button
                 variant="primary"
-                size="lg"
+                size="md"
                 onClick={openCheckoutDialog}
-                className="col-span-2 text-base font-extrabold shadow-sm"
+                className="col-span-2 min-h-11 text-base font-extrabold shadow-sm"
                 leftIcon={<Banknote className="h-5 w-5" aria-hidden="true" />}
               >
                 Bayar (F8)
@@ -3335,32 +3415,76 @@ export default function PosPage({
           {/* Supervisor PIN prompt for Cashier giving any discount */}
           {needsDiscountSupervisorPin && (
             <div className="rounded-xl border border-[var(--warning)]/45 bg-[var(--warning-soft)]/70 p-3.5 space-y-2.5">
-              <div className="flex items-start gap-2 text-xs text-[var(--warning)]">
-                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <div>
-                  <p className="font-bold">Persetujuan Diskon Diperlukan</p>
-                  <p className="text-[var(--ink-muted)] mt-0.5">
-                    Transaksi ini memiliki diskon sebesar{' '}
-                    <strong className="tabular-nums text-[var(--ink)]">
-                      {formatRupiah(cartSummary.itemDiscountTotal + cartSummary.cartDiscountAmount)}
-                    </strong>
-                    . Masukkan PIN Pemilik atau Manajer untuk melanjutkan.
-                  </p>
+              <div className="flex flex-wrap items-start justify-between gap-2 text-xs text-[var(--warning)]">
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div>
+                    <p className="font-bold">Persetujuan Diskon Diperlukan</p>
+                    <p className="text-[var(--ink-muted)] mt-0.5">
+                      Transaksi ini memiliki diskon sebesar{' '}
+                      <strong className="tabular-nums text-[var(--ink)]">
+                        {formatRupiah(cartSummary.itemDiscountTotal + cartSummary.cartDiscountAmount)}
+                      </strong>
+                      . Masukkan PIN Pemilik atau Manajer untuk melanjutkan.
+                    </p>
+                  </div>
                 </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setShowCheckoutPinPad((prev) => !prev)}
+                >
+                  {showCheckoutPinPad ? 'Ketik Biasa' : 'Papan Angka'}
+                </Button>
               </div>
-              <Input
-                label="PIN Pemilik / Manajer (4-6 digit)"
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                required
-                value={checkoutSupervisorPin}
-                onChange={(e) =>
-                  setCheckoutSupervisorPin(e.target.value.replace(/\D/g, '').slice(0, 6))
-                }
-                placeholder="Masukkan PIN otorisasi..."
-                className="font-mono tracking-widest"
-              />
+              {showCheckoutPinPad ? (
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                  <PinPad
+                    value={checkoutSupervisorPin}
+                    onChange={setCheckoutSupervisorPin}
+                    onSubmit={(pinVal) => {
+                      setCheckoutSupervisorPin(pinVal);
+                      if (
+                        pinVal.trim().length >= 4 &&
+                        checkoutCalc.remaining === 0 &&
+                        !(checkoutCalc.hasDebt && !selectedCustomerId) &&
+                        !checkingOut
+                      ) {
+                        void handleCheckoutSubmit(pinVal);
+                      }
+                    }}
+                    disabled={checkingOut}
+                    label="PIN Pemilik / Manajer (4-6 digit)"
+                  />
+                </div>
+              ) : (
+                <Input
+                  label="PIN Pemilik / Manajer (4-6 digit)"
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={checkoutSupervisorPin}
+                  onChange={(e) =>
+                    setCheckoutSupervisorPin(e.target.value.replace(/\D/g, '').slice(0, 6))
+                  }
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === 'Enter' &&
+                      checkoutSupervisorPin.trim().length >= 4 &&
+                      checkoutCalc.remaining === 0 &&
+                      !(checkoutCalc.hasDebt && !selectedCustomerId) &&
+                      !checkingOut
+                    ) {
+                      e.preventDefault();
+                      void handleCheckoutSubmit();
+                    }
+                  }}
+                  placeholder="Masukkan PIN lalu tekan Enter..."
+                  className="font-mono tracking-widest"
+                />
+              )}
             </div>
           )}
 
@@ -3469,10 +3593,20 @@ export default function PosPage({
       <Dialog
         open={closeShiftModal}
         onClose={() => setCloseShiftModal(false)}
-        title={lastClosedShift ? 'Shift & Toko Ditutup' : 'Tutup Shift / Tutup Toko'}
+        title={
+          lastClosedShift
+            ? isOwner
+              ? 'Shift & Toko Ditutup'
+              : 'Shift Kasir Ditutup'
+            : isOwner
+              ? 'Tutup Shift / Tutup Toko'
+              : 'Tutup Shift Kasir'
+        }
         description={
           lastClosedShift
-            ? 'Cetak laporan tutup shift atau unduh backup sebagai arsip harian toko.'
+            ? isOwner
+              ? 'Cetak laporan tutup shift atau unduh backup sebagai arsip harian toko.'
+              : 'Cetak laporan tutup shift sebagai bukti serah terima laci kasir.'
             : 'Periksa ringkasan hari ini lalu hitung uang fisik di laci kasir.'
         }
         size="md"
@@ -3939,7 +4073,12 @@ export default function PosPage({
                   {historyDetailQuery.data.items.map((item) => (
                     <div key={item.id} className="py-1.5 flex justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="font-semibold text-[var(--ink)] truncate">{item.product_name}</p>
+                        <p
+                          className="font-semibold text-[var(--ink)] leading-snug line-clamp-2 break-words"
+                          title={item.product_name}
+                        >
+                          {item.product_name}
+                        </p>
                         <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
                           {formatNumber(item.qty)} {item.unit_name} × {formatRupiah(item.unit_price)}
                           {item.returned_qty > 0 && (
@@ -4425,6 +4564,176 @@ export default function PosPage({
           <p className="text-xs text-[var(--ink-muted)]">
             Pastikan pembayaran masuk, lalu selesaikan transaksi di layar kasir.
           </p>
+        </div>
+      </Dialog>
+
+      {/* Layar Pembeli Chooser Dialog (PC monitor kedua vs Tablet/HP WiFi) */}
+      <Dialog
+        open={displayChooserOpen}
+        onClose={() => setDisplayChooserOpen(false)}
+        title="Buka Layar Pembeli"
+        description="Tampilkan total belanja, daftar barang, QRIS, dan rekening transfer ke hadapan pelanggan."
+        size="md"
+        footer={
+          <Button variant="secondary" onClick={() => setDisplayChooserOpen(false)}>
+            Tutup
+          </Button>
+        }
+      >
+        <div className="space-y-4">
+          {/* Option 1: Dual Monitor on this PC */}
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <Monitor className="h-4.5 w-4.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                <h3 className="text-sm font-extrabold text-[var(--ink)]">
+                  1. Buka di Layar Kedua (PC ini)
+                </h3>
+              </div>
+              <p className="mt-1 text-xs text-[var(--ink-muted)] leading-relaxed">
+                Buka jendela Layar Pembeli lalu geser ke monitor kedua yang menghadap pelanggan.
+              </p>
+            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              leftIcon={<ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />}
+              onClick={() => {
+                const url = `${window.location.origin}${window.location.pathname}#/display`;
+                window.open(url, 'sakutoko-display', 'noopener,width=1024,height=720');
+                setDisplayChooserOpen(false);
+              }}
+            >
+              Buka di PC ini
+            </Button>
+          </div>
+
+          {/* Option 2: Tablet / HP over WiFi */}
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Smartphone className="h-4.5 w-4.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                <h3 className="text-sm font-extrabold text-[var(--ink)]">
+                  2. Tampilkan di Tablet / HP (WiFi)
+                </h3>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={displayInfoLoading}
+                leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                onClick={() => void loadDisplayChooserInfo()}
+              >
+                Segarkan
+              </Button>
+            </div>
+
+            {displayInfoLoading ? (
+              <div className="py-8 flex justify-center">
+                <Spinner label="Menyiapkan tautan & QR Layar Pembeli..." />
+              </div>
+            ) : displayInfo?.url ? (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+                <div className="sm:col-span-5 flex justify-center">
+                  <div className="rounded-2xl bg-white p-3 border border-[var(--border)] shadow-xs">
+                    {displayQrUrl ? (
+                      <img
+                        src={displayQrUrl}
+                        alt="QR Layar Pembeli untuk Tablet atau HP"
+                        className="h-40 w-40 object-contain"
+                      />
+                    ) : (
+                      <div className="h-40 w-40 flex items-center justify-center text-xs text-slate-500">
+                        Membuat QR...
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="sm:col-span-7 space-y-2.5 min-w-0">
+                  <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
+                    Pastikan tablet atau HP tersambung ke <strong>WiFi yang sama</strong> dengan
+                    komputer kasir ini, lalu pindai QR di samping atau buka alamat berikut:
+                  </p>
+                  <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 px-3 py-2 font-mono text-xs text-[var(--ink)] break-all select-all">
+                    {displayInfo.url}
+                  </div>
+                  {(displayInfo.url.includes('127.0.0.1') ||
+                    (wifiStatusQuery.data &&
+                      (!wifiStatusQuery.data.running ||
+                        wifiStatusQuery.data.is_loopback_only))) && (
+                    <div className="rounded-lg bg-[var(--warning-soft)] px-2.5 py-2 text-[11px] font-medium text-[var(--warning)]">
+                      {displayInfo.url.includes('127.0.0.1')
+                        ? 'Komputer belum terhubung ke jaringan WiFi/LAN. Sambungkan WiFi toko terlebih dahulu agar tablet/HP dapat mengakses.'
+                        : 'Akses WiFi lokal sedang dimatikan. Aktifkan server WiFi di menu Kasir HP (WiFi) agar tablet/HP dapat membuka tautan ini.'}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={
+                        displayUrlCopied ? (
+                          <Check className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        )
+                      }
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(displayInfo.url);
+                          setDisplayUrlCopied(true);
+                          setTimeout(() => setDisplayUrlCopied(false), 2000);
+                          addToast({
+                            title: 'Tautan Layar Pembeli disalin',
+                            description: 'Tempel di browser tablet atau HP pada WiFi yang sama.',
+                            tone: 'success',
+                          });
+                        } catch {
+                          addToast({ title: 'Gagal menyalin tautan', tone: 'warning' });
+                        }
+                      }}
+                    >
+                      {displayUrlCopied ? 'Tautan Disalin' : 'Salin Tautan'}
+                    </Button>
+                    {isOwnerOrManager && onNavigate && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setDisplayChooserOpen(false);
+                          onNavigate('wifi');
+                        }}
+                      >
+                        Pengaturan WiFi
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-xl bg-[var(--warning-soft)]/70 p-3.5 space-y-2.5 text-xs">
+                <p className="font-semibold text-[var(--warning)]">
+                  Tautan WiFi Layar Pembeli belum tersedia
+                </p>
+                <p className="text-[var(--ink-muted)] leading-relaxed">
+                  {displayInfoError ||
+                    'Nyalakan server WiFi lokal terlebih dahulu agar tablet atau HP bisa membuka Layar Pembeli.'}
+                </p>
+                {isOwnerOrManager && onNavigate && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setDisplayChooserOpen(false);
+                      onNavigate('wifi');
+                    }}
+                  >
+                    Buka Kasir HP (WiFi)
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </Dialog>
 

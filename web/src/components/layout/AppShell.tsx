@@ -5,6 +5,7 @@ import {
   Clock,
   FileSpreadsheet,
   FolderKanban,
+  Keyboard,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -24,7 +25,7 @@ import {
 import { cn } from '../../lib/cn';
 import { useAppStore } from '../../lib/store';
 import { roleLabel } from '../../lib/format';
-import { BrandLogo, ThemeToggle } from '../ui';
+import { StoreLogo, ThemeToggle } from '../ui';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import type { NavRoute, WifiServerStatus } from '../../types';
 
@@ -77,7 +78,6 @@ export function AppShell({
   const activeShift = useAppStore((s) => s.activeShift);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
-  const wsConnected = useAppStore((s) => s.wsConnected);
   const posCartCount = useAppStore((s) => s.posDraft.cart.length);
   const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
   const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
@@ -86,6 +86,15 @@ export function AppShell({
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const drawerRef = useRef<HTMLDialogElement | null>(null);
+
+  const connectedClients =
+    wifiStatus?.connected_clients ?? wifiStatus?.connected_ws_clients ?? 0;
+  const isWifiLanActive = Boolean(
+    wifiStatus?.running &&
+      !wifiStatus?.is_loopback_only &&
+      wifiStatus?.primary_ip &&
+      wifiStatus.primary_ip !== '127.0.0.1',
+  );
 
   const visibleNav = NAV_ITEMS.filter((item) => {
     if (!item.roles) return true;
@@ -121,6 +130,18 @@ export function AppShell({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [setShortcutsOpen]);
+
+  // Auto-collapse sidebar on Kasir for smaller viewports (< 1280px) to give POS maximum space
+  useEffect(() => {
+    if (
+      route === 'pos' &&
+      typeof window !== 'undefined' &&
+      window.innerWidth < 1280 &&
+      !useAppStore.getState().sidebarCollapsed
+    ) {
+      useAppStore.getState().setSidebarCollapsed(true);
+    }
+  }, [route]);
 
   const handleSelectNav = (id: NavRoute) => {
     onNavigate(id);
@@ -185,7 +206,7 @@ export function AppShell({
                           {posBadgeCount}
                         </span>
                       )}
-                      {!collapsed && item.id === 'wifi' && wifiStatus?.running && (
+                      {!collapsed && item.id === 'wifi' && isWifiLanActive && (
                         <span
                           className={cn(
                             'ml-auto h-2 w-2 rounded-full shrink-0',
@@ -223,11 +244,23 @@ export function AppShell({
             sidebarCollapsed ? 'justify-center' : 'justify-between',
           )}
         >
-          <BrandLogo
-            size={34}
-            showText={!sidebarCollapsed}
-            subtitle={store?.name || 'Kasir Toko'}
-          />
+          <div className="flex items-center gap-2.5 min-w-0">
+            <StoreLogo
+              logoPath={store?.logo_path}
+              storeName={store?.name}
+              size={34}
+            />
+            {!sidebarCollapsed && (
+              <div className="min-w-0 leading-tight">
+                <div className="text-base font-extrabold tracking-tight text-[var(--ink)] truncate">
+                  Saku<span className="text-[var(--brand)]">Toko</span>
+                </div>
+                <div className="text-[11px] font-medium text-[var(--ink-subtle)] truncate">
+                  {store?.name || 'Kasir Toko'}
+                </div>
+              </div>
+            )}
+          </div>
           {!sidebarCollapsed && (
             <button
               type="button"
@@ -269,7 +302,7 @@ export function AppShell({
                   className="h-2 w-2 rounded-full shrink-0 bg-[var(--success)]"
                   aria-hidden="true"
                 />
-                <span>{wsConnected ? 'Terhubung WiFi' : 'Data lokal siap'}</span>
+                <span>{isWifiLanActive ? 'WiFi Aktif' : 'Data lokal siap'}</span>
               </div>
             </div>
           )}
@@ -304,7 +337,21 @@ export function AppShell({
       >
         <div className="flex h-dvh w-[min(18.5rem,84vw)] flex-col bg-[var(--surface)] border-r border-[var(--border)] shadow-2xl">
           <div className="flex items-center justify-between h-16 px-4 border-b border-[var(--border)]">
-            <BrandLogo size={32} showText subtitle={store?.name || 'SakuToko'} />
+            <div className="flex items-center gap-2.5 min-w-0">
+              <StoreLogo
+                logoPath={store?.logo_path}
+                storeName={store?.name}
+                size={32}
+              />
+              <div className="min-w-0 leading-tight">
+                <div className="text-base font-extrabold tracking-tight text-[var(--ink)] truncate">
+                  Saku<span className="text-[var(--brand)]">Toko</span>
+                </div>
+                <div className="text-[11px] font-medium text-[var(--ink-subtle)] truncate">
+                  {store?.name || 'SakuToko'}
+                </div>
+              </div>
+            </div>
             <button
               type="button"
               onClick={() => setMobileOpen(false)}
@@ -426,24 +473,34 @@ export function AppShell({
                 onClick={() => onNavigate('wifi')}
                 className={cn(
                   'hidden sm:inline-flex items-center gap-1.5 min-h-10 rounded-full border px-3 text-xs font-semibold transition-colors cursor-pointer',
-                  wifiStatus?.running
+                  isWifiLanActive
                     ? 'border-[var(--brand)]/35 bg-[var(--brand-soft)] text-[var(--brand)]'
                     : 'border-[var(--border)] bg-[var(--surface-muted)] text-[var(--ink-muted)]',
                 )}
                 title="Sambungkan HP petugas lewat WiFi toko"
               >
-                {wifiStatus?.running ? (
+                {isWifiLanActive ? (
                   <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
                 ) : (
                   <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
                 <span className="hidden xl:inline">
-                  {wifiStatus?.running
-                    ? `WiFi Aktif${(wifiStatus.connected_ws_clients ?? 0) > 0 ? ` (${wifiStatus.connected_ws_clients} HP)` : ''}`
+                  {isWifiLanActive
+                    ? `WiFi Aktif${connectedClients > 0 ? ` (${connectedClients} HP)` : ''}`
                     : 'WiFi Mati'}
                 </span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen(true)}
+              aria-label="Panduan pintasan keyboard (F1)"
+              title="Pintasan keyboard (F1)"
+              className="hidden sm:inline-flex h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] transition-colors cursor-pointer"
+            >
+              <Keyboard className="h-4.5 w-4.5" aria-hidden="true" />
+            </button>
 
             <ThemeToggle variant="icon" />
 

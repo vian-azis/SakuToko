@@ -117,6 +117,9 @@ fn health_check(state: State<'_, DesktopState>) -> Result<serde_json::Value, Str
         "portable_mode": ob.portable_mode,
         "data_dir": ob.data_dir,
         "server_running": rt.running,
+        "lan_enabled": rt.lan_enabled,
+        "is_loopback_only": !rt.lan_enabled,
+        "local_port": rt.port,
         "port": rt.port,
         "remote_print_available": state.wifi.state().has_remote_print_hook(),
         "startup_notice": state.wifi.state().get_startup_notice(),
@@ -225,12 +228,15 @@ fn seed_demo_data(state: State<'_, DesktopState>) -> Result<serde_json::Value, S
 #[tauri::command]
 fn clear_demo_data(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
     let actor = state.require_role(&[UserRole::Owner])?;
-    auth::clear_demo_data(&state.db, &actor).map_err(err_str)?;
+    let safety_backup = auth::clear_demo_data(&state.db, &actor).map_err(err_str)?;
     state.wifi.state().broadcast_event(
         "stock_updated",
         serde_json::json!({ "reason": "clear_demo" }),
     );
-    Ok(serde_json::json!({ "ok": true }))
+    Ok(serde_json::json!({
+        "ok": true,
+        "safety_backup": safety_backup.file_name,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +260,12 @@ fn update_store_profile(
         state.require_role(&[UserRole::Owner])?
     };
     store::update_store_profile(&state.db, &actor, &req).map_err(err_str)
+}
+
+#[tauri::command]
+fn delete_store_logo(state: State<'_, DesktopState>) -> Result<StoreProfile, String> {
+    let actor = state.require_role(&[UserRole::Owner])?;
+    store::clear_store_logo(&state.db, &actor).map_err(err_str)
 }
 
 #[tauri::command]
@@ -768,7 +780,7 @@ fn list_purchases(
     supplier_id: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
-) -> Result<PagedResult<Purchase>, String> {
+) -> Result<PurchaseListResult, String> {
     let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
     inventory::list_purchases(
         &state.db,
@@ -946,7 +958,7 @@ fn create_debt_payment(
 fn list_cash_entries(
     state: State<'_, DesktopState>,
     filter: Option<CashEntryFilter>,
-) -> Result<PagedResult<CashEntry>, String> {
+) -> Result<CashListResult, String> {
     let _ = state.require_actor()?;
     inventory::list_cash_entries(&state.db, &filter.unwrap_or_default()).map_err(err_str)
 }
@@ -1183,22 +1195,39 @@ fn wifi_diagnostics(state: State<'_, DesktopState>) -> Result<serde_json::Value,
         "New-NetFirewallRule -DisplayName 'SakuToko WiFi LAN' -Direction Inbound -Protocol TCP -LocalPort {} -Profile Private -Action Allow",
         st.port
     );
+    let firewall_cmd_netsh = format!(
+        "netsh advfirewall firewall add rule name=\"SakuToko WiFi LAN\" dir=in action=allow protocol=TCP localport={} profile=private",
+        st.port
+    );
     Ok(serde_json::json!({
         "server_running": st.running,
+        "lan_enabled": st.lan_enabled,
         "host": st.host,
         "port": st.port,
+        "local_port": st.local_port,
+        "bind_addr": st.bind_addr,
         "primary_ip": st.primary_ip,
         "lan_ips": st.lan_ips,
         "url": st.url,
         "web_dist_ready": web_dist_ready,
+        "connected_clients": st.connected_clients,
         "connected_ws_clients": st.connected_clients,
         "active_devices": st.active_devices,
         "remote_print_available": state.wifi.state().has_remote_print_hook(),
         "printer_name": store_profile.printer_name,
         "startup_notice": state.wifi.state().get_startup_notice(),
         "firewall_ps_command": firewall_cmd,
-        "is_loopback_only": st.primary_ip == "127.0.0.1",
+        "firewall_cmd_command": firewall_cmd_netsh,
+        "is_loopback_only": st.is_loopback_only,
     }))
+}
+
+#[tauri::command]
+async fn wifi_allow_firewall(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
+    tokio::task::spawn_blocking(firewall_win::allow_sakutoko_wifi_lan)
+        .await
+        .map_err(|e| format!("Gagal menyelesaikan proses pengaturan Windows Firewall: {e}"))?
 }
 
 #[tauri::command]
@@ -1459,6 +1488,7 @@ fn publish_display_snapshot(
     snapshot: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let _ = state.require_actor()?;
+    state.wifi.state().set_display_snapshot(snapshot.clone());
     state.wifi.state().broadcast_event(
         "display_cart_updated",
         serde_json::json!({ "snapshot": snapshot }),
@@ -1596,6 +1626,163 @@ mod single_instance {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod firewall_win {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SW_HIDE: i32 = 0;
+    const ERROR_CANCELLED: u32 = 1223;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT_MS: u32 = 15_000;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn allow_sakutoko_wifi_lan() -> Result<serde_json::Value, String> {
+        let exe_path = std::env::current_exe()
+            .map_err(|e| format!("Gagal menemukan lokasi program SakuToko: {e}"))?;
+        let raw_exe = exe_path.to_string_lossy().to_string();
+        let clean_exe = raw_exe
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw_exe)
+            .to_string();
+        if clean_exe.is_empty()
+            || clean_exe.contains('"')
+            || clean_exe.contains('\0')
+            || clean_exe.contains('\r')
+            || clean_exe.contains('\n')
+        {
+            return Err("Lokasi program SakuToko tidak valid untuk aturan Firewall.".to_string());
+        }
+
+        let rule_name = "SakuToko WiFi LAN";
+        let params_str = format!(
+            "/D /C \"netsh advfirewall firewall delete rule name=\"{rule_name}\" >nul 2>&1 & netsh advfirewall firewall add rule name=\"{rule_name}\" dir=in action=allow program=\"{clean_exe}\" enable=yes profile=private\""
+        );
+
+        let verb_w = to_wide("runas");
+        let file_w = to_wide("cmd.exe");
+        let params_w = to_wide(&params_str);
+
+        let mut sei = ShellExecuteInfoW {
+            cb_size: size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            hwnd: ptr::null_mut(),
+            lp_verb: verb_w.as_ptr(),
+            lp_file: file_w.as_ptr(),
+            lp_parameters: params_w.as_ptr(),
+            lp_directory: ptr::null(),
+            n_show: SW_HIDE,
+            h_inst_app: ptr::null_mut(),
+            lp_id_list: ptr::null_mut(),
+            lp_class: ptr::null(),
+            hkey_class: ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: ptr::null_mut(),
+            h_process: ptr::null_mut(),
+        };
+
+        unsafe {
+            let ok = ShellExecuteExW(&mut sei);
+            if ok == 0 {
+                let err_code = GetLastError();
+                if err_code == ERROR_CANCELLED {
+                    return Err(
+                        "Permintaan izin Administrator dibatalkan. Aturan Windows Firewall belum ditambahkan."
+                            .to_string(),
+                    );
+                }
+                if (sei.h_inst_app as usize) <= 32 {
+                    return Err(format!(
+                        "Gagal membuka konfirmasi Administrator Windows Firewall (kode {err_code})."
+                    ));
+                }
+                return Err(format!(
+                    "Gagal menjalankan pengaturan Windows Firewall (kode {err_code})."
+                ));
+            }
+
+            if !sei.h_process.is_null() {
+                let wait_res = WaitForSingleObject(sei.h_process, WAIT_TIMEOUT_MS);
+                let mut exit_code: u32 = 1;
+                let got_code = if wait_res == WAIT_OBJECT_0 {
+                    GetExitCodeProcess(sei.h_process, &mut exit_code) != 0
+                } else {
+                    false
+                };
+                CloseHandle(sei.h_process);
+
+                if wait_res != WAIT_OBJECT_0 {
+                    return Err(
+                        "Pengaturan Windows Firewall memakan waktu terlalu lama. Silakan cek status Firewall secara manual."
+                            .to_string(),
+                    );
+                }
+                if !got_code || exit_code != 0 {
+                    return Err(format!(
+                        "Perintah Windows Firewall gagal diterapkan (kode keluar {exit_code})."
+                    ));
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "rule_name": rule_name,
+            "program": clean_exe,
+            "message": "Akses WiFi LAN berhasil diizinkan di Windows Firewall.",
+        }))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod firewall_win {
+    pub fn allow_sakutoko_wifi_lan() -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({
+            "ok": false,
+            "unsupported": true,
+            "message": "Pengaturan Windows Firewall otomatis hanya tersedia di sistem operasi Windows.",
+        }))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -1670,6 +1857,9 @@ pub fn run() {
                 }
                 Err(err) => {
                     tracing::error!("Server WiFi lokal tidak bisa dibuka otomatis: {err}");
+                    let _ = tauri::async_runtime::block_on(
+                        wifi_boot.start_auto_port("127.0.0.1", 8787, 15),
+                    );
                     if wifi_boot.state().get_startup_notice().is_none() {
                         wifi_boot.set_startup_notice(Some(
                             "Sambungan Kasir HP (WiFi) belum aktif otomatis. Anda bisa mencobanya lagi di menu Kasir HP (WiFi)."
@@ -1694,6 +1884,7 @@ pub fn run() {
             clear_demo_data,
             get_store_profile,
             update_store_profile,
+            delete_store_logo,
             clear_store_qris_image,
             list_bank_accounts,
             create_bank_account,
@@ -1770,6 +1961,7 @@ pub fn run() {
             restore_backup_from_path,
             wifi_status,
             wifi_diagnostics,
+            wifi_allow_firewall,
             wifi_start,
             wifi_stop,
             wifi_create_pairing,
