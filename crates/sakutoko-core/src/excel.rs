@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 
@@ -8,8 +9,8 @@ use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Formula, Workboo
 use serde_json::{json, Value};
 
 use crate::db::{
-    new_id, next_doc_no, now_iso, record_stock_movement, round_qty, today_ymd, write_audit,
-    Database,
+    date_range_upper_exclusive, new_id, next_doc_no, now_iso, record_stock_movement, round_qty,
+    today_ymd, write_audit, Database,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -162,6 +163,37 @@ const BORDER_BG_SAFE: u32 = BORDER_HEX;
 
 fn map_xlsx_err(e: rust_xlsxwriter::XlsxError) -> AppError {
     AppError::Internal(format!("Gagal membuat berkas Excel: {e}"))
+}
+
+/// Menetralisir potensi CSV/Excel Formula Injection (CWE-1236) pada teks dari input pengguna.
+/// String yang diawali `=`, `+`, `-`, `@`, `\t`, atau `\r` diberi awalan tanda petik tunggal `'`.
+pub fn sanitize_spreadsheet_cell(raw: &str) -> Cow<'_, str> {
+    if raw.is_empty() || raw == "-" {
+        return Cow::Borrowed(raw);
+    }
+    let trimmed = raw.trim_start_matches(' ');
+    if trimmed.is_empty() {
+        return Cow::Borrowed(raw);
+    }
+    let first = trimmed.as_bytes()[0];
+    if matches!(first, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r') {
+        Cow::Owned(format!("'{raw}"))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+fn write_safe_str(
+    ws: &mut Worksheet,
+    row: u32,
+    col: u16,
+    raw: &str,
+    fmt: &Format,
+) -> AppResult<()> {
+    let safe = sanitize_spreadsheet_cell(raw);
+    ws.write_string_with_format(row, col, safe.as_ref(), fmt)
+        .map_err(map_xlsx_err)?;
+    Ok(())
 }
 
 fn col_letter(col: u16) -> String {
@@ -1495,6 +1527,51 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                 ));
             }
 
+            // Batch-load active products in 1 query (eliminates per-row DB lock & N+1 queries)
+            struct OpnameProdRef {
+                id: String,
+                sku: String,
+                name: String,
+                stock_qty: f64,
+                is_bundle: bool,
+            }
+            let (by_sku_upper, by_barcode) = db.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, sku, barcode, name, stock_qty, is_bundle
+                     FROM products WHERE is_active = 1",
+                )?;
+                let mut sku_map: HashMap<String, usize> = HashMap::new();
+                let mut bc_map: HashMap<String, usize> = HashMap::new();
+                let mut all: Vec<OpnameProdRef> = Vec::new();
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                    ))
+                })?;
+                for row in rows {
+                    let (id, sku, bc, name, stock_qty, is_bundle) = row?;
+                    let idx = all.len();
+                    sku_map.insert(sku.to_uppercase(), idx);
+                    if let Some(b) = bc.filter(|s| !s.is_empty()) {
+                        bc_map.insert(b, idx);
+                    }
+                    all.push(OpnameProdRef {
+                        id,
+                        sku,
+                        name,
+                        stock_qty,
+                        is_bundle,
+                    });
+                }
+                Ok(((sku_map, all), bc_map))
+            })?;
+            let (sku_map, all_prods) = by_sku_upper;
+
             let mut seen_product_ids = HashSet::new();
 
             for (i, row) in sheet_rows.iter().enumerate().skip(1) {
@@ -1533,26 +1610,39 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                         "SKU atau Barcode wajib diisi.",
                     );
                 } else {
-                    matched = db.with_conn(|conn| {
-                        conn.query_row(
-                            "SELECT id, sku, name, stock_qty FROM products
-                             WHERE (UPPER(sku) = UPPER(?1) OR barcode = ?1) AND is_active = 1
-                             LIMIT 1",
-                            params![key],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )
-                        .optional()
-                        .map_err(Into::into)
-                    })?;
-                    if let Some((ref pid, _, _, _)) = matched {
-                        if !seen_product_ids.insert(pid.clone()) {
+                    let found_idx = sku_map
+                        .get(&key.to_uppercase())
+                        .or_else(|| by_barcode.get(&key))
+                        .copied();
+                    if let Some(pidx) = found_idx {
+                        let pref = &all_prods[pidx];
+                        if pref.is_bundle {
                             push_err(
                                 &mut row_errs,
                                 &mut errors_out,
                                 excel_row,
                                 "SKU / Barcode",
-                                &format!("Produk '{key}' muncul lebih dari satu kali dalam berkas opname."),
+                                &format!(
+                                    "Produk paket '{key}' tidak memiliki stok fisik sendiri. Lakukan opname pada komponennya."
+                                ),
                             );
+                        } else if !seen_product_ids.insert(pref.id.clone()) {
+                            push_err(
+                                &mut row_errs,
+                                &mut errors_out,
+                                excel_row,
+                                "SKU / Barcode",
+                                &format!(
+                                    "Produk '{key}' muncul lebih dari satu kali dalam berkas opname."
+                                ),
+                            );
+                        } else {
+                            matched = Some((
+                                pref.id.clone(),
+                                pref.sku.clone(),
+                                pref.name.clone(),
+                                pref.stock_qty,
+                            ));
                         }
                     } else {
                         push_err(
@@ -1861,7 +1951,9 @@ pub fn commit_import(
                     .or_else(|| {
                         if let Some(ref bc) = barcode_in {
                             tx.query_row(
-                                "SELECT id FROM products WHERE barcode = ?1 AND is_active = 1 LIMIT 1",
+                                "SELECT id FROM products
+                                 WHERE is_active = 1 AND barcode IS NOT NULL AND barcode != '' AND barcode = ?1
+                                 LIMIT 1",
                                 params![bc],
                                 |r| r.get(0),
                             )
@@ -1883,7 +1975,9 @@ pub fn commit_import(
                                 let safe_bc: Option<String> = if let Some(ref bc) = barcode_in {
                                     let taken: Option<String> = tx
                                         .query_row(
-                                            "SELECT id FROM products WHERE barcode = ?1 AND is_active = 1 AND id != ?2 LIMIT 1",
+                                            "SELECT id FROM products
+                                             WHERE is_active = 1 AND barcode IS NOT NULL AND barcode != '' AND barcode = ?1 AND id != ?2
+                                             LIMIT 1",
                                             params![bc, pid],
                                             |r| r.get(0),
                                         )
@@ -2173,22 +2267,24 @@ pub fn commit_import(
 
                     let lookup = if !pid_hint.is_empty() {
                         tx.query_row(
-                            "SELECT id, sku, name, base_unit, stock_qty, buy_price_avg FROM products WHERE id = ?1 LIMIT 1",
+                            "SELECT id, sku, name, base_unit, stock_qty, buy_price_avg, is_bundle FROM products WHERE id = ?1 LIMIT 1",
                             params![pid_hint],
-                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?)),
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?)),
                         )
                         .optional()?
                     } else {
                         let search_key = if !key_hint.is_empty() { key_hint } else { sku_hint };
                         tx.query_row(
-                            "SELECT id, sku, name, base_unit, stock_qty, buy_price_avg FROM products WHERE (UPPER(sku) = UPPER(?1) OR barcode = ?1) AND is_active = 1 LIMIT 1",
+                            "SELECT id, sku, name, base_unit, stock_qty, buy_price_avg, is_bundle FROM products
+                             WHERE is_active = 1 AND (UPPER(sku) = UPPER(?1) OR (barcode IS NOT NULL AND barcode != '' AND barcode = ?1))
+                             LIMIT 1",
                             params![search_key],
-                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?)),
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?)),
                         )
                         .optional()?
                     };
 
-                    let Some((pid, sku, pname, base_unit, sys_qty, unit_cost)) = lookup else {
+                    let Some((pid, sku, pname, base_unit, sys_qty, unit_cost, is_bundle)) = lookup else {
                         failed += 1;
                         errors.push(ImportRowError {
                             row: row_no,
@@ -2197,6 +2293,15 @@ pub fn commit_import(
                         });
                         continue;
                     };
+                    if is_bundle != 0 {
+                        failed += 1;
+                        errors.push(ImportRowError {
+                            row: row_no,
+                            column: "SKU / Barcode".to_string(),
+                            message: format!("Produk paket '{pname}' tidak dapat diopname langsung."),
+                        });
+                        continue;
+                    }
 
                     let diff_qty = round_qty(counted_qty - sys_qty);
                     let diff_val = (diff_qty * unit_cost as f64).round() as i64;
@@ -2310,14 +2415,6 @@ fn date_range(filter: &ReportFilter) -> (String, String) {
     (from, to)
 }
 
-fn date_end_iso(ymd: &str) -> String {
-    format!("{ymd}T23:59:59Z")
-}
-
-fn date_start_iso(ymd: &str) -> String {
-    format!("{ymd}T00:00:00Z")
-}
-
 fn write_sum_row(
     ws: &mut Worksheet,
     styles: &ExcelStyles,
@@ -2357,8 +2454,8 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
     let mut wb = Workbook::new();
     let styles = ExcelStyles::new();
     let (from_ymd, to_ymd) = date_range(filter);
-    let from_iso = date_start_iso(&from_ymd);
-    let to_iso = date_end_iso(&to_ymd);
+    let from_iso = from_ymd.clone();
+    let to_iso_excl = date_range_upper_exclusive(&to_ymd);
 
     match kind {
         ExportKind::Products => {
@@ -2437,16 +2534,11 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     let qf = if alt { &styles.qty_alt } else { &styles.qty };
                     let stock_val = (stock * hpp_avg as f64).round() as i64;
 
-                    ws.write_string_with_format(row, 0, &sku, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 1, &bc, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 2, &name, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 3, &cat, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 4, &unit, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 0, &sku, tf)?;
+                    write_safe_str(ws, row, 1, &bc, tf)?;
+                    write_safe_str(ws, row, 2, &name, tf)?;
+                    write_safe_str(ws, row, 3, &cat, tf)?;
+                    write_safe_str(ws, row, 4, &unit, tf)?;
                     ws.write_number_with_format(row, 5, hpp_avg as f64, mf)
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 6, hpp_last as f64, mf)
@@ -2459,10 +2551,8 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 10, stock_val as f64, mf)
                         .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 11, &rack, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 12, &exp, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 11, &rack, tf)?;
+                    write_safe_str(ws, row, 12, &exp, tf)?;
                     ws.write_string_with_format(
                         row,
                         13,
@@ -2502,13 +2592,13 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
             db.with_conn(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT invoice_no, created_at, user_name, customer_name, status,
-                            subtotal, item_discount_total, cart_discount_amount, tax_amount,
-                            grand_total, hpp_total, paid_total, debt_amount, returned_amount
+                            subtotal, item_discount_total, cart_discount_amount + points_discount_amount,
+                            tax_amount, grand_total, hpp_total, paid_total, debt_amount, returned_amount
                      FROM sales
-                     WHERE created_at >= ?1 AND created_at <= ?2 AND status != 'HOLD'
+                     WHERE created_at >= ?1 AND created_at < ?2 AND status != 'HOLD'
                      ORDER BY created_at DESC",
                 )?;
-                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                let iter = stmt.query_map(params![from_iso, to_iso_excl], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2556,16 +2646,11 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     } else {
                         &styles.money
                     };
-                    ws.write_string_with_format(row, 0, &inv, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 1, &dt, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 2, &cashier, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 3, &cust, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 4, &status, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 0, &inv, tf)?;
+                    write_safe_str(ws, row, 1, &dt, tf)?;
+                    write_safe_str(ws, row, 2, &cashier, tf)?;
+                    write_safe_str(ws, row, 3, &cust, tf)?;
+                    write_safe_str(ws, row, 4, &status, tf)?;
                     ws.write_number_with_format(row, 5, sub as f64, mf)
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 6, idisc as f64, mf)
@@ -2626,12 +2711,12 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     "SELECT s.invoice_no, s.created_at, s.customer_name, si.product_sku,
                             si.product_name, si.unit_name, si.qty, si.unit_price,
                             si.discount_amount, si.line_total, si.unit_cost_snapshot, si.base_qty
-                     FROM sale_items si
-                     INNER JOIN sales s ON s.id = si.sale_id
-                     WHERE s.created_at >= ?1 AND s.created_at <= ?2 AND s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+                     FROM sales s
+                     INNER JOIN sale_items si ON si.sale_id = s.id
+                     WHERE s.created_at >= ?1 AND s.created_at < ?2 AND s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
                      ORDER BY s.created_at DESC, si.product_name ASC",
                 )?;
-                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                let iter = stmt.query_map(params![from_iso, to_iso_excl], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2656,12 +2741,12 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     let tf = if alt { &styles.text_alt } else { &styles.text };
                     let mf = if alt { &styles.money_alt } else { &styles.money };
                     let qf = if alt { &styles.qty_alt } else { &styles.qty };
-                    ws.write_string_with_format(row, 0, &inv, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 1, &dt, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 2, &cust, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 3, &sku, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 4, &pname, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 5, &unit, tf).map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 0, &inv, tf)?;
+                    write_safe_str(ws, row, 1, &dt, tf)?;
+                    write_safe_str(ws, row, 2, &cust, tf)?;
+                    write_safe_str(ws, row, 3, &sku, tf)?;
+                    write_safe_str(ws, row, 4, &pname, tf)?;
+                    write_safe_str(ws, row, 5, &unit, tf)?;
                     ws.write_number_with_format(row, 6, qty, qf).map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 7, price as f64, mf).map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 8, disc as f64, mf).map_err(map_xlsx_err)?;
@@ -2703,10 +2788,10 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                             payment_method, subtotal, discount_amount, tax_amount, grand_total,
                             paid_amount, debt_amount, COALESCE(due_date, ''), status
                      FROM purchases
-                     WHERE created_at >= ?1 AND created_at <= ?2
+                     WHERE created_at >= ?1 AND created_at < ?2
                      ORDER BY created_at DESC",
                 )?;
-                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                let iter = stmt.query_map(params![from_iso, to_iso_excl], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2749,18 +2834,12 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     } else {
                         &styles.money
                     };
-                    ws.write_string_with_format(row, 0, &pno, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 1, &dt, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 2, &sup, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 3, &iref, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 4, &hpp_m, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 5, &pm, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 0, &pno, tf)?;
+                    write_safe_str(ws, row, 1, &dt, tf)?;
+                    write_safe_str(ws, row, 2, &sup, tf)?;
+                    write_safe_str(ws, row, 3, &iref, tf)?;
+                    write_safe_str(ws, row, 4, &hpp_m, tf)?;
+                    write_safe_str(ws, row, 5, &pm, tf)?;
                     ws.write_number_with_format(row, 6, sub as f64, mf)
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 7, disc as f64, mf)
@@ -2773,10 +2852,8 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 11, debt as f64, mf)
                         .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 12, &due, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 13, &status, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 12, &due, tf)?;
+                    write_safe_str(ws, row, 13, &status, tf)?;
                     row += 1;
                 }
                 Ok(())
@@ -2810,10 +2887,10 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                             COALESCE(m.reference_no, ''), m.notes, m.user_name
                      FROM stock_movements m
                      INNER JOIN products p ON p.id = m.product_id
-                     WHERE m.created_at >= ?1 AND m.created_at <= ?2
-                     ORDER BY m.id DESC",
+                     WHERE m.created_at >= ?1 AND m.created_at < ?2
+                     ORDER BY m.created_at DESC, m.id DESC",
                 )?;
-                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                let iter = stmt.query_map(params![from_iso, to_iso_excl], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -2840,16 +2917,11 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                         &styles.money
                     };
                     let qf = if alt { &styles.qty_alt } else { &styles.qty };
-                    ws.write_string_with_format(row, 0, &dt, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 1, &sku, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 2, &pname, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 3, &unit, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 4, &mtype, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 0, &dt, tf)?;
+                    write_safe_str(ws, row, 1, &sku, tf)?;
+                    write_safe_str(ws, row, 2, &pname, tf)?;
+                    write_safe_str(ws, row, 3, &unit, tf)?;
+                    write_safe_str(ws, row, 4, &mtype, tf)?;
                     ws.write_number_with_format(row, 5, qb, qf)
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 6, qd, qf)
@@ -2858,12 +2930,9 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 8, cost as f64, mf)
                         .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 9, &rno, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 10, &notes, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 11, &uname, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 9, &rno, tf)?;
+                    write_safe_str(ws, row, 10, &notes, tf)?;
+                    write_safe_str(ws, row, 11, &uname, tf)?;
                     row += 1;
                 }
                 Ok(())
@@ -2914,18 +2983,10 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     } else {
                         &styles.money
                     };
-                    ws_rec
-                        .write_string_with_format(row, 0, &cust, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws_rec
-                        .write_string_with_format(row, 1, &inv, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws_rec
-                        .write_string_with_format(row, 2, &dt, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws_rec
-                        .write_string_with_format(row, 3, &due, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws_rec, row, 0, &cust, tf)?;
+                    write_safe_str(ws_rec, row, 1, &inv, tf)?;
+                    write_safe_str(ws_rec, row, 2, &dt, tf)?;
+                    write_safe_str(ws_rec, row, 3, &due, tf)?;
                     ws_rec
                         .write_number_with_format(row, 4, grand as f64, mf)
                         .map_err(map_xlsx_err)?;
@@ -2992,18 +3053,10 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     } else {
                         &styles.money
                     };
-                    ws_pay
-                        .write_string_with_format(prow, 0, &sup, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws_pay
-                        .write_string_with_format(prow, 1, &pno, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws_pay
-                        .write_string_with_format(prow, 2, &dt, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws_pay
-                        .write_string_with_format(prow, 3, &due, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws_pay, prow, 0, &sup, tf)?;
+                    write_safe_str(ws_pay, prow, 1, &pno, tf)?;
+                    write_safe_str(ws_pay, prow, 2, &dt, tf)?;
+                    write_safe_str(ws_pay, prow, 3, &due, tf)?;
                     ws_pay
                         .write_number_with_format(prow, 4, grand as f64, mf)
                         .map_err(map_xlsx_err)?;
@@ -3057,15 +3110,15 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     .query_row(
                         "SELECT COALESCE(SUM(subtotal),0),
                                 COALESCE(SUM(item_discount_total),0),
-                                COALESCE(SUM(cart_discount_amount),0),
+                                COALESCE(SUM(cart_discount_amount + points_discount_amount),0),
                                 COALESCE(SUM(returned_amount),0),
                                 COALESCE(SUM(tax_amount),0),
                                 COALESCE(SUM(hpp_total),0),
                                 COUNT(*)
                          FROM sales
-                         WHERE created_at >= ?1 AND created_at <= ?2
+                         WHERE created_at >= ?1 AND created_at < ?2
                            AND status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')",
-                        params![from_iso, to_iso],
+                        params![from_iso, to_iso_excl],
                         |r| {
                             Ok((
                                 r.get(0)?,
@@ -3078,17 +3131,25 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                             ))
                         },
                     )?;
-                let inc: i64 = conn.query_row(
-                    "SELECT COALESCE(SUM(amount),0) FROM cash_entries
-                         WHERE entry_type = 'INCOME' AND entry_date >= ?1 AND entry_date <= ?2",
-                    params![from_ymd, to_ymd],
+                let ret_hpp: i64 = conn.query_row(
+                    "SELECT CAST(COALESCE(ROUND(SUM(sri.base_qty * sri.unit_cost_snapshot)), 0) AS INTEGER)
+                     FROM sale_return_items sri
+                     JOIN sale_returns sr ON sr.id = sri.return_id
+                     JOIN sales s ON s.id = sr.sale_id
+                     WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+                       AND sr.created_at >= ?1 AND sr.created_at < ?2",
+                    params![from_iso, to_iso_excl],
                     |r| r.get(0),
                 )?;
-                let exp: i64 = conn.query_row(
-                    "SELECT COALESCE(SUM(amount),0) FROM cash_entries
-                         WHERE entry_type = 'EXPENSE' AND entry_date >= ?1 AND entry_date <= ?2",
+                let effective_hpp = (h - ret_hpp).max(0);
+                let (inc, exp): (i64, i64) = conn.query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN entry_type = 'INCOME' THEN amount ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN entry_type = 'EXPENSE' THEN amount ELSE 0 END), 0)
+                     FROM cash_entries
+                     WHERE entry_date >= ?1 AND entry_date <= ?2",
                     params![from_ymd, to_ymd],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 let mut stmt = conn.prepare(
                     "SELECT category, SUM(amount) FROM cash_entries
@@ -3102,10 +3163,10 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                 for c in iter {
                     cats.push(c?);
                 }
-                Ok((sname, gs, id, cd, ret, tx, h, cnt, inc, exp, cats))
+                Ok((sname, gs, id, cd, ret, tx, effective_hpp, cnt, inc, exp, cats))
             })?;
 
-            let net_sales = gross_sales - item_disc - cart_disc - returns;
+            let net_sales = (gross_sales - item_disc - cart_disc - returns).max(0);
             let gross_profit = net_sales - hpp;
             let net_profit = gross_profit + other_inc - op_exp;
             let gross_margin = if net_sales > 0 {
@@ -3119,13 +3180,13 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                 0.0
             };
 
-            ws.write_string_with_format(
+            write_safe_str(
+                ws,
                 0,
                 0,
-                format!("Laporan Laba Rugi — {store_name}"),
+                &format!("Laporan Laba Rugi - {store_name}"),
                 &styles.title,
-            )
-            .map_err(map_xlsx_err)?;
+            )?;
             ws.write_string_with_format(
                 1,
                 0,
@@ -3226,7 +3287,8 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                 r += 1;
             } else {
                 for (cat, amt) in exp_cats {
-                    write_line(ws, r, &format!("  {cat}"), -amt, "", false)?;
+                    let safe_cat = sanitize_spreadsheet_cell(&cat);
+                    write_line(ws, r, &format!("  {safe_cat}"), -amt, "", false)?;
                     r += 1;
                 }
             }
@@ -3293,10 +3355,10 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                             total_non_cash_sales, total_debt_sales, total_returns_amount,
                             total_cash_in, total_cash_out, notes
                      FROM cashier_shifts
-                     WHERE opened_at >= ?1 AND opened_at <= ?2
+                     WHERE opened_at >= ?1 AND opened_at < ?2
                      ORDER BY opened_at DESC",
                 )?;
-                let iter = stmt.query_map(params![from_iso, to_iso], |r| {
+                let iter = stmt.query_map(params![from_iso, to_iso_excl], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -3328,14 +3390,10 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                         &styles.money
                     };
                     let qf = if alt { &styles.qty_alt } else { &styles.qty };
-                    ws.write_string_with_format(row, 0, &oa, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 1, &ca, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 2, &un, tf)
-                        .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 3, &st, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 0, &oa, tf)?;
+                    write_safe_str(ws, row, 1, &ca, tf)?;
+                    write_safe_str(ws, row, 2, &un, tf)?;
+                    write_safe_str(ws, row, 3, &st, tf)?;
                     ws.write_number_with_format(row, 4, oc as f64, mf)
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 5, ec as f64, mf)
@@ -3358,8 +3416,7 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                         .map_err(map_xlsx_err)?;
                     ws.write_number_with_format(row, 14, co as f64, mf)
                         .map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 15, &notes, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 15, &notes, tf)?;
                     row += 1;
                 }
                 Ok(())
@@ -3414,13 +3471,13 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
                     let alt = (row - 1) % 2 == 1;
                     let tf = if alt { &styles.text_alt } else { &styles.text };
                     let mf = if alt { &styles.money_alt } else { &styles.money };
-                    ws.write_string_with_format(row, 0, &dt, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 1, label, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 2, &cat, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 3, &pm, tf).map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 0, &dt, tf)?;
+                    write_safe_str(ws, row, 1, label, tf)?;
+                    write_safe_str(ws, row, 2, &cat, tf)?;
+                    write_safe_str(ws, row, 3, &pm, tf)?;
                     ws.write_number_with_format(row, 4, amt as f64, mf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 5, &desc, tf).map_err(map_xlsx_err)?;
-                    ws.write_string_with_format(row, 6, &un, tf).map_err(map_xlsx_err)?;
+                    write_safe_str(ws, row, 5, &desc, tf)?;
+                    write_safe_str(ws, row, 6, &un, tf)?;
                     row += 1;
                 }
                 Ok(())
@@ -3481,16 +3538,16 @@ pub fn export_reorder_po_excel(
     {
         let ws = wb.add_worksheet();
         ws.set_name("Ringkasan PO").map_err(map_xlsx_err)?;
-        ws.write_string_with_format(
+        write_safe_str(
+            ws,
             0,
             0,
-            format!(
-                "Draft Purchase Order (Saran Restock) — {}",
+            &format!(
+                "Draft Purchase Order (Saran Restock) - {}",
                 store.name.trim()
             ),
             &styles.title,
-        )
-        .map_err(map_xlsx_err)?;
+        )?;
         ws.write_string_with_format(
             1,
             0,
@@ -3550,16 +3607,13 @@ pub fn export_reorder_po_excel(
                 let qf = if alt { &styles.qty_alt } else { &styles.qty };
                 ws.write_number_with_format(r, 0, (i + 1) as f64, &styles.text_center)
                     .map_err(map_xlsx_err)?;
-                ws.write_string_with_format(r, 1, &g.supplier_name, tf)
-                    .map_err(map_xlsx_err)?;
-                ws.write_string_with_format(r, 2, &g.supplier_phone, tf)
-                    .map_err(map_xlsx_err)?;
+                write_safe_str(ws, r, 1, &g.supplier_name, tf)?;
+                write_safe_str(ws, r, 2, &g.supplier_phone, tf)?;
                 ws.write_number_with_format(r, 3, g.total_items as f64, qf)
                     .map_err(map_xlsx_err)?;
                 ws.write_number_with_format(r, 4, g.total_estimated_cost as f64, mf)
                     .map_err(map_xlsx_err)?;
-                ws.write_string_with_format(r, 5, sname, tf)
-                    .map_err(map_xlsx_err)?;
+                write_safe_str(ws, r, 5, sname, tf)?;
             }
             let total_row = (4 + groups.len()) as u32;
             ws.set_row_height(total_row, 24).map_err(map_xlsx_err)?;
@@ -3590,13 +3644,13 @@ pub fn export_reorder_po_excel(
             for (g, sname) in groups.iter().zip(sheet_names.iter()) {
                 let sws = wb.add_worksheet();
                 sws.set_name(sname).map_err(map_xlsx_err)?;
-                sws.write_string_with_format(
+                write_safe_str(
+                    sws,
                     0,
                     0,
-                    format!("DRAFT PURCHASE ORDER — {}", g.supplier_name),
+                    &format!("DRAFT PURCHASE ORDER - {}", g.supplier_name),
                     &styles.title,
-                )
-                .map_err(map_xlsx_err)?;
+                )?;
                 sws.write_string_with_format(
                     1,
                     0,
@@ -3653,12 +3707,9 @@ pub fn export_reorder_po_excel(
                     let qf = if alt { &styles.qty_alt } else { &styles.qty };
                     sws.write_number_with_format(r, 0, (idx + 1) as f64, &styles.text_center)
                         .map_err(map_xlsx_err)?;
-                    sws.write_string_with_format(r, 1, &item.sku, tf)
-                        .map_err(map_xlsx_err)?;
-                    sws.write_string_with_format(r, 2, &item.name, tf)
-                        .map_err(map_xlsx_err)?;
-                    sws.write_string_with_format(r, 3, &item.base_unit, tf)
-                        .map_err(map_xlsx_err)?;
+                    write_safe_str(sws, r, 1, &item.sku, tf)?;
+                    write_safe_str(sws, r, 2, &item.name, tf)?;
+                    write_safe_str(sws, r, 3, &item.base_unit, tf)?;
                     sws.write_number_with_format(r, 4, item.stock_qty, qf)
                         .map_err(map_xlsx_err)?;
                     sws.write_number_with_format(r, 5, item.min_stock, qf)
@@ -4073,5 +4124,46 @@ BRS-1;;Duplikat Dalam File;Sembako;Zak;60000;70000;2;1;;;;\n";
         assert!(names[2].chars().count() <= 31);
         assert_ne!(names[1], names[2]);
         assert!(names[2].ends_with("(2)"));
+    }
+
+    #[test]
+    fn export_neutralizes_csv_excel_formula_injection() {
+        assert_eq!(
+            sanitize_spreadsheet_cell("=CMD|' /C calc'!A0"),
+            "'=CMD|' /C calc'!A0"
+        );
+        assert_eq!(sanitize_spreadsheet_cell("+1+1"), "'+1+1");
+        assert_eq!(sanitize_spreadsheet_cell("-2+3"), "'-2+3");
+        assert_eq!(sanitize_spreadsheet_cell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(sanitize_spreadsheet_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(
+            sanitize_spreadsheet_cell(" =HYPERLINK(\"x\")"),
+            "' =HYPERLINK(\"x\")"
+        );
+        assert_eq!(sanitize_spreadsheet_cell("-"), "-");
+        assert_eq!(sanitize_spreadsheet_cell("Beras Pandan"), "Beras Pandan");
+
+        let db = setup_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO products (id, sku, name, base_unit, sell_price, stock_qty, rack_location)
+                 VALUES ('p-inj', '=SKU1', '=HYPERLINK(\"http://evil\",\"Klik\")', 'Pcs', 5000, 1, '+A1')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("insert evil product");
+
+        let bytes =
+            export_excel(&db, ExportKind::Products, &ReportFilter::default()).expect("export");
+        let mut wb = open_workbook_auto_from_rs(Cursor::new(&bytes)).expect("open xlsx");
+        let range = wb.worksheet_range("Katalog Produk").expect("range");
+        let row1 = range.rows().nth(1).expect("row 1");
+        assert_eq!(data_to_string(&row1[0]), "'=SKU1");
+        assert_eq!(
+            data_to_string(&row1[2]),
+            "'=HYPERLINK(\"http://evil\",\"Klik\")"
+        );
+        assert_eq!(data_to_string(&row1[11]), "'+A1");
     }
 }

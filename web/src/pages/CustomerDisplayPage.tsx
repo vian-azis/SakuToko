@@ -366,15 +366,15 @@ export default function CustomerDisplayPage() {
                   )}
                 </div>
 
-                <div className="rounded-3xl bg-gradient-to-br from-[#0f766e] to-[#042f2e] text-white p-6 shadow-[var(--shadow-md)]">
-                  <div className="text-xs font-bold uppercase tracking-widest text-teal-200">
+                <div className="rounded-3xl bg-[var(--brand)] text-[var(--brand-ink)] p-6 shadow-[var(--shadow-md)]">
+                  <div className="text-xs font-bold uppercase tracking-widest opacity-80">
                     Total Belanja
                   </div>
                   <div className="mt-2 text-3xl sm:text-5xl font-extrabold tracking-tight tabular-nums leading-none break-words">
                     {formatRupiah(snapshot.grand_total)}
                   </div>
                   {snapshot.cashier_name && (
-                    <div className="mt-4 pt-3 border-t border-white/15 text-xs text-teal-100/85">
+                    <div className="mt-4 pt-3 border-t border-current/20 text-xs opacity-90">
                       Dilayani oleh: <strong>{snapshot.cashier_name}</strong>
                     </div>
                   )}

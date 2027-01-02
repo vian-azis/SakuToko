@@ -1111,3 +1111,1004 @@ async fn mobile_staff_pin_hold_broadcast_remote_print_and_analytics() {
 
     let _ = mgr.stop().await;
 }
+
+#[tokio::test]
+async fn mobile_pairing_session_restart_replay_checkout_and_revocation() {
+    let dir = std::env::temp_dir().join(format!("sakutoko-restart-test-{}", uuid::Uuid::new_v4()));
+    let db1 = Database::open_at_dir(&dir).expect("buka DB 1");
+    let mgr1 = WifiServerManager::new(db1, None, "127.0.0.1", 0).expect("mgr 1");
+    let st1 = mgr1.start_with_host("127.0.0.1", 0).await.expect("start 1");
+    let base1 = format!("http://127.0.0.1:{}", st1.port);
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client");
+
+    // 1. Onboarding Owner + buat Manager & Cashier + Produk + Pelanggan + Opname DRAFT
+    let ob: Value = client
+        .post(format!("{base1}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko Sesi Handal",
+            "owner_name": "Pak Hendra",
+            "owner_username": "owner",
+            "owner_password": "Password123!",
+            "owner_pin": "112233",
+            "seed_demo": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token = ob["token"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        client
+            .post(format!("{base1}/api/users"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "username": "manajer1",
+                "full_name": "Rina Manajer",
+                "role": "MANAGER",
+                "password": "Password123!",
+                "pin": "778899"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        client
+            .post(format!("{base1}/api/users"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "username": "kasir1",
+                "full_name": "Dedi Kasir",
+                "role": "CASHIER",
+                "password": "Password123!",
+                "pin": "654321"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let manager_login: Value = client
+        .post(format!("{base1}/api/auth/login"))
+        .json(&json!({ "username": "manajer1", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manager_token = manager_login["token"].as_str().unwrap().to_string();
+
+    // Manager tidak boleh menerbitkan perangkat dengan role OWNER
+    let mgr_escalate = client
+        .post(format!("{base1}/api/wifi/pairing-code"))
+        .bearer_auth(&manager_token)
+        .json(&json!({
+            "role": "OWNER",
+            "permissions": ["mobile_pos"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mgr_escalate.status(), StatusCode::FORBIDDEN);
+
+    let prod: Value = client
+        .post(format!("{base1}/api/products"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "sku": "MOB-001",
+            "barcode": "8999000111222",
+            "name": "Gula Pasir 1kg",
+            "base_unit": "Kg",
+            "buy_price_avg": 12000,
+            "buy_price_last": 12500,
+            "sell_price": 17500,
+            "stock_qty": 30.0,
+            "min_stock": 5.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prod_id = prod["id"].as_str().unwrap().to_string();
+
+    let opname: Value = client
+        .post(format!("{base1}/api/opname"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "title": "Opname Harian" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let opname_id = opname["opname"]["id"].as_str().unwrap().to_string();
+
+    // 2. Buat 2 kode pairing: satu langsung ditukar, satu lagi diuji lintas restart (verifikasi HMAC persisten!)
+    let pair_code_resp: Value = client
+        .post(format!("{base1}/api/wifi/pairing-code"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "role": "CASHIER",
+            "permissions": ["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+            "ttl_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code1 = pair_code_resp["pairing_code"].as_str().unwrap().to_string();
+
+    let pair_code_before_restart: Value = client
+        .post(format!("{base1}/api/wifi/pairing-code"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "role": "CASHIER",
+            "permissions": ["scanner_only", "mobile_pos"],
+            "ttl_secs": 300
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code_across_restart = pair_code_before_restart["pairing_code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Exchange pairing + uji idempotent double-submit (iOS Safari reload) vs device berbeda (401)
+    let safari_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15";
+    let pair_res = client
+        .post(format!("{base1}/api/wifi/pair"))
+        .header(header::USER_AGENT, safari_ua)
+        .json(&json!({ "pairing_code": code1, "device_name": "iPhone Kasir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_res.status(), StatusCode::OK);
+    let pair_json: Value = pair_res.json().await.unwrap();
+    let device_token = pair_json["token"].as_str().unwrap().to_string();
+    let device_id = pair_json["device"]["id"].as_str().unwrap().to_string();
+    assert!(device_token.starts_with("tlk_"));
+    assert_eq!(pair_json["store_name"], "Toko Sesi Handal");
+    assert!(pair_json["server_time"].as_str().is_some());
+
+    // Double-submit identik (same IP + UA + device_name dalam 15 detik) mengembalikan token yg sama
+    let replay_res = client
+        .post(format!("{base1}/api/wifi/pair"))
+        .header(header::USER_AGENT, safari_ua)
+        .json(&json!({ "pairing_code": code1, "device_name": "iPhone Kasir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_res.status(), StatusCode::OK);
+    let replay_json: Value = replay_res.json().await.unwrap();
+    assert_eq!(replay_json["token"].as_str().unwrap(), device_token);
+    assert_eq!(replay_json["device"]["id"].as_str().unwrap(), device_id);
+    assert_eq!(replay_json["replayed"], true);
+
+    // Perangkat lain (User-Agent berbeda) tetap DITOLAK 401!
+    let other_ua_reuse = client
+        .post(format!("{base1}/api/wifi/pair"))
+        .header(header::USER_AGENT, "OtherBrowser/1.0")
+        .json(&json!({ "pairing_code": code1, "device_name": "iPhone Kasir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ua_reuse.status(), StatusCode::UNAUTHORIZED);
+
+    // Pastikan tidak ada duplikasi baris perangkat di SQLite
+    let dev_list: Value = client
+        .get(format!("{base1}/api/wifi/devices"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dev_list.as_array().unwrap().len(), 1);
+
+    // 4. Verifikasi SEMUA endpoint Mobile Companion berjalan mulus dengan RAW deviceToken (tanpa PIN!)
+    let me_resp = client
+        .get(format!("{base1}/api/wifi/me"))
+        .bearer_auth(&device_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_resp.status(), StatusCode::OK);
+    assert_eq!(
+        me_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let me_json: Value = me_resp.json().await.unwrap();
+    assert_eq!(me_json["ok"], true);
+    assert_eq!(me_json["device"]["id"], device_id);
+    assert!(me_json["staff_user"].is_null());
+    assert_eq!(me_json["store_name"], "Toko Sesi Handal");
+    assert!(me_json["server_time"].as_str().is_some());
+
+    // Desktop token tidak boleh dianggap sesi HP pada /api/wifi/me
+    assert_eq!(
+        client
+            .get(format!("{base1}/api/wifi/me"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    for ep in [
+        "/api/store",
+        "/api/store/loyalty",
+        "/api/customers",
+        "/api/products",
+        &format!("/api/products/{prod_id}"),
+        "/api/products/barcode/8999000111222",
+        "/api/sales",
+        "/api/sales/held",
+        "/api/opname",
+    ] {
+        let r = client
+            .get(format!("{base1}{ep}"))
+            .bearer_auth(&device_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "endpoint {ep} gagal untuk raw mobile_pos deviceToken"
+        );
+    }
+
+    // Produk harus menyembunyikan HPP untuk perangkat HP
+    let mobile_prods: Value = client
+        .get(format!("{base1}/api/products"))
+        .bearer_auth(&device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mobile_prods["items"][0]["buy_price_avg"], 0);
+    assert_eq!(mobile_prods["items"][0]["buy_price_last"], 0);
+
+    // Hold sale & Checkout langsung pakai RAW deviceToken (tanpa PIN staf, wajib bebas FK error!)
+    let hold_raw = client
+        .post(format!("{base1}/api/sales/hold"))
+        .bearer_auth(&device_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 1.0 }],
+            "notes": "Antrean rak 2"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hold_raw.status(), StatusCode::OK);
+    let hold_raw_json: Value = hold_raw.json().await.unwrap();
+    let hold_id = hold_raw_json["sale"]["id"].as_str().unwrap().to_string();
+    assert_eq!(hold_raw_json["sale"]["user_name"], "iPhone Kasir");
+    assert_eq!(hold_raw_json["sale"]["hpp_total"], 0);
+    assert_eq!(hold_raw_json["items"][0]["unit_cost_snapshot"], 0);
+
+    assert_eq!(
+        client
+            .delete(format!("{base1}/api/sales/held/{hold_id}"))
+            .bearer_auth(&device_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let checkout_raw = client
+        .post(format!("{base1}/api/sales/checkout"))
+        .bearer_auth(&device_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 2.0 }],
+            "payments": [{ "method": "CASH", "amount": 40000 }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checkout_raw.status(), StatusCode::OK);
+    let checkout_raw_json: Value = checkout_raw.json().await.unwrap();
+    let raw_sale_id = checkout_raw_json["sale"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(checkout_raw_json["sale"]["user_name"], "iPhone Kasir");
+    assert_eq!(checkout_raw_json["sale"]["grand_total"], 35000);
+    assert_eq!(checkout_raw_json["sale"]["hpp_total"], 0);
+    assert_eq!(checkout_raw_json["items"][0]["unit_cost_snapshot"], 0);
+
+    // WA receipt, remote print, scan, opname count dengan raw deviceToken
+    assert_eq!(
+        client
+            .get(format!(
+                "{base1}/api/printer/whatsapp-receipt/{raw_sale_id}"
+            ))
+            .bearer_auth(&device_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base1}/api/printer/remote-print/{raw_sale_id}"))
+            .bearer_auth(&device_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base1}/api/wifi/scan"))
+            .bearer_auth(&device_token)
+            .json(&json!({ "barcode": "8999000111222", "mode": "pos" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let opname_count: Value = client
+        .post(format!("{base1}/api/opname/{opname_id}/count"))
+        .bearer_auth(&device_token)
+        .json(&json!({ "product_id": prod_id, "counted_qty": 27.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // HPP pada hasil opname wajib disembunyikan untuk perangkat HP!
+    assert_eq!(opname_count["opname"]["total_diff_value"], 0);
+    assert_eq!(opname_count["items"][0]["unit_cost"], 0);
+    assert_eq!(opname_count["items"][0]["diff_value"], 0);
+
+    // 5. Login PIN staf di HP -> /api/wifi/me mengembalikan staff_user
+    let staff_pin: Value = client
+        .post(format!("{base1}/api/wifi/staff-pin"))
+        .bearer_auth(&device_token)
+        .json(&json!({ "pin": "654321" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let staff_token = staff_pin["token"].as_str().unwrap().to_string();
+    assert!(staff_token.starts_with("mbs_"));
+
+    let me_staff: Value = client
+        .get(format!("{base1}/api/wifi/me"))
+        .bearer_auth(&staff_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_staff["ok"], true);
+    assert_eq!(me_staff["device"]["id"], device_id);
+    assert_eq!(me_staff["staff_user"]["username"], "kasir1");
+    assert!(me_staff["server_time"].as_str().is_some());
+
+    // 6. SIMULASI RESTART SERVER: hentikan mgr1, buka ulang DB di mgr2 (semua sesi in-memory hilang)
+    let _ = mgr1.stop().await;
+    drop(mgr1);
+
+    let db2 = Database::open_at_dir(&dir).expect("buka DB 2 setelah restart");
+    let mgr2 = WifiServerManager::new(db2, None, "127.0.0.1", 0).expect("mgr 2");
+    let st2 = mgr2.start_with_host("127.0.0.1", 0).await.expect("start 2");
+    let base2 = format!("http://127.0.0.1:{}", st2.port);
+    let ws_base2 = format!("ws://127.0.0.1:{}", st2.port);
+
+    // Sesi staff PIN di memori (mbs_...) otomatis kedaluwarsa -> 401
+    assert_eq!(
+        client
+            .get(format!("{base2}/api/wifi/me"))
+            .bearer_auth(&staff_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Sementara deviceToken permanen di SQLite (tlk_...) TETAP VALID tanpa perlu scan ulang!
+    let me_after_restart: Value = client
+        .get(format!("{base2}/api/wifi/me"))
+        .bearer_auth(&device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_after_restart["ok"], true);
+    assert_eq!(me_after_restart["device"]["id"], device_id);
+    assert!(me_after_restart["staff_user"].is_null());
+
+    // Checkout langsung setelah restart juga tetap sukses
+    assert_eq!(
+        client
+            .post(format!("{base2}/api/sales/checkout"))
+            .bearer_auth(&device_token)
+            .json(&json!({
+                "items": [{ "product_id": prod_id, "qty": 1.0 }],
+                "payments": [{ "method": "CASH", "amount": 17500 }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Kode pairing yang dibuat SEBELUM restart tetap bisa ditukar SETELAH restart (HMAC secret persisten di SQLite!)
+    let pair_after_restart = client
+        .post(format!("{base2}/api/wifi/pair"))
+        .json(&json!({
+            "pairing_code": code_across_restart,
+            "device_name": "HP Cadangan"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_after_restart.status(), StatusCode::OK);
+
+    // 7. Login ulang Owner di mgr2, buka WS HP, lalu cabut akses perangkat -> WS close 4001 & semua REST 401
+    let owner2: Value = client
+        .post(format!("{base2}/api/auth/login"))
+        .json(&json!({ "username": "owner", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token2 = owner2["token"].as_str().unwrap().to_string();
+
+    let (mut phone_ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base2}/ws?token={device_token}"))
+            .await
+            .expect("phone ws connect after restart");
+    let _ = tokio::time::timeout(Duration::from_secs(2), phone_ws.next()).await; // connected frame
+
+    assert_eq!(
+        client
+            .delete(format!("{base2}/api/wifi/devices/{device_id}"))
+            .bearer_auth(&owner_token2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let mut got_4001 = false;
+    for _ in 0..5 {
+        if let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_secs(2), phone_ws.next()).await
+        {
+            if let WsMsg::Close(Some(frame)) = msg {
+                assert_eq!(u16::from(frame.code), 4001);
+                got_4001 = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(
+        got_4001,
+        "WS perangkat yang dicabut wajib ditutup dengan kode 4001"
+    );
+
+    for (method, ep) in [
+        ("GET", "/api/wifi/me"),
+        ("GET", "/api/products"),
+        ("POST", "/api/wifi/staff-pin"),
+    ] {
+        let req = if method == "GET" {
+            client
+                .get(format!("{base2}{ep}"))
+                .bearer_auth(&device_token)
+        } else {
+            client
+                .post(format!("{base2}{ep}"))
+                .bearer_auth(&device_token)
+                .json(&json!({ "pin": "654321" }))
+        };
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let _ = mgr2.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn security_rbac_hpp_scrub_uploads_traversal_cors_and_deactivation() {
+    let (mgr, base, ws_base, client) = spawn_test_server().await;
+
+    // 1. Setup Owner, Cashier, Product, Sale, Opname
+    let ob: Value = client
+        .post(format!("{base}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko Keamanan",
+            "owner_name": "Pemilik",
+            "owner_username": "owner",
+            "owner_password": "Password123!",
+            "owner_pin": "112233",
+            "seed_demo": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token = ob["token"].as_str().unwrap().to_string();
+
+    let cashier_user: Value = client
+        .post(format!("{base}/api/users"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "username": "kasir_sec",
+            "full_name": "Kasir Uji",
+            "role": "CASHIER",
+            "password": "Password123!",
+            "pin": "556677"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cashier_id = cashier_user["id"].as_str().unwrap().to_string();
+
+    let cashier_login: Value = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({ "username": "kasir_sec", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cashier_token = cashier_login["token"].as_str().unwrap().to_string();
+
+    let prod: Value = client
+        .post(format!("{base}/api/products"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "sku": "SEC-01",
+            "barcode": "8991112223334",
+            "name": "Kopi Bubuk 250g",
+            "base_unit": "Bungkus",
+            "buy_price_avg": 14000,
+            "buy_price_last": 14500,
+            "sell_price": 22000,
+            "stock_qty": 20.0,
+            "min_stock": 5.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prod_id = prod["id"].as_str().unwrap().to_string();
+
+    // Checkout 2 transaksi sebagai kasir (satu untuk return, satu untuk void)
+    let sale1: Value = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&cashier_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 2.0 }],
+            "payments": [{ "method": "CASH", "amount": 50000 }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sale1["sale"]["hpp_total"], 0);
+    assert_eq!(sale1["items"][0]["unit_cost_snapshot"], 0);
+    let sale1_id = sale1["sale"]["id"].as_str().unwrap().to_string();
+    let sale1_item_id = sale1["items"][0]["id"].as_str().unwrap().to_string();
+
+    let sale2: Value = client
+        .post(format!("{base}/api/sales/checkout"))
+        .bearer_auth(&cashier_token)
+        .json(&json!({
+            "items": [{ "product_id": prod_id, "qty": 1.0 }],
+            "payments": [{ "method": "CASH", "amount": 22000 }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sale2_id = sale2["sale"]["id"].as_str().unwrap().to_string();
+
+    // 2. Verifikasi HPP scrubbing untuk KASIR di return, void, stock-movements, opname, dashboard, sales-summary
+    let ret: Value = client
+        .post(format!("{base}/api/sales/returns"))
+        .bearer_auth(&cashier_token)
+        .json(&json!({
+            "sale_id": sale1_id,
+            "items": [{ "sale_item_id": sale1_item_id, "qty": 1.0, "restock": true }],
+            "refund_method": "CASH",
+            "reason": "Batal sebagian",
+            "supervisor_pin": "112233"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ret["items"][0]["unit_cost_snapshot"], 0);
+
+    let voided: Value = client
+        .post(format!("{base}/api/sales/{sale2_id}/void"))
+        .bearer_auth(&cashier_token)
+        .json(&json!({ "reason": "Salah ketik", "supervisor_pin": "112233" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(voided["sale"]["hpp_total"], 0);
+    assert_eq!(voided["items"][0]["unit_cost_snapshot"], 0);
+
+    let mvs_cashier: Value = client
+        .get(format!("{base}/api/stock-movements"))
+        .bearer_auth(&cashier_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mvs_cashier["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["unit_cost"] == 0));
+
+    let mvs_owner: Value = client
+        .get(format!("{base}/api/stock-movements"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mvs_owner["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["unit_cost"].as_i64().unwrap_or(0) > 0));
+
+    let opname: Value = client
+        .post(format!("{base}/api/opname"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "title": "Opname Sec" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let opname_id = opname["opname"]["id"].as_str().unwrap().to_string();
+
+    let op_cashier: Value = client
+        .post(format!("{base}/api/opname/{opname_id}/count"))
+        .bearer_auth(&cashier_token)
+        .json(&json!({ "product_id": prod_id, "counted_qty": 15.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(op_cashier["opname"]["total_diff_value"], 0);
+    assert_eq!(op_cashier["items"][0]["unit_cost"], 0);
+    assert_eq!(op_cashier["items"][0]["diff_value"], 0);
+
+    let sales_sum_cashier: Value = client
+        .get(format!("{base}/api/reports/sales-summary"))
+        .bearer_auth(&cashier_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sales_sum_cashier["gross_profit"], 0);
+    assert!(sales_sum_cashier["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["hpp_total"] == 0));
+
+    let dash_cashier: Value = client
+        .get(format!("{base}/api/reports/dashboard"))
+        .bearer_auth(&cashier_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dash_cashier["gross_profit"], 0);
+    assert_eq!(dash_cashier["net_profit"], 0);
+
+    // 3. RBAC menolak Kasir dari endpoint admin
+    for (method, ep) in [
+        ("GET", "/api/users"),
+        ("GET", "/api/audit"),
+        ("GET", "/api/backups"),
+        ("GET", "/api/reports/profit-loss"),
+        ("GET", "/api/reports/inventory-valuation"),
+        ("GET", "/api/wifi/devices"),
+        ("PUT", "/api/store"),
+        ("POST", "/api/products"),
+    ] {
+        let req = match method {
+            "GET" => client
+                .get(format!("{base}{ep}"))
+                .bearer_auth(&cashier_token),
+            "PUT" => client
+                .put(format!("{base}{ep}"))
+                .bearer_auth(&cashier_token)
+                .json(&json!({ "name": "Hacked" })),
+            _ => client
+                .post(format!("{base}{ep}"))
+                .bearer_auth(&cashier_token)
+                .json(&json!({ "name": "X", "sell_price": 1000 })),
+        };
+        assert_eq!(
+            req.send().await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "Cashier seharusnya ditolak (403) pada {method} {ep}"
+        );
+    }
+
+    // 4. Broadcast WS barcode_scanned oleh Owner wajib tetap men-scrub buy_price untuk penerima WS!
+    let pair_scan: Value = client
+        .post(format!("{base}/api/wifi/pairing-code"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "role": "CASHIER", "permissions": ["scanner_only"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paired_scan: Value = client
+        .post(format!("{base}/api/wifi/pair"))
+        .json(&json!({
+            "pairing_code": pair_scan["pairing_code"].as_str().unwrap(),
+            "device_name": "HP Scanner Saja"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scanner_token = paired_scan["token"].as_str().unwrap().to_string();
+
+    let (mut scanner_ws, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/ws?token={scanner_token}"))
+            .await
+            .expect("scanner ws");
+    let _ = tokio::time::timeout(Duration::from_secs(2), scanner_ws.next()).await; // connected
+
+    // Event sale_created TIDAK BOLEH bocor ke perangkat scanner_only, sementara barcode_scanned boleh (tanpa HPP!)
+    assert_eq!(
+        client
+            .post(format!("{base}/api/sales/checkout"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "items": [{ "product_id": prod_id, "qty": 1.0 }],
+                "payments": [{ "method": "CASH", "amount": 22000 }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/wifi/scan"))
+            .bearer_auth(&owner_token)
+            .json(&json!({ "barcode": "8991112223334", "mode": "pos" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let first_ev = tokio::time::timeout(Duration::from_secs(3), scanner_ws.next())
+        .await
+        .expect("timeout menunggu barcode_scanned")
+        .unwrap()
+        .unwrap();
+    let WsMsg::Text(ev_txt) = first_ev else {
+        panic!("expected text ws frame");
+    };
+    let ev_json: Value = serde_json::from_str(&ev_txt).unwrap();
+    assert_eq!(
+        ev_json["event"], "barcode_scanned",
+        "scanner_only tidak boleh menerima sale_created/stock_updated"
+    );
+    assert_eq!(ev_json["product"]["buy_price_avg"], 0);
+    assert_eq!(ev_json["product"]["buy_price_last"], 0);
+
+    // 5. Upload magic-byte validation (gambar palsu & EXE palsu pada Excel)
+    let fake_img_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"<html><script>alert(1)</script></html>".to_vec())
+            .file_name("fake.png"),
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/media/product"))
+            .bearer_auth(&owner_token)
+            .multipart(fake_img_form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let fake_excel_form = reqwest::multipart::Form::new()
+        .text("kind", "products")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"MZ\x90\x00\x03\x00\x00\x00fake-exe".to_vec())
+                .file_name("evil.xlsx"),
+        );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/excel/preview"))
+            .bearer_auth(&owner_token)
+            .multipart(fake_excel_form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 6. Path traversal & external dest_dir / file_path backup ditolak
+    assert_eq!(
+        client
+            .post(format!("{base}/api/backups"))
+            .bearer_auth(&owner_token)
+            .json(&json!({ "note": "x", "dest_dir": "C:\\Windows\\Temp" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/backups/verify"))
+            .bearer_auth(&owner_token)
+            .json(&json!({ "file_path": "..\\sakutoko.db" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/backups/download/not_a_zip.txt"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 7. CORS header hanya mengizinkan origin lokal/LAN asli (menolak domain palsu 10.evil.com)
+    let cors_ok = client
+        .get(format!("{base}/api/health"))
+        .header(header::ORIGIN, "http://192.168.1.50:8787")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cors_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://192.168.1.50:8787")
+    );
+
+    let cors_spoof = client
+        .get(format!("{base}/api/health"))
+        .header(header::ORIGIN, "http://10.evil.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(cors_spoof
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // 8. Menonaktifkan akun Kasir langsung memutus sesi desktopnya
+    assert_eq!(
+        client
+            .put(format!("{base}/api/users/{cashier_id}"))
+            .bearer_auth(&owner_token)
+            .json(&json!({ "is_active": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/products"))
+            .bearer_auth(&cashier_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let _ = mgr.stop().await;
+}

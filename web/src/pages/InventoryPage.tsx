@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -29,6 +29,7 @@ import {
   formatNumber,
   formatRupiah,
   parseCurrencyInput,
+  paymentMethodLabel,
   playBeep,
   toIsoDateInput,
 } from '../lib/format';
@@ -43,6 +44,7 @@ import {
   EmptyState,
   Input,
   Pagination,
+  RupiahInput,
   Select,
   Skeleton,
   Spinner,
@@ -91,7 +93,7 @@ function movementBadge(type: string): { label: string; tone: 'success' | 'danger
     case 'SALE_BUNDLE':
       return { label: 'Paket Terjual', tone: 'danger' };
     case 'SALE_VOID':
-      return { label: 'Batal Jual (Void)', tone: 'success' };
+      return { label: 'Batal Jual', tone: 'success' };
     case 'SALE_RETURN':
       return { label: 'Retur Jual', tone: 'brand' };
     case 'PURCHASE':
@@ -193,9 +195,17 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
   // ===== CASH BOOK STATE =====
   const [cashType, setCashType] = useState('');
   const [cashCategory, setCashCategory] = useState('');
+  const [debouncedCashCategory, setDebouncedCashCategory] = useState('');
   const [cashFrom, setCashFrom] = useState('');
   const [cashTo, setCashTo] = useState('');
   const [cashPage, setCashPage] = useState(1);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedCashCategory(cashCategory.trim());
+    }, 250);
+    return () => clearTimeout(t);
+  }, [cashCategory]);
   const [cashModalOpen, setCashModalOpen] = useState(false);
   const [cashFormType, setCashFormType] = useState<'EXPENSE' | 'INCOME'>('EXPENSE');
   const [cashFormCat, setCashFormCat] = useState(EXPENSE_CATEGORIES[0] ?? 'Lain-lain');
@@ -231,6 +241,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         page_size: 15,
       }),
     enabled: tab === 'purchases' && canManage,
+    placeholderData: keepPreviousData,
   });
 
   const reorderQuery = useQuery({
@@ -258,7 +269,13 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
 
   const handleLoadSuggestionToPurchase = (group: SupplierReorderGroup) => {
     setPurFormSupId(group.supplier_id ?? '');
+    setPurInvoiceRef('');
     setPurHppMethod(store?.hpp_method ?? 'AVERAGE');
+    setPurPayMethod('CASH');
+    setPurDiscount('0');
+    setPurTax('0');
+    setPurPaidInput('');
+    setPurDueDate('');
     setPurRows(
       group.items.map((it, idx) => ({
         rowId: `po-${it.product_id}-${idx}-${Date.now()}`,
@@ -316,6 +333,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         page_size: 25,
       }),
     enabled: tab === 'ledger',
+    placeholderData: keepPreviousData,
   });
 
   const opnamesQuery = useQuery({
@@ -331,17 +349,18 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
   });
 
   const cashQuery = useQuery({
-    queryKey: ['cash-entries', cashType, cashCategory, cashFrom, cashTo, cashPage],
+    queryKey: ['cash-entries', cashType, debouncedCashCategory, cashFrom, cashTo, cashPage],
     queryFn: () =>
       api.cashEntries.list({
         entry_type: cashType || undefined,
-        category: cashCategory || undefined,
+        category: debouncedCashCategory || undefined,
         date_from: cashFrom || undefined,
         date_to: cashTo || undefined,
         page: cashPage,
         page_size: 20,
       }),
     enabled: tab === 'cash',
+    placeholderData: keepPreviousData,
   });
 
   // Sync inline opname edits when detail loads
@@ -450,6 +469,10 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       addToast({ title: 'Tambahkan minimal 1 barang pembelian', tone: 'warning' });
       return;
     }
+    if (purRows.some((r) => !Number.isFinite(r.qty) || r.qty <= 0)) {
+      addToast({ title: 'Jumlah (Qty) setiap barang harus lebih dari 0', tone: 'warning' });
+      return;
+    }
     if (purPayMethod === 'DEBT' && !purFormSupId) {
       addToast({ title: 'Pilih suplier untuk pembelian tempo / hutang', tone: 'warning' });
       return;
@@ -494,6 +517,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       void queryClient.invalidateQueries({ queryKey: ['stock-movements'] });
       void queryClient.invalidateQueries({ queryKey: ['products'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['inventory-products-lookup'] });
       void queryClient.invalidateQueries({ queryKey: ['suppliers'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (err) {
@@ -541,6 +565,8 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       void queryClient.invalidateQueries({ queryKey: ['products'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
       void queryClient.invalidateQueries({ queryKey: ['inventory-products-lookup'] });
+      void queryClient.invalidateQueries({ queryKey: ['reorder-suggestions'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (err) {
       addToast({
         title: 'Gagal menyesuaikan stok',
@@ -609,7 +635,10 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
 
   const handleSaveOpnameCount = async (productId: string, countedQty: number, notes?: string) => {
     if (!activeOpnameId || !productId) return;
-    if (countedQty < 0) return;
+    if (!Number.isFinite(countedQty) || countedQty < 0) {
+      addToast({ title: 'Jumlah fisik tidak boleh negatif', tone: 'warning' });
+      return;
+    }
     setOpSaving(true);
     try {
       await api.inventory.upsertOpnameCount(activeOpnameId, {
@@ -649,6 +678,10 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       void queryClient.invalidateQueries({ queryKey: ['opname-detail', activeOpnameId] });
       void queryClient.invalidateQueries({ queryKey: ['opnames'] });
       void queryClient.invalidateQueries({ queryKey: ['products'] });
+      void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['inventory-products-lookup'] });
+      void queryClient.invalidateQueries({ queryKey: ['reorder-suggestions'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       void queryClient.invalidateQueries({ queryKey: ['stock-movements'] });
     } catch (err) {
       addToast({
@@ -707,6 +740,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       void queryClient.invalidateQueries({ queryKey: ['cash-entries'] });
       void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (err) {
       addToast({
         title: 'Gagal menyimpan catatan kas',
@@ -726,6 +760,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
       addToast({ title: 'Catatan kas dihapus', tone: 'info' });
       void queryClient.invalidateQueries({ queryKey: ['cash-entries'] });
       void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (err) {
       addToast({
         title: 'Gagal menghapus catatan kas',
@@ -941,7 +976,24 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
           </Card>
 
           <Card padding="none" className="overflow-hidden">
-            {purchasesQuery.isLoading ? (
+            {purchasesQuery.isError ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<Truck className="h-6 w-6" />}
+                  title="Gagal memuat riwayat pembelian"
+                  description={
+                    purchasesQuery.error instanceof Error
+                      ? purchasesQuery.error.message
+                      : 'Periksa koneksi ke server lokal.'
+                  }
+                  action={
+                    <Button variant="secondary" onClick={() => void purchasesQuery.refetch()}>
+                      Coba Lagi
+                    </Button>
+                  }
+                />
+              </div>
+            ) : purchasesQuery.isLoading ? (
               <div className="p-4 space-y-2">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <Skeleton key={i} className="h-11" />
@@ -981,7 +1033,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                         <td className="text-xs font-semibold">{p.supplier_name || 'Tanpa Suplier'}</td>
                         <td>
                           <div className="flex flex-wrap gap-1">
-                            <Badge tone="neutral">{p.hpp_method === 'AVERAGE' ? 'Average' : 'Last'}</Badge>
+                            <Badge tone="neutral">{p.hpp_method === 'AVERAGE' ? 'Rata-rata' : 'Terakhir'}</Badge>
                             <Badge tone={p.payment_method === 'DEBT' ? 'warning' : 'success'}>
                               {p.payment_method === 'DEBT'
                                 ? 'Tempo'
@@ -1073,7 +1125,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                 <option value="OPENING">Stok Awal</option>
                 <option value="SALE">Penjualan</option>
                 <option value="SALE_BUNDLE">Paket Terjual</option>
-                <option value="SALE_VOID">Void Penjualan</option>
+                <option value="SALE_VOID">Batal Penjualan</option>
                 <option value="SALE_RETURN">Retur Penjualan</option>
                 <option value="PURCHASE">Pembelian / Restock</option>
                 <option value="OPNAME">Stock Opname</option>
@@ -1110,7 +1162,24 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
           </Card>
 
           <Card padding="none" className="overflow-hidden">
-            {movementsQuery.isLoading ? (
+            {movementsQuery.isError ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<ScrollText className="h-6 w-6" />}
+                  title="Gagal memuat kartu stok"
+                  description={
+                    movementsQuery.error instanceof Error
+                      ? movementsQuery.error.message
+                      : 'Periksa koneksi ke server lokal.'
+                  }
+                  action={
+                    <Button variant="secondary" onClick={() => void movementsQuery.refetch()}>
+                      Coba Lagi
+                    </Button>
+                  }
+                />
+              </div>
+            ) : movementsQuery.isLoading ? (
               <div className="p-4 space-y-2">
                 {Array.from({ length: 6 }).map((_, i) => (
                   <Skeleton key={i} className="h-10" />
@@ -1394,7 +1463,18 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                         Cari Barcode
                       </Button>
                     </form>
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!opPickProductId || opCountVal === '' || opSaving) return;
+                        void handleSaveOpnameCount(
+                          opPickProductId,
+                          parseFloat(opCountVal),
+                          opCountNote,
+                        );
+                      }}
+                      className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
+                    >
                       <div className="sm:col-span-5">
                         <Select
                           label="Atau Pilih Produk"
@@ -1436,20 +1516,14 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                       </div>
                       <div className="sm:col-span-2">
                         <Button
+                          type="submit"
                           className="w-full"
                           disabled={!opPickProductId || opCountVal === '' || opSaving}
-                          onClick={() =>
-                            void handleSaveOpnameCount(
-                              opPickProductId,
-                              Math.max(0, parseFloat(opCountVal) || 0),
-                              opCountNote,
-                            )
-                          }
                         >
                           Simpan
                         </Button>
                       </div>
-                    </div>
+                    </form>
                   </div>
                 )}
 
@@ -1645,7 +1719,24 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
           </Card>
 
           <Card padding="none" className="overflow-hidden">
-            {cashQuery.isLoading ? (
+            {cashQuery.isError ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<Banknote className="h-6 w-6" />}
+                  title="Gagal memuat buku kas"
+                  description={
+                    cashQuery.error instanceof Error
+                      ? cashQuery.error.message
+                      : 'Periksa koneksi ke server lokal.'
+                  }
+                  action={
+                    <Button variant="secondary" onClick={() => void cashQuery.refetch()}>
+                      Coba Lagi
+                    </Button>
+                  }
+                />
+              </div>
+            ) : cashQuery.isLoading ? (
               <div className="p-4 space-y-2">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <Skeleton key={i} className="h-10" />
@@ -1684,7 +1775,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                           </Badge>
                         </td>
                         <td className="text-xs font-bold">{e.category}</td>
-                        <td className="text-xs text-[var(--ink-muted)]">{e.payment_method}</td>
+                        <td className="text-xs text-[var(--ink-muted)]">{paymentMethodLabel(e.payment_method)}</td>
                         <td className="text-xs text-[var(--ink-muted)]">{e.description || '-'}</td>
                         <td
                           className={cn(
@@ -1821,16 +1912,22 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                       value={row.unit_name}
                       onChange={(e) => {
                         const chosen = row.unit_options.find((u) => u.unit_name === e.target.value);
+                        const nextFactor = chosen?.factor ?? 1;
                         setPurRows((prev) =>
-                          prev.map((x) =>
-                            x.rowId === row.rowId
-                              ? {
-                                  ...x,
-                                  unit_name: chosen?.unit_name ?? row.base_unit,
-                                  conversion_factor: chosen?.factor ?? 1,
-                                }
-                              : x,
-                          ),
+                          prev.map((x) => {
+                            if (x.rowId !== row.rowId) return x;
+                            const oldFactor = x.conversion_factor || 1;
+                            const scaledCost =
+                              oldFactor !== nextFactor
+                                ? Math.round((x.unit_cost / oldFactor) * nextFactor)
+                                : x.unit_cost;
+                            return {
+                              ...x,
+                              unit_name: chosen?.unit_name ?? row.base_unit,
+                              conversion_factor: nextFactor,
+                              unit_cost: scaledCost,
+                            };
+                          }),
                         );
                       }}
                       className="mt-1 h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2 text-xs"
@@ -1857,18 +1954,16 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
                     />
                   </div>
                   <div className="col-span-4 sm:col-span-3">
-                    <Input
+                    <RupiahInput
                       label="Harga Beli / Satuan"
-                      type="number"
-                      min="0"
+                      leftAddon="Rp"
                       value={row.unit_cost}
-                      onChange={(e) => {
-                        const v = Math.max(0, parseFloat(e.target.value) || 0);
+                      onValueChange={(v) => {
                         setPurRows((prev) =>
                           prev.map((x) => (x.rowId === row.rowId ? { ...x, unit_cost: v } : x)),
                         );
                       }}
-                      className="tabular-nums h-8"
+                      className="h-8"
                     />
                   </div>
                   <div className="col-span-3 sm:col-span-2">
@@ -1905,32 +2000,29 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
 
           {/* Totals & Debt options */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 border-t border-[var(--border)] pt-3">
-            <Input
-              label="Diskon Faktur (Rp)"
-              type="text"
-              inputMode="numeric"
+            <RupiahInput
+              label="Diskon Faktur"
+              leftAddon="Rp"
+              allowEmpty
               value={purDiscount}
-              onChange={(e) => setPurDiscount(e.target.value.replace(/[^\d]/g, ''))}
-              className="tabular-nums"
+              onValueChange={(_, digits) => setPurDiscount(digits)}
             />
-            <Input
-              label="Pajak / PPN (Rp)"
-              type="text"
-              inputMode="numeric"
+            <RupiahInput
+              label="Pajak / PPN"
+              leftAddon="Rp"
+              allowEmpty
               value={purTax}
-              onChange={(e) => setPurTax(e.target.value.replace(/[^\d]/g, ''))}
-              className="tabular-nums"
+              onValueChange={(_, digits) => setPurTax(digits)}
             />
             {purPayMethod === 'DEBT' && (
               <>
-                <Input
-                  label="DP / Dibayar Sekarang (Rp)"
-                  type="text"
-                  inputMode="numeric"
+                <RupiahInput
+                  label="DP / Dibayar Sekarang"
+                  leftAddon="Rp"
+                  allowEmpty
                   value={purPaidInput}
-                  onChange={(e) => setPurPaidInput(e.target.value.replace(/[^\d]/g, ''))}
+                  onValueChange={(_, digits) => setPurPaidInput(digits)}
                   placeholder="0"
-                  className="tabular-nums"
                 />
                 <Input
                   label="Jatuh Tempo"
@@ -2083,14 +2175,13 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
             className="tabular-nums font-bold"
           />
           {canSeeCost && adjDirection === 'IN' && (
-            <Input
+            <RupiahInput
               label="HPP Satuan (opsional)"
-              type="text"
-              inputMode="numeric"
+              leftAddon="Rp"
+              allowEmpty
               value={adjCost}
-              onChange={(e) => setAdjCost(e.target.value.replace(/[^\d]/g, ''))}
+              onValueChange={(_, digits) => setAdjCost(digits)}
               placeholder="Kosongkan untuk pakai HPP saat ini"
-              className="tabular-nums"
             />
           )}
           <Input
@@ -2145,7 +2236,7 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
         loading={opSaving}
         tone="primary"
         title="Finalisasi Stock Opname?"
-        description="Stok sistem seluruh barang yang tercatat akan disesuaikan secara atomik sesuai hasil hitung fisik dan dicatat permanen ke Kartu Stok."
+        description="Stok sistem seluruh barang yang tercatat akan disesuaikan sekaligus sesuai hasil hitung fisik dan dicatat permanen ke Kartu Stok."
         confirmLabel="Ya, Finalisasi Sekarang"
       />
       <ConfirmDialog
@@ -2207,14 +2298,13 @@ export default function InventoryPage({ onNavigate }: { onNavigate?: (route: Nav
               </option>
             ))}
           </Select>
-          <Input
-            label="Nominal (Rp)"
-            type="text"
-            inputMode="numeric"
+          <RupiahInput
+            label="Nominal"
+            leftAddon="Rp"
             required
             value={cashFormAmount}
-            onChange={(e) => setCashFormAmount(e.target.value.replace(/[^\d]/g, ''))}
-            className="text-lg font-black tabular-nums"
+            onValueChange={(_, digits) => setCashFormAmount(digits)}
+            className="text-lg font-black"
             autoFocus
           />
           <div className="grid grid-cols-2 gap-2.5">

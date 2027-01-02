@@ -1,8 +1,11 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, State,
+};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -21,15 +24,44 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth_mw::{
-    require_desktop, require_desktop_or_device_perm, require_role,
-    scrub_product_detail_cost_if_needed, Caller,
+    require_desktop, require_desktop_or_device_perm, require_role, resolve_sale_actor,
+    scrub_dashboard_cost_if_needed, scrub_opname_cost_if_needed,
+    scrub_opname_detail_cost_if_needed, scrub_product_detail_cost_always,
+    scrub_product_detail_cost_if_needed, scrub_sale_cost_if_needed,
+    scrub_sale_detail_cost_if_needed, scrub_sale_return_detail_cost_if_needed,
+    scrub_sales_summary_cost_if_needed, scrub_stock_movement_cost_if_needed, Caller,
 };
 use crate::error::{ApiError, ApiResult, TooManyRequests};
 use crate::state::{
-    detect_lan_ips, generate_bearer_token, is_valid_safe_filename, render_qr_svg,
-    sanitize_permissions, sha256_hex, AppState, PairingCodeResponse, WifiServerStatus,
+    detect_lan_ips, generate_bearer_token, is_valid_safe_filename, render_qr_svg, sha256_hex,
+    AppState, PairingCodeResponse, WifiServerStatus,
 };
 use crate::ws::ws_handler;
+
+const MAX_IMAGE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const MAX_EXCEL_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+const MAX_AUTH_FAILURES_PER_WINDOW: usize = 15;
+const MAX_STAFF_PIN_FAILURES_PER_WINDOW: usize = 10;
+
+/// Ekstraktor IP klien yang membaca `ConnectInfo<SocketAddr>` bila tersedia
+/// (dan jatuh kembali ke `127.0.0.1` pada uji router langsung tanpa TCP socket).
+struct ClientIp(String);
+
+impl<S> FromRequestParts<S> for ClientIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip().to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        Ok(Self(ip))
+    }
+}
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
@@ -206,6 +238,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/wifi/devices/{id}", delete(wifi_revoke_device_handler))
         .route("/wifi/staff-pin", post(wifi_staff_pin_handler))
         .route("/wifi/staff-logout", post(wifi_staff_logout_handler))
+        .route("/wifi/me", get(wifi_me_handler))
         .route("/wifi/scan", post(wifi_scan_handler))
         .route("/wifi/display-info", get(wifi_display_info_handler))
         .route("/wifi/display", post(wifi_display_broadcast_handler));
@@ -240,38 +273,60 @@ pub fn build_router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
-fn is_lan_or_local_origin(origin: &str) -> bool {
+pub(crate) fn is_lan_or_local_origin(origin: &str) -> bool {
     if origin == "tauri://localhost"
         || origin == "http://tauri.localhost"
         || origin == "https://tauri.localhost"
     {
         return true;
     }
-    let stripped = origin
+    let Some(authority) = origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))
-        .unwrap_or("");
-    let host = stripped.split('/').next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    host == "localhost"
-        || host == "127.0.0.1"
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
-        || is_172_private(host)
-}
-
-fn is_172_private(host: &str) -> bool {
-    let mut parts = host.split('.');
-    match (parts.next(), parts.next()) {
-        (Some("172"), Some(second)) => second
-            .parse::<u8>()
-            .map(|n| (16..=31).contains(&n))
-            .unwrap_or(false),
-        _ => false,
+    else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return false;
     }
+
+    // Dukung IPv6 loopback dalam tanda kurung: http://[::1]:8787
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+
+    // Parse ketat sebagai IPv4 agar domain palsu seperti `10.evil.com` atau `192.168.evil.com` ditolak.
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return v4.is_loopback() || v4.is_private();
+    }
+
+    false
 }
 
 async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
+    let is_api_path = req.uri().path().starts_with("/api/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -286,6 +341,10 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
+    // Pastikan respons JSON API (termasuk /api/wifi/me) tidak pernah di-cache usang oleh browser HP.
+    if is_api_path && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     resp
 }
 
@@ -295,7 +354,7 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
 
 async fn static_or_spa_handler(State(state): State<AppState>, req: Request<Body>) -> Response {
     let path = req.uri().path().to_string();
-    if path.starts_with("/api/") {
+    if path == "/api" || path.starts_with("/api/") {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -315,10 +374,17 @@ async fn static_or_spa_handler(State(state): State<AppState>, req: Request<Body>
     };
 
     let rel = path.trim_start_matches('/');
-    if !rel.is_empty() && !rel.contains("..") && !rel.contains('\\') {
+    if !rel.is_empty() && !rel.contains("..") && !rel.contains('\\') && !rel.contains('\0') {
         let candidate = web_dist.join(rel);
         if candidate.is_file() {
-            return serve_static_file(&candidate, rel.starts_with("assets/")).await;
+            if let (Ok(canon_root), Ok(canon_cand)) = (
+                std::fs::canonicalize(web_dist),
+                std::fs::canonicalize(&candidate),
+            ) {
+                if canon_cand.starts_with(&canon_root) {
+                    return serve_static_file(&canon_cand, rel.starts_with("assets/")).await;
+                }
+            }
         }
     }
 
@@ -400,22 +466,56 @@ async fn onboarding_complete_handler(
 
 async fn login_password_handler(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<LoginPasswordRequest>,
 ) -> ApiResult<Json<LoginResponse>> {
-    let mut resp = auth::login_password(&state.db, &req)?;
-    let token = state.create_session(resp.context.clone());
-    resp.token = Some(token);
-    Ok(Json(resp))
+    let key = format!("login:{ip}");
+    if state.is_auth_rate_limited(&key, MAX_AUTH_FAILURES_PER_WINDOW) {
+        return Err(ApiError::too_many_requests(
+            "Terlalu banyak percobaan masuk gagal. Silakan tunggu 5 menit lalu coba lagi.",
+        ));
+    }
+    match auth::login_password(&state.db, &req) {
+        Ok(mut resp) => {
+            state.reset_auth_failures(&key);
+            let token = state.create_session(resp.context.clone());
+            resp.token = Some(token);
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            if matches!(err, AppError::Unauthorized(_) | AppError::Forbidden(_)) {
+                state.record_auth_failure(&key);
+            }
+            Err(err.into())
+        }
+    }
 }
 
 async fn login_pin_handler(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<LoginPinRequest>,
 ) -> ApiResult<Json<LoginResponse>> {
-    let mut resp = auth::login_pin(&state.db, &req)?;
-    let token = state.create_session(resp.context.clone());
-    resp.token = Some(token);
-    Ok(Json(resp))
+    let key = format!("login-pin:{ip}");
+    if state.is_auth_rate_limited(&key, MAX_AUTH_FAILURES_PER_WINDOW) {
+        return Err(ApiError::too_many_requests(
+            "Terlalu banyak percobaan PIN gagal. Silakan tunggu 5 menit lalu coba lagi.",
+        ));
+    }
+    match auth::login_pin(&state.db, &req) {
+        Ok(mut resp) => {
+            state.reset_auth_failures(&key);
+            let token = state.create_session(resp.context.clone());
+            resp.token = Some(token);
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            if matches!(err, AppError::Unauthorized(_) | AppError::Forbidden(_)) {
+                state.record_auth_failure(&key);
+            }
+            Err(err.into())
+        }
+    }
 }
 
 async fn logout_handler(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
@@ -464,15 +564,28 @@ struct VerifyPinBody {
 
 async fn verify_pin_handler(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Caller(caller): Caller,
     Json(body): Json<VerifyPinBody>,
 ) -> ApiResult<Json<Value>> {
     require_desktop(&caller)?;
+    let key = format!("verify-pin:{ip}");
+    if state.is_auth_rate_limited(&key, MAX_AUTH_FAILURES_PER_WINDOW) {
+        return Err(ApiError::too_many_requests(
+            "Terlalu banyak percobaan PIN otorisasi gagal. Tunggu 5 menit lalu coba lagi.",
+        ));
+    }
     match auth::verify_supervisor_pin(&state.db, &body.pin) {
-        Ok(user) => Ok(Json(json!({ "valid": true, "user": user }))),
+        Ok(user) => {
+            state.reset_auth_failures(&key);
+            Ok(Json(json!({ "valid": true, "user": user })))
+        }
         Err(AppError::Unauthorized(_))
         | Err(AppError::Forbidden(_))
-        | Err(AppError::Validation(_)) => Ok(Json(json!({ "valid": false, "user": Value::Null }))),
+        | Err(AppError::Validation(_)) => {
+            state.record_auth_failure(&key);
+            Ok(Json(json!({ "valid": false, "user": Value::Null })))
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -483,8 +596,12 @@ async fn verify_pin_handler(
 
 async fn get_store_handler(
     State(state): State<AppState>,
-    Caller(_caller): Caller,
+    Caller(caller): Caller,
 ) -> ApiResult<Json<StoreProfile>> {
+    require_desktop_or_device_perm(
+        &caller,
+        &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+    )?;
     Ok(Json(store::get_store_profile(&state.db)?))
 }
 
@@ -503,7 +620,8 @@ async fn upload_store_logo_handler(
     multipart: Multipart,
 ) -> ApiResult<Json<MediaSaveResult>> {
     require_role(&caller, &[UserRole::Owner])?;
-    let bytes = extract_multipart_file(multipart, "file").await?;
+    let bytes = extract_multipart_file(multipart, "file", MAX_IMAGE_UPLOAD_BYTES).await?;
+    validate_image_magic_bytes(&bytes)?;
     let saved = media::save_store_logo(state.db.data_dir(), &bytes)?;
     let _ = store::update_store_profile(
         &state.db,
@@ -559,7 +677,14 @@ async fn update_user_handler(
     Json(req): Json<UpdateUserRequest>,
 ) -> ApiResult<Json<User>> {
     require_role(&caller, &[UserRole::Owner])?;
-    Ok(Json(auth::update_user(&state.db, &caller, &id, &req)?))
+    let cred_changed = req.password.as_deref().is_some_and(|s| !s.is_empty())
+        || req.pin.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || req.clear_pin == Some(true);
+    let updated = auth::update_user(&state.db, &caller, &id, &req)?;
+    if !updated.is_active || (cred_changed && id != caller.user_id) {
+        state.invalidate_user_sessions(&id);
+    }
+    Ok(Json(updated))
 }
 
 async fn list_audit_handler(
@@ -827,14 +952,21 @@ async fn generate_ean13_handler(
     Ok(Json(json!({ "barcode": barcode })))
 }
 
-async fn barcode_svg_handler(Caller(_caller): Caller, Path(code): Path<String>) -> Response {
+async fn barcode_svg_handler(
+    Caller(caller): Caller,
+    Path(code): Path<String>,
+) -> Result<Response, ApiError> {
+    require_desktop_or_device_perm(
+        &caller,
+        &["scanner_only", "stock_view", "stock_opname", "mobile_pos"],
+    )?;
     let svg = printer::render_barcode_svg(&code);
-    (
+    Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
         svg,
     )
-        .into_response()
+        .into_response())
 }
 
 async fn upload_product_image_handler(
@@ -843,7 +975,8 @@ async fn upload_product_image_handler(
     multipart: Multipart,
 ) -> ApiResult<Json<MediaSaveResult>> {
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
-    let bytes = extract_multipart_file(multipart, "file").await?;
+    let bytes = extract_multipart_file(multipart, "file", MAX_IMAGE_UPLOAD_BYTES).await?;
+    validate_image_magic_bytes(&bytes)?;
     Ok(Json(media::save_product_image(
         state.db.data_dir(),
         &bytes,
@@ -865,11 +998,16 @@ async fn serve_media_handler(
 ) -> Result<Response, ApiError> {
     let rel = path.trim_start_matches('/');
     let bytes = media::read_media_bytes(state.db.data_dir(), rel)?;
-    let mime = mime_guess::from_path(rel).first_or_octet_stream();
+    // Batasi Content-Type hanya ke tipe gambar aman agar tidak pernah melayani HTML/SVG aktif.
+    let guessed = mime_guess::from_path(rel).first_or_octet_stream();
+    let safe_mime = match guessed.as_ref() {
+        "image/webp" | "image/png" | "image/jpeg" | "image/gif" | "image/bmp" => guessed.as_ref(),
+        _ => "application/octet-stream",
+    };
     Ok((
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, mime.as_ref().to_string()),
+            (header::CONTENT_TYPE, safe_mime.to_string()),
             (
                 header::CACHE_CONTROL,
                 "public, max-age=31536000, immutable".to_string(),
@@ -949,10 +1087,8 @@ async fn list_sales_handler(
 ) -> ApiResult<Json<PagedResult<Sale>>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     let mut page = sales::list_sales(&state.db, &filter)?;
-    if caller.device_id.is_some() || !caller.role.can_view_cost() {
-        for s in &mut page.items {
-            s.hpp_total = 0;
-        }
+    for s in &mut page.items {
+        scrub_sale_cost_if_needed(&caller, s);
     }
     Ok(Json(page))
 }
@@ -964,12 +1100,7 @@ async fn get_sale_handler(
 ) -> ApiResult<Json<SaleDetail>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     let mut detail = sales::get_sale_detail(&state.db, &id)?;
-    if caller.device_id.is_some() || !caller.role.can_view_cost() {
-        detail.sale.hpp_total = 0;
-        for item in &mut detail.items {
-            item.unit_cost_snapshot = 0;
-        }
-    }
+    scrub_sale_detail_cost_if_needed(&caller, &mut detail);
     Ok(Json(detail))
 }
 
@@ -980,7 +1111,8 @@ async fn checkout_handler(
 ) -> ApiResult<Json<SaleDetail>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     let had_hold = req.hold_sale_id.is_some();
-    let mut detail = sales::checkout(&state.db, &caller, &req)?;
+    let sale_actor = resolve_sale_actor(&state.db, &caller)?;
+    let mut detail = sales::checkout(&state.db, &sale_actor, &req)?;
     let product_ids: Vec<String> = detail.items.iter().map(|i| i.product_id.clone()).collect();
     state.broadcast_event(
         "sale_created",
@@ -1002,12 +1134,7 @@ async fn checkout_handler(
             json!({ "action": "resumed_checkout", "sale_id": detail.sale.id }),
         );
     }
-    if caller.device_id.is_some() || !caller.role.can_view_cost() {
-        detail.sale.hpp_total = 0;
-        for item in &mut detail.items {
-            item.unit_cost_snapshot = 0;
-        }
-    }
+    scrub_sale_detail_cost_if_needed(&caller, &mut detail);
     Ok(Json(detail))
 }
 
@@ -1017,7 +1144,8 @@ async fn hold_sale_handler(
     Json(req): Json<HoldSaleRequest>,
 ) -> ApiResult<Json<SaleDetail>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
-    let mut detail = sales::hold_sale(&state.db, &caller, &req)?;
+    let sale_actor = resolve_sale_actor(&state.db, &caller)?;
+    let mut detail = sales::hold_sale(&state.db, &sale_actor, &req)?;
     state.broadcast_event(
         "held_sales_updated",
         json!({
@@ -1031,12 +1159,7 @@ async fn hold_sale_handler(
             "device_id": caller.device_id,
         }),
     );
-    if caller.device_id.is_some() || !caller.role.can_view_cost() {
-        detail.sale.hpp_total = 0;
-        for item in &mut detail.items {
-            item.unit_cost_snapshot = 0;
-        }
-    }
+    scrub_sale_detail_cost_if_needed(&caller, &mut detail);
     Ok(Json(detail))
 }
 
@@ -1046,13 +1169,10 @@ async fn list_held_sales_handler(
 ) -> ApiResult<Json<Vec<Sale>>> {
     require_desktop_or_device_perm(&caller, &["mobile_pos"])?;
     let details = sales::list_held_sales(&state.db)?;
-    let scrub = caller.device_id.is_some() || !caller.role.can_view_cost();
     let list = details
         .into_iter()
         .map(|mut d| {
-            if scrub {
-                d.sale.hpp_total = 0;
-            }
+            scrub_sale_cost_if_needed(&caller, &mut d.sale);
             d.sale
         })
         .collect();
@@ -1080,11 +1200,12 @@ async fn void_sale_handler(
     Json(req): Json<VoidSaleRequest>,
 ) -> ApiResult<Json<SaleDetail>> {
     require_desktop(&caller)?;
-    let detail = sales::void_sale(&state.db, &caller, &id, &req)?;
+    let mut detail = sales::void_sale(&state.db, &caller, &id, &req)?;
     state.broadcast_event(
         "stock_updated",
         json!({ "reason": "sale_void", "sale_id": detail.sale.id }),
     );
+    scrub_sale_detail_cost_if_needed(&caller, &mut detail);
     Ok(Json(detail))
 }
 
@@ -1094,11 +1215,12 @@ async fn create_sale_return_handler(
     Json(req): Json<CreateSaleReturnRequest>,
 ) -> ApiResult<Json<SaleReturnDetail>> {
     require_desktop(&caller)?;
-    let detail = sales::create_sale_return(&state.db, &caller, &req)?;
+    let mut detail = sales::create_sale_return(&state.db, &caller, &req)?;
     state.broadcast_event(
         "stock_updated",
         json!({ "reason": "sale_return", "sale_id": detail.sale_return.sale_id }),
     );
+    scrub_sale_return_detail_cost_if_needed(&caller, &mut detail);
     Ok(Json(detail))
 }
 
@@ -1171,7 +1293,11 @@ async fn list_stock_movements_handler(
     Query(filter): Query<StockMovementFilter>,
 ) -> ApiResult<Json<PagedResult<StockMovement>>> {
     require_desktop(&caller)?;
-    Ok(Json(inventory::list_stock_movements(&state.db, &filter)?))
+    let mut page = inventory::list_stock_movements(&state.db, &filter)?;
+    for mv in &mut page.items {
+        scrub_stock_movement_cost_if_needed(&caller, mv);
+    }
+    Ok(Json(page))
 }
 
 async fn adjust_stock_handler(
@@ -1200,10 +1326,11 @@ async fn list_opnames_handler(
     Query(q): Query<OpnameListQuery>,
 ) -> ApiResult<Json<Vec<StockOpname>>> {
     require_desktop_or_device_perm(&caller, &["stock_opname"])?;
-    Ok(Json(inventory::list_opnames(
-        &state.db,
-        q.status.as_deref(),
-    )?))
+    let mut items = inventory::list_opnames(&state.db, q.status.as_deref())?;
+    for op in &mut items {
+        scrub_opname_cost_if_needed(&caller, op);
+    }
+    Ok(Json(items))
 }
 
 async fn create_opname_handler(
@@ -1221,7 +1348,9 @@ async fn get_opname_handler(
     Path(id): Path<String>,
 ) -> ApiResult<Json<StockOpnameDetail>> {
     require_desktop_or_device_perm(&caller, &["stock_opname"])?;
-    Ok(Json(inventory::get_opname_detail(&state.db, &id)?))
+    let mut detail = inventory::get_opname_detail(&state.db, &id)?;
+    scrub_opname_detail_cost_if_needed(&caller, &mut detail);
+    Ok(Json(detail))
 }
 
 async fn upsert_opname_count_handler(
@@ -1231,7 +1360,7 @@ async fn upsert_opname_count_handler(
     Json(req): Json<UpsertOpnameCountRequest>,
 ) -> ApiResult<Json<StockOpnameDetail>> {
     require_desktop_or_device_perm(&caller, &["stock_opname"])?;
-    let detail = inventory::upsert_opname_count(&state.db, &caller, &id, &req)?;
+    let mut detail = inventory::upsert_opname_count(&state.db, &caller, &id, &req)?;
     state.broadcast_event(
         "opname_submitted",
         json!({
@@ -1242,6 +1371,7 @@ async fn upsert_opname_count_handler(
             "device_name": caller.full_name,
         }),
     );
+    scrub_opname_detail_cost_if_needed(&caller, &mut detail);
     Ok(Json(detail))
 }
 
@@ -1352,20 +1482,7 @@ async fn dashboard_report_handler(
     }
     let mut summary = reports::dashboard_summary(&state.db, &filter)?;
     // Pertahankan kebijakan keamanan: HPP dan margin modal tidak pernah dikirim ke kasir atau perangkat HP.
-    if caller.device_id.is_some() || !caller.role.can_view_cost() {
-        summary.gross_profit = 0;
-        summary.net_profit = 0;
-        for pt in &mut summary.daily_series {
-            pt.hpp = 0;
-            pt.gross_profit = 0;
-        }
-        for top in &mut summary.top_products {
-            top.gross_profit = 0;
-        }
-        for sm in &mut summary.slow_moving {
-            sm.stock_value = 0;
-        }
-    }
+    scrub_dashboard_cost_if_needed(&caller, &mut summary);
     Ok(Json(summary))
 }
 
@@ -1384,7 +1501,9 @@ async fn sales_summary_report_handler(
     Query(filter): Query<ReportFilter>,
 ) -> ApiResult<Json<SalesSummaryReport>> {
     require_desktop(&caller)?;
-    Ok(Json(reports::sales_summary_report(&state.db, &filter)?))
+    let mut report = reports::sales_summary_report(&state.db, &filter)?;
+    scrub_sales_summary_cost_if_needed(&caller, &mut report);
+    Ok(Json(report))
 }
 
 async fn inventory_valuation_handler(
@@ -1438,6 +1557,29 @@ fn parse_export_kind(raw: &str) -> Result<ExportKind, ApiError> {
     }
 }
 
+fn template_kind_slug(kind: TemplateKind) -> &'static str {
+    match kind {
+        TemplateKind::Products => "products",
+        TemplateKind::CategoriesSuppliers => "categories_suppliers",
+        TemplateKind::Customers => "customers",
+        TemplateKind::StockOpname => "stock_opname",
+    }
+}
+
+fn export_kind_slug(kind: ExportKind) -> &'static str {
+    match kind {
+        ExportKind::Products => "products",
+        ExportKind::SalesSummary => "sales_summary",
+        ExportKind::SalesDetail => "sales_detail",
+        ExportKind::Purchases => "purchases",
+        ExportKind::StockLedger => "stock_ledger",
+        ExportKind::Debts => "debts",
+        ExportKind::ProfitLoss => "profit_loss",
+        ExportKind::Shifts => "shifts",
+        ExportKind::Expenses => "expenses",
+    }
+}
+
 async fn excel_template_handler(
     Caller(caller): Caller,
     Path(kind_str): Path<String>,
@@ -1445,7 +1587,7 @@ async fn excel_template_handler(
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
     let kind = parse_template_kind(&kind_str)?;
     let bytes = excel::generate_template(kind)?;
-    let fname = format!("template_sakutoko_{kind_str}.xlsx");
+    let fname = format!("template_sakutoko_{}.xlsx", template_kind_slug(kind));
     Ok((
         StatusCode::OK,
         [
@@ -1485,6 +1627,14 @@ async fn excel_preview_handler(
                     .bytes()
                     .await
                     .map_err(|e| ApiError::bad_request(format!("Gagal membaca file Excel: {e}")))?;
+                if data.is_empty() {
+                    return Err(ApiError::bad_request("File Excel yang diunggah kosong."));
+                }
+                if data.len() > MAX_EXCEL_UPLOAD_BYTES {
+                    return Err(ApiError::bad_request(
+                        "Ukuran file Excel melebihi batas maksimal 25 MB.",
+                    ));
+                }
                 file_bytes = Some(data.to_vec());
             }
             _ => {}
@@ -1493,6 +1643,7 @@ async fn excel_preview_handler(
 
     let kind = parse_template_kind(kind_raw.as_deref().unwrap_or("products"))?;
     let bytes = file_bytes.ok_or_else(|| ApiError::bad_request("File Excel wajib diunggah."))?;
+    validate_spreadsheet_upload_bytes(&bytes)?;
     Ok(Json(excel::preview_import(&state.db, kind, &bytes)?))
 }
 
@@ -1516,7 +1667,7 @@ async fn excel_export_handler(
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
     let kind = parse_export_kind(&kind_str)?;
     let bytes = excel::export_excel(&state.db, kind, &filter)?;
-    let fname = format!("export_sakutoko_{kind_str}.xlsx");
+    let fname = format!("export_sakutoko_{}.xlsx", export_kind_slug(kind));
     Ok((
         StatusCode::OK,
         [
@@ -1616,16 +1767,24 @@ async fn escpos_handler(
         &detail.payments,
         &cfg,
     );
+    let safe_inv: String = detail
+        .sale
+        .invoice_no
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe_inv = if safe_inv.is_empty() {
+        "nota".to_string()
+    } else {
+        safe_inv
+    };
     Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!(
-                    "attachment; filename=\"struk_{}.bin\"",
-                    detail.sale.invoice_no
-                ),
+                format!("attachment; filename=\"struk_{safe_inv}.bin\""),
             ),
         ],
         bytes,
@@ -1699,13 +1858,23 @@ async fn create_backup_handler(
     require_role(&caller, &[UserRole::Owner])?;
     let payload = body.map(|b| b.0).unwrap_or_default();
     let note = payload.note.as_deref().unwrap_or("Backup manual");
-    let dest = payload.dest_dir.as_deref().map(PathBuf::from);
-    Ok(Json(backup::create_backup(
-        &state.db,
-        dest.as_deref(),
-        note,
-        false,
-    )?))
+    // Lewat HTTP, tolak tujuan direktori eksternal untuk mencegah arbitrary file write.
+    if let Some(ref dest_str) = payload.dest_dir {
+        let trimmed = dest_str.trim();
+        if !trimmed.is_empty() {
+            let backups_dir = state.db.backups_dir();
+            let same_dir = std::fs::canonicalize(trimmed)
+                .ok()
+                .zip(std::fs::canonicalize(&backups_dir).ok())
+                .is_some_and(|(a, b)| a == b);
+            if !same_dir {
+                return Err(ApiError::bad_request(
+                    "Direktori tujuan backup kustom tidak diizinkan melalui HTTP.",
+                ));
+            }
+        }
+    }
+    Ok(Json(backup::create_backup(&state.db, None, note, false)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1715,19 +1884,32 @@ struct BackupRefBody {
 }
 
 fn resolve_backup_path(state: &AppState, body: &BackupRefBody) -> Result<PathBuf, ApiError> {
+    let backups_dir = state.db.backups_dir();
     if let Some(ref name) = body.file_name {
-        if !is_valid_safe_filename(name) {
+        if !is_valid_safe_filename(name) || !name.to_ascii_lowercase().ends_with(".zip") {
             return Err(ApiError::bad_request("Nama berkas backup tidak valid."));
         }
-        return Ok(state.db.backups_dir().join(name));
+        return Ok(backups_dir.join(name));
     }
     if let Some(ref p) = body.file_path {
         let candidate = PathBuf::from(p);
         let name = candidate.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if !is_valid_safe_filename(name) {
+        if !is_valid_safe_filename(name) || !name.to_ascii_lowercase().ends_with(".zip") {
             return Err(ApiError::bad_request("Lokasi berkas backup tidak valid."));
         }
-        return Ok(candidate);
+        let canon_dir = std::fs::canonicalize(&backups_dir)
+            .map_err(|_| ApiError::not_found("Folder backup tidak ditemukan."))?;
+        let canon_target = std::fs::canonicalize(&candidate).map_err(|_| {
+            ApiError::bad_request(
+                "Lokasi berkas backup tidak valid atau berada di luar folder backup.",
+            )
+        })?;
+        if canon_target.parent() != Some(canon_dir.as_path()) || !canon_target.is_file() {
+            return Err(ApiError::bad_request(
+                "Lokasi berkas backup harus berada di dalam folder backup SakuToko.",
+            ));
+        }
+        return Ok(canon_target);
     }
     Err(ApiError::bad_request(
         "Nama berkas backup wajib disertakan.",
@@ -1752,7 +1934,7 @@ async fn restore_backup_handler(
     require_role(&caller, &[UserRole::Owner])?;
     let path = resolve_backup_path(&state, &body)?;
     let manifest = backup::restore_backup(&state.db, &path)?;
-    state.broadcast_event("stock_updated", json!({ "reason": "backup_restored" }));
+    state.on_database_restored();
     Ok(Json(manifest))
 }
 
@@ -1762,15 +1944,21 @@ async fn download_backup_handler(
     Path(file_name): Path<String>,
 ) -> Result<Response, ApiError> {
     require_role(&caller, &[UserRole::Owner])?;
-    if !is_valid_safe_filename(&file_name) {
+    if !is_valid_safe_filename(&file_name) || !file_name.to_ascii_lowercase().ends_with(".zip") {
         return Err(ApiError::bad_request("Nama berkas backup tidak valid."));
     }
-    let path = state.db.backups_dir().join(&file_name);
-    let bytes = tokio::fs::read(&path).await.map_err(|_| {
-        ApiError(AppError::NotFound(
-            "Berkas backup tidak ditemukan.".to_string(),
-        ))
-    })?;
+    let backups_dir = state.db.backups_dir();
+    let candidate = backups_dir.join(&file_name);
+    let canon_dir = std::fs::canonicalize(&backups_dir)
+        .map_err(|_| ApiError::not_found("Folder backup tidak ditemukan."))?;
+    let canon_target = std::fs::canonicalize(&candidate)
+        .map_err(|_| ApiError::not_found("Berkas backup tidak ditemukan."))?;
+    if canon_target.parent() != Some(canon_dir.as_path()) || !canon_target.is_file() {
+        return Err(ApiError::bad_request("Nama berkas backup tidak valid."));
+    }
+    let bytes = tokio::fs::read(&canon_target)
+        .await
+        .map_err(|_| ApiError::not_found("Berkas backup tidak ditemukan."))?;
     Ok((
         StatusCode::OK,
         [
@@ -1828,9 +2016,18 @@ async fn wifi_start_handler(
 ) -> ApiResult<Json<WifiServerStatus>> {
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
     let rt = state.runtime_info();
-    let target_port = body.and_then(|b| b.port).unwrap_or(rt.port);
-    // Di mode standalone server, server HTTP ini sendiri sudah aktif melayani permintaan ini.
-    state.set_running(true, rt.host.clone(), target_port);
+    // Validasi port jika disertakan, namun jangan timpa port aktif listener standalone
+    // karena server HTTP ini sedang terikat pada `rt.port`.
+    if let Some(Json(b)) = body {
+        if let Some(p) = b.port {
+            if p < 1024 {
+                return Err(ApiError::bad_request(
+                    "Nomor port harus di antara 1024 sampai 65535.",
+                ));
+            }
+        }
+    }
+    state.set_running(true, rt.host.clone(), rt.port);
     wifi_status_handler(State(state), Caller(caller)).await
 }
 
@@ -1866,62 +2063,14 @@ async fn wifi_create_pairing_handler(
     Json(body): Json<CreatePairingBody>,
 ) -> ApiResult<Json<PairingCodeResponse>> {
     require_role(&caller, &[UserRole::Owner, UserRole::Manager])?;
-    let ttl = body.ttl_secs.unwrap_or(300).clamp(60, 900);
-    let safe_perms = sanitize_permissions(&body.permissions);
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
-
-    let mut chosen_code = String::new();
-    let mut chosen_id = String::new();
-    let mut last_err = None;
-    for _ in 0..8 {
-        let code = crate::state::generate_6_digit_code();
-        let code_hmac = state.hmac_pairing_code(&code)?;
-        match auth::create_pairing_code_record(
-            &state.db,
-            &code_hmac,
-            body.role,
-            &safe_perms,
-            &caller.user_id,
-            &expires_at,
-        ) {
-            Ok(rec) => {
-                chosen_code = code;
-                chosen_id = rec.id;
-                last_err = None;
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    if let Some(err) = last_err {
-        return Err(err.into());
-    }
-
-    let lan_ips = detect_lan_ips();
-    let chosen_ip = body
-        .selected_ip
-        .as_deref()
-        .filter(|ip| lan_ips.iter().any(|c| c == ip))
-        .map(str::to_string)
-        .or_else(|| lan_ips.first().cloned())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    let rt = state.runtime_info();
-    let url = format!("http://{chosen_ip}:{}/pair?code={chosen_code}", rt.port);
-    let qr_svg = render_qr_svg(&url)?;
-
-    Ok(Json(PairingCodeResponse {
-        id: chosen_id,
-        pairing_code: chosen_code,
-        url,
-        qr_svg,
-        expires_at,
-        ttl_secs: ttl,
-        role: body.role,
-        permissions: safe_perms,
-        lan_ips,
-    }))
+    let resp = state.create_pairing_code(
+        &caller,
+        body.role,
+        body.permissions,
+        body.ttl_secs,
+        body.selected_ip.as_deref(),
+    )?;
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1934,11 +2083,10 @@ struct PairDeviceBody {
 
 async fn wifi_pair_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(body): Json<PairDeviceBody>,
 ) -> Response {
-    let client_ip = addr.ip().to_string();
     if !state.check_pair_rate_limit(&client_ip) {
         return TooManyRequests(
             "Terlalu banyak percobaan kode pairing. Silakan tunggu 5 menit lalu coba lagi."
@@ -1982,17 +2130,67 @@ async fn wifi_pair_handler(
     ) {
         Ok(device) => {
             state.reset_pair_rate_limit(&client_ip);
-            state.broadcast_event("device_paired", json!({ "device": device }));
+            state.record_recent_pairing(
+                code_hmac,
+                client_ip,
+                user_agent,
+                dev_name,
+                device.id.clone(),
+                bearer_token.clone(),
+            );
+            state.broadcast_event(
+                "device_paired",
+                json!({ "device": device, "device_name": device.device_name }),
+            );
+            let store_name = store::get_store_profile(&state.db)
+                .map(|s| s.name)
+                .unwrap_or_default();
             (
                 StatusCode::OK,
                 Json(json!({
                     "token": bearer_token,
                     "device": device,
+                    "store_name": store_name,
+                    "server_time": now_iso(),
                 })),
             )
                 .into_response()
         }
-        Err(e) => ApiError::from(e).into_response(),
+        Err(e) => {
+            // Toleransi idempoten singkat (<= 15 detik) jika HP yang persis sama
+            // (IP + User-Agent + nama perangkat identik) melakukan double-submit atau
+            // reload otomatis browser tepat setelah pairing berhasil, selama perangkat masih aktif.
+            if let Some((cached_token, cached_device_id)) =
+                state.lookup_recent_pairing(&code_hmac, &client_ip, &user_agent, &dev_name)
+            {
+                let cached_hash = sha256_hex(&cached_token);
+                if let Ok(Some(device)) =
+                    auth::find_active_device_by_token_hash(&state.db, &cached_hash)
+                {
+                    if device.id == cached_device_id
+                        && device.approved
+                        && device.revoked_at.is_none()
+                    {
+                        state.reset_pair_rate_limit(&client_ip);
+                        let store_name = store::get_store_profile(&state.db)
+                            .map(|s| s.name)
+                            .unwrap_or_default();
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "token": cached_token,
+                                "device": device,
+                                "store_name": store_name,
+                                "server_time": now_iso(),
+                                "replayed": true,
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            ApiError::from(e).into_response()
+        }
     }
 }
 
@@ -2047,6 +2245,11 @@ async fn wifi_scan_handler(
     };
 
     let mut found = products::lookup_by_barcode(&state.db, barcode).ok();
+    let broadcast_product = found.as_ref().map(|f| {
+        let mut p = f.product.clone();
+        scrub_product_detail_cost_always(&mut p);
+        p
+    });
     if let Some(ref mut f) = found {
         scrub_product_detail_cost_if_needed(&caller, &mut f.product);
     }
@@ -2061,7 +2264,7 @@ async fn wifi_scan_handler(
             "device_id": caller.device_id,
             "device_name": caller.full_name,
             "mode": body.mode,
-            "product": product_detail,
+            "product": broadcast_product,
             "matched_unit": matched_unit,
         }),
     );
@@ -2302,26 +2505,49 @@ async fn wifi_staff_pin_handler(
             "Endpoint ini hanya digunakan oleh perangkat HP yang sudah terhubung.",
         )
     })?;
-    let login = auth::login_pin(
+    let device = auth::list_paired_devices(&state.db)?
+        .into_iter()
+        .find(|d| d.id == device_id && d.approved && d.revoked_at.is_none())
+        .ok_or_else(|| {
+            ApiError::unauthorized("Akses perangkat HP ini sudah dicabut atau berakhir.")
+        })?;
+    let rate_key = format!("staff-pin:{device_id}");
+    if state.is_auth_rate_limited(&rate_key, MAX_STAFF_PIN_FAILURES_PER_WINDOW) {
+        return Err(ApiError::too_many_requests(
+            "Terlalu banyak percobaan PIN petugas gagal pada HP ini. Tunggu 5 menit lalu coba lagi.",
+        ));
+    }
+    let login = match auth::login_pin(
         &state.db,
         &LoginPinRequest {
             pin: body.pin.trim().to_string(),
             username: None,
         },
-    )?;
+    ) {
+        Ok(res) => {
+            state.reset_auth_failures(&rate_key);
+            res
+        }
+        Err(err) => {
+            if matches!(err, AppError::Unauthorized(_) | AppError::Forbidden(_)) {
+                state.record_auth_failure(&rate_key);
+            }
+            return Err(err.into());
+        }
+    };
     let staff_ctx = AuthContext {
         user_id: login.user.id.clone(),
         username: login.user.username.clone(),
         full_name: login.user.full_name.clone(),
         role: login.user.role,
-        device_id: Some(device_id.clone()),
-        permissions: caller.permissions.clone(),
+        device_id: Some(device.id.clone()),
+        permissions: device.permissions.clone(),
     };
     let staff_token = state.create_mobile_staff_session(staff_ctx);
     state.broadcast_event(
         "mobile_staff_switched",
         json!({
-            "device_id": device_id,
+            "device_id": device.id,
             "user_id": login.user.id,
             "user_name": login.user.full_name,
             "role": login.user.role,
@@ -2330,8 +2556,8 @@ async fn wifi_staff_pin_handler(
     Ok(Json(json!({
         "token": staff_token,
         "user": login.user,
-        "device_id": device_id,
-        "permissions": caller.permissions,
+        "device_id": device.id,
+        "permissions": device.permissions,
     })))
 }
 
@@ -2353,6 +2579,41 @@ async fn wifi_staff_logout_handler(
         }
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn wifi_me_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    let device_id = caller.device_id.clone().ok_or_else(|| {
+        ApiError::unauthorized(
+            "Sesi perangkat HP tidak valid. Silakan pindai QR baru di komputer kasir.",
+        )
+    })?;
+    let device = auth::list_paired_devices(&state.db)?
+        .into_iter()
+        .find(|d| d.id == device_id && d.approved && d.revoked_at.is_none())
+        .ok_or_else(|| {
+            ApiError::unauthorized("Akses perangkat HP ini sudah dicabut atau berakhir.")
+        })?;
+    let _ = auth::touch_device_seen(&state.db, &device.id, None);
+    let staff_user = if !caller.user_id.starts_with("device:") {
+        auth::get_user(&state.db, &caller.user_id)
+            .ok()
+            .filter(|u| u.is_active)
+    } else {
+        None
+    };
+    let store_name = store::get_store_profile(&state.db)
+        .map(|s| s.name)
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "device": device,
+        "staff_user": staff_user,
+        "store_name": store_name,
+        "server_time": now_iso(),
+    })))
 }
 
 async fn wifi_diagnostics_handler(
@@ -2505,12 +2766,13 @@ fn build_wa_share_url(phone: &str, text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Multipart helper
+// Multipart & magic-byte validation helpers
 // ---------------------------------------------------------------------------
 
 async fn extract_multipart_file(
     mut multipart: Multipart,
     field_name: &str,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, ApiError> {
     while let Some(field) = multipart
         .next_field()
@@ -2525,10 +2787,79 @@ async fn extract_multipart_file(
             if bytes.is_empty() {
                 return Err(ApiError::bad_request("Berkas yang diunggah kosong."));
             }
+            if bytes.len() > max_bytes {
+                return Err(ApiError::bad_request(format!(
+                    "Ukuran berkas melebihi batas maksimal {} MB.",
+                    max_bytes / (1024 * 1024)
+                )));
+            }
             return Ok(bytes.to_vec());
         }
     }
     Err(ApiError::bad_request(format!(
         "Kolom unggahan \"{field_name}\" tidak ditemukan."
     )))
+}
+
+fn validate_image_magic_bytes(bytes: &[u8]) -> Result<(), ApiError> {
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    let is_png = bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n";
+    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_gif = bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a");
+    let is_bmp = bytes.len() >= 2 && &bytes[0..2] == b"BM";
+    if is_jpeg || is_png || is_webp || is_gif || is_bmp {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(
+            "Format berkas gambar tidak valid. Gunakan JPEG, PNG, WebP, GIF, atau BMP.",
+        ))
+    }
+}
+
+fn validate_spreadsheet_upload_bytes(bytes: &[u8]) -> Result<(), ApiError> {
+    // Izinkan ZIP (.xlsx/.ods), OLE2 (.xls), atau teks CSV UTF-8; tolak file biner lain.
+    let is_zip = bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04";
+    let is_ole2 = bytes.len() >= 8 && &bytes[0..8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+    if is_zip || is_ole2 {
+        return Ok(());
+    }
+    let is_disallowed_binary = (bytes.len() >= 2 && &bytes[0..2] == b"MZ")
+        || (bytes.len() >= 4 && &bytes[0..4] == b"\x7FELF")
+        || (bytes.len() >= 4 && &bytes[0..4] == b"%PDF")
+        || (bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n")
+        || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || bytes.contains(&0);
+    if is_disallowed_binary || std::str::from_utf8(bytes).is_err() {
+        return Err(ApiError::bad_request(
+            "Format berkas tidak valid. Unggah berkas Excel (.xlsx, .xls, .ods) atau CSV UTF-8.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_origin_validation_blocks_spoofed_domains_and_allows_private_lan() {
+        assert!(is_lan_or_local_origin("http://localhost:5173"));
+        assert!(is_lan_or_local_origin("http://127.0.0.1:8787"));
+        assert!(is_lan_or_local_origin("http://[::1]:8787"));
+        assert!(is_lan_or_local_origin("http://192.168.1.25:8787"));
+        assert!(is_lan_or_local_origin("http://10.0.0.12:8787"));
+        assert!(is_lan_or_local_origin("http://172.16.5.9:8787"));
+        assert!(is_lan_or_local_origin("tauri://localhost"));
+        assert!(is_lan_or_local_origin("https://tauri.localhost"));
+
+        // Domain spoofing MUST be rejected
+        assert!(!is_lan_or_local_origin("http://10.evil.com"));
+        assert!(!is_lan_or_local_origin("http://192.168.evil.com"));
+        assert!(!is_lan_or_local_origin("http://172.16.evil.com"));
+        assert!(!is_lan_or_local_origin("http://172.15.0.1:8787"));
+        assert!(!is_lan_or_local_origin("http://172.32.0.1:8787"));
+        assert!(!is_lan_or_local_origin("https://example.com"));
+        assert!(!is_lan_or_local_origin("http://localhost@evil.com"));
+        assert!(!is_lan_or_local_origin("http://192.168.1.1/evil"));
+    }
 }

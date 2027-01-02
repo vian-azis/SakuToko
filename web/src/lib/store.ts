@@ -83,8 +83,14 @@ function readStorage(storage: Storage | undefined, key: string): string | null {
 
 function writeStorage(storage: Storage | undefined, key: string, value: string | null): void {
   try {
-    if (value === null) storage?.removeItem(key);
-    else storage?.setItem(key, value);
+    const legacyKey = LEGACY_KEYS[key];
+    if (value === null) {
+      storage?.removeItem(key);
+      if (legacyKey) storage?.removeItem(legacyKey);
+    } else {
+      storage?.setItem(key, value);
+      if (legacyKey) storage?.removeItem(legacyKey);
+    }
   } catch {
     // Ignore storage quota/privacy mode errors
   }
@@ -253,6 +259,7 @@ interface AppState {
   addToast: (input: ToastInput) => void;
   dismissToast: (id: string) => void;
   setDevicePairing: (token: string, device: PairedDevice | null) => void;
+  updateDeviceInfo: (device: PairedDevice | null) => void;
   clearDevicePairing: () => void;
   setMobileStaff: (token: string, user: User) => void;
   clearMobileStaff: () => void;
@@ -370,8 +377,26 @@ export const useAppStore = create<AppState>((set, get) => ({
   setDevicePairing: (token, device) => {
     if (typeof window !== 'undefined') {
       writeStorage(window.localStorage, DEVICE_KEY, JSON.stringify({ token, device }));
+      writeStorage(window.sessionStorage, MOBILE_STAFF_KEY, null);
+      writeStorage(window.sessionStorage, SESSION_KEY, null);
+      writeStorage(window.localStorage, SESSION_KEY, null);
     }
-    set({ deviceToken: token, deviceInfo: device });
+    set({
+      deviceToken: token,
+      deviceInfo: device,
+      mobileStaffToken: null,
+      mobileStaffUser: null,
+      token: null,
+      user: null,
+    });
+  },
+
+  updateDeviceInfo: (device) => {
+    const token = get().deviceToken;
+    if (typeof window !== 'undefined' && token) {
+      writeStorage(window.localStorage, DEVICE_KEY, JSON.stringify({ token, device }));
+    }
+    set({ deviceInfo: device });
   },
 
   clearDevicePairing: () => {

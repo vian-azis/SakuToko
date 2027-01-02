@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   AlertTriangle,
@@ -88,7 +89,7 @@ const TEMPLATES: TemplateMeta[] = [
   {
     kind: 'stock_opname',
     title: 'Lembar Stock Opname',
-    description: 'Upload hasil hitung fisik rak dari spreadsheet untuk mempercepat penyesuaian stok.',
+    description: 'Unggah hasil hitung fisik rak dari spreadsheet untuk mempercepat penyesuaian stok.',
     columnsHint: 'SKU/Barcode, Nama Produk, Stok Sistem, Stok Fisik, Catatan',
     fileName: 'Template_Stock_Opname_SakuToko.xlsx',
     icon: <ClipboardCheck className="h-5 w-5" aria-hidden="true" />,
@@ -163,7 +164,7 @@ const EXPORTS: ExportMeta[] = [
   },
   {
     kind: 'shifts',
-    title: 'Audit Shift Kasir',
+    title: 'Rekap Shift Kasir',
     description: 'Modal awal, kas seharusnya, uang fisik akhir, dan selisih kas per shift.',
     usesDateRange: true,
     filePrefix: 'Shift_Kasir',
@@ -206,6 +207,7 @@ function formatCellValue(value: unknown): string {
 }
 
 export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+  const queryClient = useQueryClient();
   const addToast = useAppStore((s) => s.addToast);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -321,6 +323,17 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
         note: importNote.trim() || `Import dari ${selectedFile?.name ?? 'Excel'}`,
       });
       setCommitResult(res);
+      void queryClient.invalidateQueries({ queryKey: ['products'] });
+      void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['categories'] });
+      void queryClient.invalidateQueries({ queryKey: ['suppliers'] });
+      void queryClient.invalidateQueries({ queryKey: ['customers'] });
+      void queryClient.invalidateQueries({ queryKey: ['opnames'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      void queryClient.invalidateQueries({ queryKey: ['inventory-products-lookup'] });
+      void queryClient.invalidateQueries({ queryKey: ['bundle-candidates'] });
+      void queryClient.invalidateQueries({ queryKey: ['stock-movements'] });
+      void queryClient.invalidateQueries({ queryKey: ['reorder-suggestions'] });
       addToast({
         title: 'Import selesai!',
         description: `${res.inserted} ditambah, ${res.updated} diperbarui, ${res.skipped} dilewati.`,
@@ -394,6 +407,14 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
   };
 
   const handleExport = async (meta: ExportMeta) => {
+    if (meta.usesDateRange && dateFrom && dateTo && dateFrom > dateTo) {
+      addToast({
+        title: 'Rentang tanggal tidak valid',
+        description: 'Tanggal awal tidak boleh lebih besar dari tanggal akhir.',
+        tone: 'warning',
+      });
+      return;
+    }
     setExportingKind(meta.kind);
     try {
       const filter =
@@ -441,7 +462,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
         value={tab}
         onChange={setTab}
         tabs={[
-          { id: 'import', label: 'Import Excel (Wizard)', icon: <Upload className="h-4 w-4" aria-hidden="true" /> },
+          { id: 'import', label: 'Import Excel', icon: <Upload className="h-4 w-4" aria-hidden="true" /> },
           { id: 'export', label: 'Export Laporan (.xlsx)', icon: <Download className="h-4 w-4" aria-hidden="true" /> },
         ]}
       />
@@ -512,10 +533,10 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
             </div>
           </section>
 
-          {/* 3-Step Wizard */}
+          {/* 3-Step Import Flow */}
           <Card>
             <CardHeader
-              title="Wizard Import Data"
+              title="Langkah Import Data"
               subtitle={`Jenis data aktif: ${activeTemplate.title}`}
               action={
                 (wizardStep > 1 || selectedFile) && (
@@ -535,8 +556,8 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
             <ol className="mb-6 grid grid-cols-1 gap-2 sm:grid-cols-3" aria-label="Tahapan import Excel">
               {[
                 { num: 1, title: '1. Pilih File', desc: 'Unggah .xlsx, .xls, atau .csv' },
-                { num: 2, title: '2. Preview & Validasi', desc: 'Cek otomatis baris error' },
-                { num: 3, title: '3. Konfirmasi & Simpan', desc: 'Atur duplikat & commit' },
+                { num: 2, title: '2. Pratinjau & Validasi', desc: 'Cek otomatis baris bermasalah' },
+                { num: 3, title: '3. Konfirmasi & Simpan', desc: 'Atur duplikat & simpan data' },
               ].map((s) => {
                 const active = wizardStep === s.num;
                 const done = wizardStep > s.num || (s.num === 3 && Boolean(commitResult));
@@ -556,7 +577,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
                         active
                           ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
                           : done
-                            ? 'bg-[var(--success)] text-white'
+                            ? 'bg-[var(--success)] text-[var(--success-ink)]'
                             : 'bg-[var(--surface)] text-[var(--ink-muted)] border border-[var(--border-strong)]'
                       }`}
                     >
@@ -655,7 +676,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
                     rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
                     onClick={handleRunPreview}
                   >
-                    Periksa &amp; Preview File
+                    Periksa &amp; Pratinjau File
                   </Button>
                 </div>
               </div>
@@ -937,7 +958,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
 
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <Button variant="secondary" disabled={commitLoading} onClick={() => setWizardStep(2)}>
-                        Kembali ke Preview
+                        Kembali ke Pratinjau
                       </Button>
                       <Button
                         variant="success"
@@ -954,7 +975,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
                   <div className="space-y-5">
                     <div className="rounded-2xl border border-[var(--success)]/35 bg-[var(--success-soft)] p-5 flex flex-wrap items-start justify-between gap-4">
                       <div className="flex items-start gap-3">
-                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[var(--success)] text-white">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[var(--success)] text-[var(--success-ink)]">
                           <CheckCircle2 className="h-6 w-6" aria-hidden="true" />
                         </div>
                         <div>
@@ -1007,7 +1028,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
                         <h4 className="text-sm font-bold text-[var(--danger)]">
                           Rincian Baris yang Gagal ({commitResult.errors.length})
                         </h4>
-                        <TableContainer caption="Daftar error saat commit import" maxHeightClass="max-h-64">
+                        <TableContainer caption="Daftar baris gagal saat simpan import" maxHeightClass="max-h-64">
                           <thead>
                             <tr>
                               <th>Baris</th>
@@ -1099,7 +1120,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
                   leftIcon={<Download className="h-4 w-4" aria-hidden="true" />}
                   onClick={() => handleExport(meta)}
                 >
-                  Download .xlsx
+                  Unduh .xlsx
                 </Button>
               </Card>
             ))}

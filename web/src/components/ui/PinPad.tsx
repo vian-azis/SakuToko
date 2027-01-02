@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Delete, CornerDownLeft } from 'lucide-react';
 import { cn } from '../../lib/cn';
 
@@ -9,6 +10,7 @@ export interface PinPadProps {
   disabled?: boolean;
   label?: string;
   error?: string;
+  enableKeyboard?: boolean;
   className?: string;
 }
 
@@ -20,6 +22,7 @@ export function PinPad({
   disabled = false,
   label = 'Masukkan PIN',
   error,
+  enableKeyboard = false,
   className,
 }: PinPadProps) {
   const pushDigit = (digit: string) => {
@@ -40,6 +43,44 @@ export function PinPad({
     if (disabled) return;
     onChange('');
   };
+
+  useEffect(() => {
+    if (!enableKeyboard || disabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      if (/^\d$/.test(e.key)) {
+        e.preventDefault();
+        if (value.length < maxLength) {
+          const next = value + e.key;
+          onChange(next);
+          if (next.length === maxLength && onSubmit) onSubmit(next);
+        }
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        if (value.length > 0) onChange(value.slice(0, -1));
+      } else if (e.key === 'Escape') {
+        if (value.length > 0) {
+          e.preventDefault();
+          onChange('');
+        }
+      } else if (e.key === 'Enter' && onSubmit && value.length >= 4) {
+        e.preventDefault();
+        onSubmit(value);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [enableKeyboard, disabled, value, maxLength, onChange, onSubmit]);
 
   return (
     <div className={cn('flex flex-col items-center gap-3', className)}>

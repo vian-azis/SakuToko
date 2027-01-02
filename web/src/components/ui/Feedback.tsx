@@ -86,7 +86,7 @@ export function ToastViewport({
 
   return (
     <div
-      className="tl-toast-viewport fixed top-[4.5rem] right-4 z-50 flex flex-col gap-2 w-[min(calc(100vw-2rem),24rem)] pointer-events-none"
+      className="tl-toast-viewport fixed bottom-20 inset-x-3 sm:bottom-auto sm:top-4 sm:left-auto sm:right-4 z-50 flex flex-col gap-2 sm:w-[min(calc(100vw-2rem),24rem)] pointer-events-none"
       aria-live="polite"
       aria-atomic="false"
     >

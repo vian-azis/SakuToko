@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Barcode,
@@ -40,6 +40,7 @@ import {
   EmptyState,
   Input,
   Pagination,
+  RupiahInput,
   Select,
   Skeleton,
   Spinner,
@@ -163,6 +164,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
   const [mediaStats, setMediaStats] = useState<MediaSaveResult | null>(null);
   const [barcodeSvg, setBarcodeSvg] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const editReqIdRef = useRef(0);
 
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
@@ -214,6 +216,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
         page,
         page_size: pageSize,
       }),
+    placeholderData: keepPreviousData,
   });
 
   const products = productsQuery.data?.items ?? [];
@@ -280,6 +283,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
   };
 
   const openEditModal = async (p: Product) => {
+    const reqId = ++editReqIdRef.current;
     setEditingId(p.id);
     setModalTab('info');
     setMediaStats(null);
@@ -287,6 +291,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
     setLoadingDetail(true);
     try {
       const detail = await api.products.get(p.id);
+      if (editReqIdRef.current !== reqId) return;
       setForm({
         sku: detail.sku,
         barcode: detail.barcode ?? '',
@@ -324,11 +329,12 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
         })),
       });
     } catch (err) {
+      if (editReqIdRef.current !== reqId) return;
       const msg = err instanceof ApiError ? err.message : 'Gagal memuat detail produk.';
       addToast({ title: 'Gagal membuka produk', description: msg, tone: 'error' });
       setModalOpen(false);
     } finally {
-      setLoadingDetail(false);
+      if (editReqIdRef.current === reqId) setLoadingDetail(false);
     }
   };
 
@@ -368,7 +374,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Gagal mengunggah gambar.';
-      addToast({ title: 'Upload foto gagal', description: msg, tone: 'error' });
+      addToast({ title: 'Unggah foto gagal', description: msg, tone: 'error' });
     } finally {
       setUploadingImage(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -380,6 +386,21 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
     if (!form.name.trim()) {
       setModalTab('info');
       addToast({ title: 'Nama produk wajib diisi', tone: 'warning' });
+      return;
+    }
+    const validBundleItems = form.bundle_items
+      .filter((b) => b.component_product_id && b.qty > 0)
+      .map((b) => ({
+        component_product_id: b.component_product_id,
+        qty: Number(b.qty),
+      }));
+    if (form.is_bundle && validBundleItems.length === 0) {
+      setModalTab('bundle');
+      addToast({
+        title: 'Pilih minimal 1 komponen paket',
+        description: 'Produk paket membutuhkan daftar barang penyusunnya.',
+        tone: 'warning',
+      });
       return;
     }
 
@@ -401,14 +422,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       thumb_path: form.thumb_path,
       is_active: form.is_active,
       is_bundle: form.is_bundle,
-      bundle_items: form.is_bundle
-        ? form.bundle_items
-            .filter((b) => b.component_product_id && b.qty > 0)
-            .map((b) => ({
-              component_product_id: b.component_product_id,
-              qty: Number(b.qty),
-            }))
-        : [],
+      bundle_items: form.is_bundle ? validBundleItems : [],
       units: form.units
         .filter((u) => u.unit_name.trim() && u.conversion_factor > 0)
         .map((u) => ({
@@ -442,6 +456,9 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
       void queryClient.invalidateQueries({ queryKey: ['categories'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      void queryClient.invalidateQueries({ queryKey: ['bundle-candidates'] });
+      void queryClient.invalidateQueries({ queryKey: ['inventory-products-lookup'] });
+      void queryClient.invalidateQueries({ queryKey: ['reorder-suggestions'] });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Gagal menyimpan produk.';
       addToast({ title: 'Gagal menyimpan produk', description: msg, tone: 'error' });
@@ -468,6 +485,10 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
       setDeleteTarget(null);
       void queryClient.invalidateQueries({ queryKey: ['products'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['categories'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      void queryClient.invalidateQueries({ queryKey: ['bundle-candidates'] });
+      void queryClient.invalidateQueries({ queryKey: ['inventory-products-lookup'] });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Gagal menonaktifkan produk.';
       addToast({ title: 'Gagal menghapus produk', description: msg, tone: 'error' });
@@ -617,11 +638,14 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
             <Select
               aria-label="Urutkan produk"
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
+              onChange={(e) => {
+                setSortBy(e.target.value);
+                setPage(1);
+              }}
             >
               <option value="newest">Urutkan: Terbaru Ditambahkan</option>
               <option value="updated_desc">Urutkan: Terbaru Diubah</option>
-              <option value="name">Urutkan: Nama A–Z</option>
+              <option value="name">Urutkan: Nama A-Z</option>
               <option value="stock_asc">Urutkan: Stok Terendah</option>
               <option value="price_desc">Urutkan: Harga Tertinggi</option>
               <option value="price_asc">Urutkan: Harga Terendah</option>
@@ -697,7 +721,24 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
             </span>
           </div>
         )}
-        {productsQuery.isLoading ? (
+        {productsQuery.isError ? (
+          <div className="p-6">
+            <EmptyState
+              icon={<AlertTriangle className="h-6 w-6" />}
+              title="Gagal memuat katalog produk"
+              description={
+                productsQuery.error instanceof Error
+                  ? productsQuery.error.message
+                  : 'Periksa koneksi ke server lokal.'
+              }
+              action={
+                <Button variant="secondary" onClick={() => void productsQuery.refetch()}>
+                  Coba Lagi
+                </Button>
+              }
+            />
+          </div>
+        ) : productsQuery.isLoading ? (
           <div className="p-4 space-y-2.5">
             {Array.from({ length: 6 }).map((_, i) => (
               <Skeleton key={i} className="h-12 w-full" />
@@ -1060,7 +1101,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                       className="font-mono"
                     />
                     <Button variant="outline" onClick={() => void handleAutoBarcode()}>
-                      Auto EAN-13
+                      Buat Otomatis
                     </Button>
                   </div>
                   <p className="mt-1 text-[11px] text-[var(--ink-subtle)]">
@@ -1069,7 +1110,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                 </div>
 
                 <div className="md:col-span-3 flex flex-col gap-1">
-                  <span className="text-sm font-medium text-[var(--ink)]">Preview Barcode</span>
+                  <span className="text-sm font-medium text-[var(--ink)]">Pratinjau Barcode</span>
                   <div className="h-10 w-full rounded-[10px] border border-[var(--border)] bg-white flex items-center justify-center px-2 overflow-hidden">
                     {barcodeSvg ? (
                       <div
@@ -1086,43 +1127,38 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                 {canSeeCost && (
                   <>
                     <div className="md:col-span-3">
-                      <Input
-                        label="HPP Rata-rata (Rp)"
-                        type="number"
-                        min="0"
+                      <RupiahInput
+                        label="Harga Beli Rata-rata (HPP)"
+                        leftAddon="Rp"
                         value={form.buy_price_avg}
-                        onChange={(e) =>
+                        onValueChange={(_, digits) =>
                           setForm((f) => ({
                             ...f,
-                            buy_price_avg: e.target.value,
-                            buy_price_last: editingId ? f.buy_price_last : e.target.value,
+                            buy_price_avg: digits,
+                            buy_price_last: editingId ? f.buy_price_last : digits,
                           }))
                         }
-                        className="tabular-nums"
                       />
                     </div>
                     <div className="md:col-span-3">
-                      <Input
+                      <RupiahInput
                         label="Harga Beli Terakhir"
-                        type="number"
-                        min="0"
+                        leftAddon="Rp"
                         value={form.buy_price_last}
-                        onChange={(e) => setForm((f) => ({ ...f, buy_price_last: e.target.value }))}
-                        className="tabular-nums"
+                        onValueChange={(_, digits) => setForm((f) => ({ ...f, buy_price_last: digits }))}
                       />
                     </div>
                   </>
                 )}
 
                 <div className={canSeeCost ? 'md:col-span-3' : 'md:col-span-6'}>
-                  <Input
-                    label="Harga Jual (Rp)"
-                    type="number"
-                    min="0"
+                  <RupiahInput
+                    label="Harga Jual"
+                    leftAddon="Rp"
                     required
                     value={form.sell_price}
-                    onChange={(e) => setForm((f) => ({ ...f, sell_price: e.target.value }))}
-                    className="tabular-nums font-bold"
+                    onValueChange={(_, digits) => setForm((f) => ({ ...f, sell_price: digits }))}
+                    className="font-bold"
                   />
                 </div>
 
@@ -1219,7 +1255,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                         setForm((f) => ({ ...f, is_bundle: next }));
                       }}
                     />
-                    Paket / Bundle
+                    Produk Paket
                   </label>
                 </div>
               </div>
@@ -1291,7 +1327,7 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                       <p className="text-xs text-[var(--ink-muted)]">
                         Resolusi akhir: {mediaStats.width}×{mediaStats.height} px · Thumb:{' '}
                         {formatBytes(mediaStats.thumb_bytes)}
-                        {mediaStats.deduplicated ? ' · File sudah ada (dideduplikasi).' : ''}
+                        {mediaStats.deduplicated ? ' · Foto sudah tersimpan sebelumnya.' : ''}
                       </p>
                     </div>
                   )}
@@ -1391,19 +1427,17 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                           />
                         </div>
                         <div className="col-span-5 sm:col-span-3">
-                          <Input
-                            label="Harga Jual (Rp)"
-                            type="number"
-                            min="0"
+                          <RupiahInput
+                            label="Harga Jual"
+                            leftAddon="Rp"
                             value={u.sell_price}
-                            onChange={(e) => {
-                              const val = parseFloat(e.target.value) || 0;
+                            onValueChange={(val) => {
                               setForm((f) => ({
                                 ...f,
                                 units: f.units.map((x, i) => (i === idx ? { ...x, sell_price: val } : x)),
                               }));
                             }}
-                            className="tabular-nums font-bold"
+                            className="font-bold"
                           />
                         </div>
                         <div className="col-span-1 flex justify-end">
@@ -1508,19 +1542,17 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
                           />
                         </div>
                         <div className="col-span-6 sm:col-span-3">
-                          <Input
-                            label="Harga Spesial (Rp)"
-                            type="number"
-                            min="0"
+                          <RupiahInput
+                            label="Harga Grosir"
+                            leftAddon="Rp"
                             value={t.price}
-                            onChange={(e) => {
-                              const val = parseFloat(e.target.value) || 0;
+                            onValueChange={(val) => {
                               setForm((f) => ({
                                 ...f,
                                 price_tiers: f.price_tiers.map((x, i) => (i === idx ? { ...x, price: val } : x)),
                               }));
                             }}
-                            className="tabular-nums font-bold"
+                            className="font-bold"
                           />
                         </div>
                         <div className="col-span-5 sm:col-span-3">
@@ -1812,20 +1844,20 @@ export default function ProductsPage({ onNavigate }: { onNavigate?: (route: NavR
             </div>
           </div>
 
-          <div className="lg:col-span-7 rounded-xl border border-[var(--border)] bg-neutral-100 p-3 min-h-[360px] flex flex-col">
+          <div className="lg:col-span-7 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 min-h-[360px] flex flex-col">
             {labelLoading ? (
               <div className="flex-1 flex items-center justify-center">
                 <Spinner label="Menyiapkan lembaran stiker..." />
               </div>
             ) : labelHtml ? (
               <iframe
-                title="Preview label barcode"
+                title="Pratinjau label barcode"
                 srcDoc={labelHtml}
                 sandbox=""
-                className="w-full h-[380px] rounded-lg border border-neutral-300 bg-white"
+                className="w-full h-[380px] rounded-lg border border-[var(--border-strong)] bg-white"
               />
             ) : (
-              <p className="text-xs text-neutral-600 m-auto">Preview stiker belum tersedia.</p>
+              <p className="text-xs text-[var(--ink-muted)] m-auto">Pratinjau stiker belum tersedia.</p>
             )}
           </div>
         </div>

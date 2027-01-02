@@ -2,10 +2,14 @@ use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Algorithm, Argon2, Params, Version,
 };
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::json;
 
-use crate::db::{new_id, now_iso, record_stock_movement, today_ymd, write_audit, Database};
+use crate::db::{
+    date_range_upper_exclusive, new_id, now_iso, record_stock_movement, today_ymd, write_audit,
+    Database,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AuditFilter, AuditLog, AuthContext, CreateUserRequest, LoginPasswordRequest, LoginPinRequest,
@@ -391,9 +395,14 @@ pub fn create_user(db: &Database, actor: &AuthContext, req: &CreateUserRequest) 
         ));
     }
     let username = req.username.trim().to_lowercase();
-    if username.len() < 3 {
+    if username.len() < 3
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
         return Err(AppError::Validation(
-            "Username minimal 3 karakter.".to_string(),
+            "Username minimal 3 karakter (huruf, angka, titik, garis bawah, atau tanda hubung)."
+                .to_string(),
         ));
     }
     let full_name = req.full_name.trim();
@@ -577,12 +586,12 @@ pub fn list_audit_logs(db: &Database, filter: &AuditFilter) -> AppResult<PagedRe
             args.push(Box::new(user_id.to_string()));
         }
         if let Some(df) = filter.date_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("substr(created_at, 1, 10) >= ?".to_string());
+            clauses.push("created_at >= ?".to_string());
             args.push(Box::new(df.to_string()));
         }
         if let Some(dt) = filter.date_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("substr(created_at, 1, 10) <= ?".to_string());
-            args.push(Box::new(dt.to_string()));
+            clauses.push("created_at < ?".to_string());
+            args.push(Box::new(date_range_upper_exclusive(dt)));
         }
 
         let where_sql = if clauses.is_empty() {
@@ -652,6 +661,24 @@ fn map_paired_device(row: &Row<'_>) -> rusqlite::Result<PairedDevice> {
     })
 }
 
+fn normalize_utc_iso(raw: &str) -> String {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .map(|dt| {
+            dt.with_timezone(&Utc)
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        })
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
+fn is_timestamp_expired(expires_at: &str, now_utc: DateTime<Utc>, now_iso_str: &str) -> bool {
+    if let Ok(exp_dt) = DateTime::parse_from_rfc3339(expires_at.trim()) {
+        exp_dt.with_timezone(&Utc) < now_utc
+    } else {
+        expires_at.trim() < now_iso_str
+    }
+}
+
 pub fn create_pairing_code_record(
     db: &Database,
     code_hmac: &str,
@@ -660,14 +687,36 @@ pub fn create_pairing_code_record(
     created_by: &str,
     expires_at: &str,
 ) -> AppResult<PairingCodeRecord> {
+    if code_hmac.trim().is_empty() {
+        return Err(AppError::Validation(
+            "Kode pairing tidak valid.".to_string(),
+        ));
+    }
     let id = new_id();
     let now = now_iso();
+    let normalized_expires = normalize_utc_iso(expires_at);
+    let prune_before = (Utc::now() - Duration::hours(24))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let perms_json = serde_json::to_string(permissions)?;
     db.with_conn(|conn| {
+        // Bersihkan kode pairing kadaluwarsa lama agar tabel tetap ramping
+        let _ = conn.execute(
+            "DELETE FROM pairing_codes WHERE used_at IS NULL AND expires_at < ?1",
+            params![prune_before],
+        );
         conn.execute(
             "INSERT INTO pairing_codes (id, code_hmac, role, permissions_json, created_by, expires_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, code_hmac, role.as_str(), perms_json, created_by, expires_at, now],
+            params![
+                id,
+                code_hmac,
+                role.as_str(),
+                perms_json,
+                created_by,
+                normalized_expires,
+                now
+            ],
         )?;
         Ok(PairingCodeRecord {
             id,
@@ -675,7 +724,7 @@ pub fn create_pairing_code_record(
             role,
             permissions: permissions.to_vec(),
             created_by: Some(created_by.to_string()),
-            expires_at: expires_at.to_string(),
+            expires_at: normalized_expires,
             used_at: None,
             used_by_device_id: None,
             created_at: now,
@@ -692,7 +741,13 @@ pub fn consume_pairing_code_and_register_device(
     ip_address: &str,
     user_agent: &str,
 ) -> AppResult<PairedDevice> {
-    let now = now_iso();
+    if code_hmac.trim().is_empty() || token_hash.trim().is_empty() {
+        return Err(AppError::Unauthorized(
+            "Kode pairing atau token perangkat tidak valid.".to_string(),
+        ));
+    }
+    let now_utc = Utc::now();
+    let now = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     db.with_tx(|tx| {
         struct PairingCodeLookup {
             id: String,
@@ -737,7 +792,7 @@ pub fn consume_pairing_code_and_register_device(
                     .to_string(),
             ));
         }
-        if expires_at < now {
+        if is_timestamp_expired(&expires_at, now_utc, &now) {
             return Err(AppError::Unauthorized(
                 "Kode pairing sudah kedaluwarsa. Silakan buat QR baru di komputer kasir."
                     .to_string(),
@@ -751,10 +806,17 @@ pub fn consume_pairing_code_and_register_device(
             device_name.trim()
         };
 
-        tx.execute(
-            "UPDATE pairing_codes SET used_at = ?1, used_by_device_id = ?2 WHERE id = ?3",
+        let updated = tx.execute(
+            "UPDATE pairing_codes SET used_at = ?1, used_by_device_id = ?2
+             WHERE id = ?3 AND used_at IS NULL",
             params![now, device_id, code_id],
         )?;
+        if updated != 1 {
+            return Err(AppError::Unauthorized(
+                "Kode pairing ini sudah pernah digunakan. Silakan buat QR baru di komputer kasir."
+                    .to_string(),
+            ));
+        }
 
         tx.execute(
             "INSERT INTO paired_devices (

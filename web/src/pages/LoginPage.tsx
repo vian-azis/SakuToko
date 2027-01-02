@@ -209,6 +209,7 @@ export function LoginPage({ storeName, onSuccess }: LoginPageProps) {
                     }}
                     onSubmit={handlePinSubmit}
                     disabled={loading}
+                    enableKeyboard
                     label="Masukkan PIN"
                     error={error ?? undefined}
                   />

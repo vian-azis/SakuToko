@@ -2,8 +2,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::json;
 
 use crate::db::{
-    new_id, next_doc_no, now_iso, record_stock_movement, round_qty, today_ymd, write_audit,
-    Database,
+    date_range_upper_exclusive, new_id, next_doc_no, now_iso, record_stock_movement, round_qty,
+    today_ymd, write_audit, Database,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -140,15 +140,20 @@ pub fn create_purchase(
                     "Harga beli tidak boleh negatif.".to_string(),
                 ));
             }
-            let prod: Option<(String, String, String, f64, i64)> = tx
+            let prod: Option<(String, String, String, f64, i64, i64)> = tx
                 .query_row(
-                    "SELECT id, name, base_unit, stock_qty, buy_price_avg FROM products WHERE id = ?1",
+                    "SELECT id, name, base_unit, stock_qty, buy_price_avg, is_bundle FROM products WHERE id = ?1",
                     params![input.product_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            let (pid, pname, base_unit, _stock, _avg) = prod
+            let (pid, pname, base_unit, _stock, _avg, is_bundle) = prod
                 .ok_or_else(|| AppError::NotFound("Produk dalam pembelian tidak ditemukan.".to_string()))?;
+            if is_bundle != 0 {
+                return Err(AppError::Validation(format!(
+                    "Produk paket \"{pname}\" tidak dapat dibeli langsung. Catat pembelian pada produk komponennya."
+                )));
+            }
 
             let mut unit_name = base_unit.clone();
             let mut factor = 1.0f64;
@@ -366,12 +371,12 @@ pub fn list_purchases(
         let mut clauses = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(df) = date_from.map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("substr(created_at, 1, 10) >= ?".to_string());
+            clauses.push("created_at >= ?".to_string());
             args.push(Box::new(df.to_string()));
         }
         if let Some(dt) = date_to.map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("substr(created_at, 1, 10) <= ?".to_string());
-            args.push(Box::new(dt.to_string()));
+            clauses.push("created_at < ?".to_string());
+            args.push(Box::new(date_range_upper_exclusive(dt)));
         }
         if let Some(sid) = supplier_id.map(str::trim).filter(|s| !s.is_empty()) {
             clauses.push("supplier_id = ?".to_string());
@@ -428,14 +433,19 @@ pub fn adjust_stock(
 
     let now = now_iso();
     db.with_tx(|tx| {
-        let (name, cur_stock, cur_avg): (String, f64, i64) = tx
+        let (name, cur_stock, cur_avg, is_bundle): (String, f64, i64, i64) = tx
             .query_row(
-                "SELECT name, stock_qty, buy_price_avg FROM products WHERE id = ?1",
+                "SELECT name, stock_qty, buy_price_avg, is_bundle FROM products WHERE id = ?1",
                 params![req.product_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| AppError::NotFound("Produk tidak ditemukan.".to_string()))?;
+        if is_bundle != 0 {
+            return Err(AppError::Validation(format!(
+                "Stok produk paket \"{name}\" dihitung dari komponennya sehingga tidak dapat disesuaikan langsung."
+            )));
+        }
 
         let delta = round_qty(req.qty_delta);
         let new_stock = round_qty(cur_stock + delta);
@@ -512,7 +522,7 @@ pub fn list_stock_movements(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push("substr(sm.created_at, 1, 10) >= ?".to_string());
+            clauses.push("sm.created_at >= ?".to_string());
             args.push(Box::new(df.to_string()));
         }
         if let Some(dt) = filter
@@ -521,8 +531,8 @@ pub fn list_stock_movements(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push("substr(sm.created_at, 1, 10) <= ?".to_string());
-            args.push(Box::new(dt.to_string()));
+            clauses.push("sm.created_at < ?".to_string());
+            args.push(Box::new(date_range_upper_exclusive(dt)));
         }
 
         let where_sql = if clauses.is_empty() {
@@ -734,14 +744,35 @@ pub fn upsert_opname_count(
             }
         }
 
-        let (sku, name, base_unit, sys_qty, unit_cost): (String, String, String, f64, i64) = tx
+        let (sku, name, base_unit, sys_qty, unit_cost, is_bundle): (
+            String,
+            String,
+            String,
+            f64,
+            i64,
+            i64,
+        ) = tx
             .query_row(
-                "SELECT sku, name, base_unit, stock_qty, buy_price_avg FROM products WHERE id = ?1",
+                "SELECT sku, name, base_unit, stock_qty, buy_price_avg, is_bundle FROM products WHERE id = ?1",
                 params![req.product_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or_else(|| AppError::NotFound("Produk tidak ditemukan.".to_string()))?;
+        if is_bundle != 0 {
+            return Err(AppError::Validation(format!(
+                "Produk paket \"{name}\" tidak memiliki stok fisik sendiri. Hitung stok produk komponennya."
+            )));
+        }
 
         let counted = round_qty(req.counted_qty);
         let diff_qty = round_qty(counted - sys_qty);
@@ -820,11 +851,12 @@ pub fn finalize_opname(
         let mut total_diff_qty = 0.0f64;
         let mut total_diff_value = 0i64;
         for item in &detail.items {
-            let cur_stock: f64 = tx.query_row(
-                "SELECT stock_qty FROM products WHERE id = ?1",
+            let (cur_stock, cur_cost): (f64, i64) = tx.query_row(
+                "SELECT stock_qty, buy_price_avg FROM products WHERE id = ?1",
                 params![item.product_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            let unit_cost = if cur_cost > 0 { cur_cost } else { item.unit_cost };
             let delta = round_qty(item.counted_qty - cur_stock);
             if delta.abs() > 0.0001 {
                 tx.execute(
@@ -838,7 +870,7 @@ pub fn finalize_opname(
                     cur_stock,
                     delta,
                     item.counted_qty,
-                    item.unit_cost,
+                    unit_cost,
                     Some("stock_opname"),
                     Some(opname_id),
                     Some(&detail.opname.opname_no),
@@ -846,10 +878,10 @@ pub fn finalize_opname(
                     actor,
                 )?;
             }
-            let diff_val = (delta * item.unit_cost as f64).round() as i64;
+            let diff_val = (delta * unit_cost as f64).round() as i64;
             tx.execute(
-                "UPDATE stock_opname_items SET system_qty = ?1, diff_qty = ?2, diff_value = ?3 WHERE id = ?4",
-                params![cur_stock, delta, diff_val, item.id],
+                "UPDATE stock_opname_items SET system_qty = ?1, diff_qty = ?2, unit_cost = ?3, diff_value = ?4 WHERE id = ?5",
+                params![cur_stock, delta, unit_cost, diff_val, item.id],
             )?;
             total_diff_qty = round_qty(total_diff_qty + delta);
             total_diff_value += diff_val;
@@ -981,27 +1013,132 @@ pub fn create_debt_payment(
         let bal_after = bal_before - req.amount;
 
         if party_type == "CUSTOMER" {
+            if let Some(sid) = req.sale_id.as_deref().filter(|s| !s.is_empty()) {
+                let sale_row: Option<(Option<String>, String, i64)> = tx
+                    .query_row(
+                        "SELECT customer_id, status, debt_amount FROM sales WHERE id = ?1",
+                        params![sid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let (sale_cid, sale_status, sale_debt) = sale_row.ok_or_else(|| {
+                    AppError::NotFound("Faktur penjualan untuk pelunasan kasbon tidak ditemukan.".to_string())
+                })?;
+                if sale_cid.as_deref() != Some(req.party_id.as_str()) {
+                    return Err(AppError::Validation(
+                        "Faktur tersebut bukan milik pelanggan yang dipilih.".to_string(),
+                    ));
+                }
+                if !matches!(sale_status.as_str(), "COMPLETED" | "PARTIAL_RETURN") {
+                    return Err(AppError::Validation(
+                        "Status faktur tidak valid untuk pembayaran kasbon.".to_string(),
+                    ));
+                }
+                if req.amount > sale_debt {
+                    return Err(AppError::Validation(format!(
+                        "Nominal bayar (Rp {}) melebihi sisa kasbon pada faktur ini (Rp {sale_debt}).",
+                        req.amount
+                    )));
+                }
+                tx.execute(
+                    "UPDATE sales SET debt_amount = debt_amount - ?1, paid_total = paid_total + ?1, updated_at = ?2 WHERE id = ?3",
+                    params![req.amount, now, sid],
+                )?;
+            } else {
+                // Alokasikan pembayaran gelondongan secara FIFO ke faktur kasbon yang jatuh tempo paling awal
+                let mut remaining = req.amount;
+                let unpaid: Vec<(String, i64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, debt_amount FROM sales
+                         WHERE customer_id = ?1
+                           AND status IN ('COMPLETED', 'PARTIAL_RETURN')
+                           AND debt_amount > 0
+                         ORDER BY (due_date IS NULL) ASC, due_date ASC, created_at ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![req.party_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    rows
+                };
+                for (sid, sdebt) in unpaid {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let apply = remaining.min(sdebt);
+                    tx.execute(
+                        "UPDATE sales SET debt_amount = debt_amount - ?1, paid_total = paid_total + ?1, updated_at = ?2 WHERE id = ?3",
+                        params![apply, now, sid],
+                    )?;
+                    remaining -= apply;
+                }
+            }
             tx.execute(
                 "UPDATE customers SET total_debt = ?1, updated_at = ?2 WHERE id = ?3",
                 params![bal_after, now, req.party_id],
             )?;
-            if let Some(sid) = req.sale_id.as_deref().filter(|s| !s.is_empty()) {
-                tx.execute(
-                    "UPDATE sales SET debt_amount = MAX(0, debt_amount - ?1), paid_total = paid_total + ?1, updated_at = ?2 WHERE id = ?3",
-                    params![req.amount, now, sid],
-                )?;
-            }
         } else {
+            if let Some(pid) = req.purchase_id.as_deref().filter(|s| !s.is_empty()) {
+                let po_row: Option<(Option<String>, String, i64)> = tx
+                    .query_row(
+                        "SELECT supplier_id, status, debt_amount FROM purchases WHERE id = ?1",
+                        params![pid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let (po_sid, po_status, po_debt) = po_row.ok_or_else(|| {
+                    AppError::NotFound("Dokumen pembelian untuk pelunasan hutang tidak ditemukan.".to_string())
+                })?;
+                if po_sid.as_deref() != Some(req.party_id.as_str()) {
+                    return Err(AppError::Validation(
+                        "Dokumen pembelian tersebut bukan milik suplier yang dipilih.".to_string(),
+                    ));
+                }
+                if po_status != "RECEIVED" {
+                    return Err(AppError::Validation(
+                        "Status dokumen pembelian tidak valid untuk pelunasan hutang.".to_string(),
+                    ));
+                }
+                if req.amount > po_debt {
+                    return Err(AppError::Validation(format!(
+                        "Nominal bayar (Rp {}) melebihi sisa hutang pada pembelian ini (Rp {po_debt}).",
+                        req.amount
+                    )));
+                }
+                tx.execute(
+                    "UPDATE purchases SET debt_amount = debt_amount - ?1, paid_amount = paid_amount + ?1 WHERE id = ?2",
+                    params![req.amount, pid],
+                )?;
+            } else {
+                let mut remaining = req.amount;
+                let unpaid: Vec<(String, i64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, debt_amount FROM purchases
+                         WHERE supplier_id = ?1
+                           AND status = 'RECEIVED'
+                           AND debt_amount > 0
+                         ORDER BY (due_date IS NULL) ASC, due_date ASC, created_at ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![req.party_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    rows
+                };
+                for (pid, pdebt) in unpaid {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let apply = remaining.min(pdebt);
+                    tx.execute(
+                        "UPDATE purchases SET debt_amount = debt_amount - ?1, paid_amount = paid_amount + ?1 WHERE id = ?2",
+                        params![apply, pid],
+                    )?;
+                    remaining -= apply;
+                }
+            }
             tx.execute(
                 "UPDATE suppliers SET total_debt = ?1, updated_at = ?2 WHERE id = ?3",
                 params![bal_after, now, req.party_id],
             )?;
-            if let Some(pid) = req.purchase_id.as_deref().filter(|s| !s.is_empty()) {
-                tx.execute(
-                    "UPDATE purchases SET debt_amount = MAX(0, debt_amount - ?1), paid_amount = paid_amount + ?1 WHERE id = ?2",
-                    params![req.amount, pid],
-                )?;
-            }
         }
 
         let shift_id = get_active_shift_conn(tx, &actor.user_id)?.map(|s| s.id);

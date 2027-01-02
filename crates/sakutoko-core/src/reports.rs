@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use chrono::{Duration, Local, NaiveDate};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 
-use crate::db::{today_ymd, Database};
+use crate::db::{date_range_upper_exclusive, today_ymd, Database};
 use crate::error::AppResult;
 use crate::models::{
     CashierPerformanceRow, CategoryAmountRow, DailyRevenuePoint, DashboardSummary,
@@ -36,6 +36,7 @@ fn resolve_date_range(filter: &ReportFilter) -> (String, String) {
 
 pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<DashboardSummary> {
     let (period_from, period_to) = resolve_date_range(filter);
+    let period_to_excl = date_range_upper_exclusive(&period_to);
     let today = today_ymd();
     let exp_cutoff = (Local::now().date_naive() + Duration::days(30))
         .format("%Y-%m-%d")
@@ -45,7 +46,8 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
         .to_string();
 
     db.with_conn(|conn| {
-        let (revenue_total, transactions_count, hpp_total, returns_total, tax_total): (
+        let (revenue_total, transactions_count, hpp_total, returns_total, tax_total, change_total): (
+            i64,
             i64,
             i64,
             i64,
@@ -57,20 +59,32 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
                 COUNT(*),
                 COALESCE(SUM(hpp_total), 0),
                 COALESCE(SUM(returned_amount), 0),
-                COALESCE(SUM(tax_amount), 0)
+                COALESCE(SUM(tax_amount), 0),
+                COALESCE(SUM(change_amount), 0)
              FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2",
-            params![period_from, period_to],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+               AND created_at >= ?1 AND created_at < ?2",
+            params![period_from, period_to_excl],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )?;
 
         let returned_hpp: i64 = conn.query_row(
             "SELECT CAST(COALESCE(ROUND(SUM(sri.base_qty * sri.unit_cost_snapshot)), 0) AS INTEGER)
              FROM sale_return_items sri
              JOIN sale_returns sr ON sr.id = sri.return_id
-             WHERE substr(sr.created_at, 1, 10) BETWEEN ?1 AND ?2",
-            params![period_from, period_to],
+             JOIN sales s ON s.id = sr.sale_id
+             WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+               AND sr.created_at >= ?1 AND sr.created_at < ?2",
+            params![period_from, period_to_excl],
             |r| r.get(0),
         )?;
 
@@ -79,17 +93,14 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
         let gross_profit = net_sales_ex_tax - net_hpp;
         let _ = returns_total;
 
-        let expenses_total: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(amount), 0) FROM cash_entries
-             WHERE entry_type = 'EXPENSE' AND entry_date BETWEEN ?1 AND ?2",
+        let (expenses_total, other_income): (i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN entry_type = 'EXPENSE' THEN amount ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN entry_type = 'INCOME' THEN amount ELSE 0 END), 0)
+             FROM cash_entries
+             WHERE entry_date >= ?1 AND entry_date <= ?2",
             params![period_from, period_to],
-            |r| r.get(0),
-        )?;
-        let other_income: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(amount), 0) FROM cash_entries
-             WHERE entry_type = 'INCOME' AND entry_date BETWEEN ?1 AND ?2",
-            params![period_from, period_to],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let net_profit = gross_profit + other_income - expenses_total;
         let avg_basket = if transactions_count > 0 {
@@ -104,7 +115,8 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             |r| r.get(0),
         )?;
         let low_stock_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM products INDEXED BY idx_products_low_stock WHERE is_active = 1 AND stock_qty <= min_stock AND is_bundle = 0",
+            "SELECT COUNT(*) FROM products INDEXED BY idx_products_low_stock_nonbundle
+             WHERE is_active = 1 AND is_bundle = 0 AND stock_qty <= min_stock",
             [],
             |r| r.get(0),
         )?;
@@ -139,11 +151,11 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
                     COUNT(*) AS cnt
              FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND created_at >= ?1 AND created_at < ?2
              GROUP BY d ORDER BY d ASC",
         )?;
         let daily_series = ds_stmt
-            .query_map(params![period_from, period_to], |r| {
+            .query_map(params![period_from, period_to_excl], |r| {
                 let rev: i64 = r.get(1)?;
                 let hpp: i64 = r.get(2)?;
                 let tax: i64 = r.get(3)?;
@@ -157,23 +169,24 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        // Top 10 products
+        // Top 10 products (prorated for partial returns)
         let mut tp_stmt = conn.prepare(
             "SELECT si.product_id, si.product_sku, si.product_name, p.base_unit,
-                    SUM(si.base_qty - si.returned_qty * si.conversion_factor) AS qty_sold,
-                    SUM(si.line_total) AS rev,
-                    CAST(COALESCE(ROUND(SUM(si.line_total - si.base_qty * si.unit_cost_snapshot)), 0) AS INTEGER) AS gp
-             FROM sale_items si
-             JOIN sales s ON s.id = si.sale_id
+                    SUM(MAX(0.0, si.base_qty - si.returned_qty * si.conversion_factor)) AS qty_sold,
+                    CAST(COALESCE(ROUND(SUM(si.line_total * MAX(0.0, (si.qty - si.returned_qty) / si.qty))), 0) AS INTEGER) AS rev,
+                    CAST(COALESCE(ROUND(SUM((si.line_total - si.base_qty * si.unit_cost_snapshot) * MAX(0.0, (si.qty - si.returned_qty) / si.qty))), 0) AS INTEGER) AS gp
+             FROM sales s
+             JOIN sale_items si ON si.sale_id = s.id
              JOIN products p ON p.id = si.product_id
              WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(s.created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND s.created_at >= ?1 AND s.created_at < ?2
              GROUP BY si.product_id
+             HAVING qty_sold > 0.0001
              ORDER BY rev DESC
              LIMIT 10",
         )?;
         let top_products = tp_stmt
-            .query_map(params![period_from, period_to], |r| {
+            .query_map(params![period_from, period_to_excl], |r| {
                 Ok(TopProductRow {
                     product_id: r.get(0)?,
                     product_sku: r.get(1)?,
@@ -186,19 +199,32 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        // Slow moving (no sales in last 30 days)
+        // Slow moving (no sales in last 30 days) - avoids full historical sale_items join
         let mut sm_stmt = conn.prepare(
-            "SELECT p.id, p.sku, p.name, p.base_unit, p.stock_qty,
-                    CAST(ROUND(p.stock_qty * p.buy_price_avg) AS INTEGER) AS stock_val,
-                    MAX(s.created_at) AS last_sold
-             FROM products p
-             LEFT JOIN sale_items si ON si.product_id = p.id
-             LEFT JOIN sales s ON s.id = si.sale_id AND s.status IN ('COMPLETED', 'PARTIAL_RETURN')
-             WHERE p.is_active = 1 AND p.stock_qty > 0
-             GROUP BY p.id
-             HAVING last_sold IS NULL OR substr(last_sold, 1, 10) < ?1
-             ORDER BY stock_val DESC
-             LIMIT 10",
+            "WITH recent_sold AS (
+                SELECT DISTINCT si.product_id
+                FROM sales s
+                JOIN sale_items si ON si.sale_id = s.id
+                WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN')
+                  AND s.created_at >= ?1
+             ),
+             candidates AS (
+                SELECT p.id, p.sku, p.name, p.base_unit, p.stock_qty,
+                       CAST(ROUND(p.stock_qty * p.buy_price_avg) AS INTEGER) AS stock_val
+                FROM products p
+                WHERE p.is_active = 1 AND p.is_bundle = 0 AND p.stock_qty > 0
+                  AND p.id NOT IN (SELECT product_id FROM recent_sold)
+                ORDER BY stock_val DESC
+                LIMIT 10
+             )
+             SELECT c.id, c.sku, c.name, c.base_unit, c.stock_qty, c.stock_val,
+                    (SELECT MAX(s2.created_at)
+                     FROM sale_items si2
+                     JOIN sales s2 ON s2.id = si2.sale_id
+                     WHERE si2.product_id = c.id
+                       AND s2.status IN ('COMPLETED', 'PARTIAL_RETURN')) AS last_sold
+             FROM candidates c
+             ORDER BY c.stock_val DESC",
         )?;
         let slow_moving = sm_stmt
             .query_map(params![slow_cutoff], |r| {
@@ -214,11 +240,11 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        // Low stock alerts (backed by partial index idx_products_low_stock)
+        // Low stock alerts (backed by partial index idx_products_low_stock_nonbundle)
         let mut ls_stmt = conn.prepare(
             "SELECT id, sku, name, base_unit, stock_qty, min_stock, rack_location
-             FROM products INDEXED BY idx_products_low_stock
-             WHERE is_active = 1 AND stock_qty <= min_stock AND is_bundle = 0
+             FROM products INDEXED BY idx_products_low_stock_nonbundle
+             WHERE is_active = 1 AND is_bundle = 0 AND stock_qty <= min_stock
              ORDER BY (stock_qty - min_stock) ASC
              LIMIT 12",
         )?;
@@ -319,17 +345,17 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             let parsed_to = NaiveDate::parse_from_str(&period_to, "%Y-%m-%d").ok();
             if let (Some(pf), Some(pt)) = (parsed_from, parsed_to) {
                 let span_days = (pt - pf).num_days().max(0) + 1;
-                let prev_to = (pf - Duration::days(1)).format("%Y-%m-%d").to_string();
                 let prev_from = (pf - Duration::days(span_days))
                     .format("%Y-%m-%d")
                     .to_string();
+                let prev_to_excl = pf.format("%Y-%m-%d").to_string();
                 let (prev_rev, prev_cnt): (i64, i64) = conn.query_row(
                     "SELECT CAST(COALESCE(SUM(grand_total - returned_amount), 0) AS INTEGER),
                             COUNT(*)
                      FROM sales
                      WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-                       AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2",
-                    params![prev_from, prev_to],
+                       AND created_at >= ?1 AND created_at < ?2",
+                    params![prev_from, prev_to_excl],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 let pct = if prev_rev > 0 {
@@ -343,27 +369,35 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             }
         };
 
-        // Payment method breakdown for period (real recorded payments)
+        // Payment method breakdown for period (real net collected payments, subtracting cash change)
         let mut pm_stmt = conn.prepare(
             "SELECT sp.method,
                     CAST(COALESCE(SUM(sp.amount), 0) AS INTEGER) AS total_amt,
                     COUNT(DISTINCT sp.sale_id) AS tx_cnt
-             FROM sale_payments sp
-             JOIN sales s ON s.id = sp.sale_id
+             FROM sales s
+             JOIN sale_payments sp ON sp.sale_id = s.id
              WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(s.created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND s.created_at >= ?1 AND s.created_at < ?2
              GROUP BY sp.method
              ORDER BY total_amt DESC",
         )?;
-        let payment_breakdown = pm_stmt
-            .query_map(params![period_from, period_to], |r| {
+        let mut payment_breakdown = pm_stmt
+            .query_map(params![period_from, period_to_excl], |r| {
+                let method: String = r.get(0)?;
+                let raw_amt: i64 = r.get(1)?;
+                let amount = if method == "CASH" {
+                    (raw_amt - change_total).max(0)
+                } else {
+                    raw_amt
+                };
                 Ok(PaymentMethodSummary {
-                    method: r.get(0)?,
-                    amount: r.get(1)?,
+                    method,
+                    amount,
                     count: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        payment_breakdown.sort_by_key(|a| std::cmp::Reverse(a.amount));
 
         // Cashier & mobile staff performance for period
         let mut cp_stmt = conn.prepare(
@@ -373,13 +407,13 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
                     CAST(COALESCE(SUM(grand_total - returned_amount), 0) AS INTEGER) AS rev
              FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND created_at >= ?1 AND created_at < ?2
              GROUP BY user_id, user_name
              ORDER BY rev DESC
              LIMIT 12",
         )?;
         let cashier_performance = cp_stmt
-            .query_map(params![period_from, period_to], |r| {
+            .query_map(params![period_from, period_to_excl], |r| {
                 let tx_cnt: i64 = r.get(2)?;
                 let rev: i64 = r.get(3)?;
                 Ok(CashierPerformanceRow {
@@ -392,20 +426,20 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        // Hourly peak-sales distribution (local timestamp hour from created_at YYYY-MM-DDTHH:MM:SS)
+        // Hourly peak-sales distribution (timestamp hour from created_at YYYY-MM-DDTHH:MM:SS)
         let mut hr_stmt = conn.prepare(
             "SELECT CAST(substr(created_at, 12, 2) AS INTEGER) AS hr,
                     COUNT(*) AS tx_cnt,
                     CAST(COALESCE(SUM(grand_total - returned_amount), 0) AS INTEGER) AS rev
              FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND created_at >= ?1 AND created_at < ?2
                AND length(created_at) >= 13
              GROUP BY hr
              ORDER BY hr ASC",
         )?;
         let hourly_distribution = hr_stmt
-            .query_map(params![period_from, period_to], |r| {
+            .query_map(params![period_from, period_to_excl], |r| {
                 Ok(HourlySalesPoint {
                     hour: r.get(0)?,
                     transactions: r.get(1)?,
@@ -471,6 +505,7 @@ pub fn dashboard_summary(db: &Database, filter: &ReportFilter) -> AppResult<Dash
 
 pub fn profit_loss_report(db: &Database, filter: &ReportFilter) -> AppResult<ProfitLossReport> {
     let (period_from, period_to) = resolve_date_range(filter);
+    let period_to_excl = date_range_upper_exclusive(&period_to);
     db.with_conn(|conn| {
         let (
             gross_sales,
@@ -491,8 +526,8 @@ pub fn profit_loss_report(db: &Database, filter: &ReportFilter) -> AppResult<Pro
                 COUNT(*)
              FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2",
-            params![period_from, period_to],
+               AND created_at >= ?1 AND created_at < ?2",
+            params![period_from, period_to_excl],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -510,8 +545,10 @@ pub fn profit_loss_report(db: &Database, filter: &ReportFilter) -> AppResult<Pro
             "SELECT CAST(COALESCE(ROUND(SUM(sri.base_qty * sri.unit_cost_snapshot)), 0) AS INTEGER)
              FROM sale_return_items sri
              JOIN sale_returns sr ON sr.id = sri.return_id
-             WHERE substr(sr.created_at, 1, 10) BETWEEN ?1 AND ?2",
-            params![period_from, period_to],
+             JOIN sales s ON s.id = sr.sale_id
+             WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+               AND sr.created_at >= ?1 AND sr.created_at < ?2",
+            params![period_from, period_to_excl],
             |r| r.get(0),
         )?;
 
@@ -519,23 +556,20 @@ pub fn profit_loss_report(db: &Database, filter: &ReportFilter) -> AppResult<Pro
         let effective_hpp = (hpp_total - returned_hpp).max(0);
         let gross_profit = net_sales - effective_hpp;
 
-        let other_income: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(amount), 0) FROM cash_entries
-             WHERE entry_type = 'INCOME' AND entry_date BETWEEN ?1 AND ?2",
+        let (other_income, operating_expenses): (i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN entry_type = 'INCOME' THEN amount ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN entry_type = 'EXPENSE' THEN amount ELSE 0 END), 0)
+             FROM cash_entries
+             WHERE entry_date >= ?1 AND entry_date <= ?2",
             params![period_from, period_to],
-            |r| r.get(0),
-        )?;
-        let operating_expenses: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(amount), 0) FROM cash_entries
-             WHERE entry_type = 'EXPENSE' AND entry_date BETWEEN ?1 AND ?2",
-            params![period_from, period_to],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
         let mut exp_stmt = conn.prepare(
             "SELECT category, SUM(amount) AS total
              FROM cash_entries
-             WHERE entry_type = 'EXPENSE' AND entry_date BETWEEN ?1 AND ?2
+             WHERE entry_type = 'EXPENSE' AND entry_date >= ?1 AND entry_date <= ?2
              GROUP BY category ORDER BY total DESC",
         )?;
         let expense_breakdown = exp_stmt
@@ -561,16 +595,16 @@ pub fn profit_loss_report(db: &Database, filter: &ReportFilter) -> AppResult<Pro
 
         let mut ds_stmt = conn.prepare(
             "SELECT substr(created_at, 1, 10) AS d,
-                    COALESCE(SUM(subtotal - item_discount_total - cart_discount_amount - returned_amount), 0) AS net_rev,
+                    COALESCE(SUM(subtotal - item_discount_total - cart_discount_amount - points_discount_amount - returned_amount), 0) AS net_rev,
                     COALESCE(SUM(hpp_total), 0) AS hpp,
                     COUNT(*) AS cnt
              FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND created_at >= ?1 AND created_at < ?2
              GROUP BY d ORDER BY d ASC",
         )?;
         let daily_series = ds_stmt
-            .query_map(params![period_from, period_to], |r| {
+            .query_map(params![period_from, period_to_excl], |r| {
                 let rev: i64 = r.get(1)?;
                 let hpp: i64 = r.get(2)?;
                 Ok(DailyRevenuePoint {
@@ -608,15 +642,16 @@ pub fn profit_loss_report(db: &Database, filter: &ReportFilter) -> AppResult<Pro
 
 pub fn sales_summary_report(db: &Database, filter: &ReportFilter) -> AppResult<SalesSummaryReport> {
     let (period_from, period_to) = resolve_date_range(filter);
+    let period_to_excl = date_range_upper_exclusive(&period_to);
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT * FROM sales
              WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-               AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
+               AND created_at >= ?1 AND created_at < ?2
              ORDER BY created_at DESC",
         )?;
         let items = stmt
-            .query_map(params![period_from, period_to], |row| {
+            .query_map(params![period_from, period_to_excl], |row| {
                 Ok(Sale {
                     id: row.get("id")?,
                     invoice_no: row.get("invoice_no")?,
@@ -659,34 +694,45 @@ pub fn sales_summary_report(db: &Database, filter: &ReportFilter) -> AppResult<S
         let mut tax_total = 0i64;
         let mut returns_total = 0i64;
         let mut hpp_total = 0i64;
+        let mut change_total = 0i64;
         for s in &items {
             gross_sales += s.subtotal;
-            discounts_total += s.item_discount_total + s.cart_discount_amount;
+            discounts_total +=
+                s.item_discount_total + s.cart_discount_amount + s.points_discount_amount;
             tax_total += s.tax_amount;
             returns_total += s.returned_amount;
             hpp_total += s.hpp_total;
+            change_total += s.change_amount;
         }
+        let returned_hpp: i64 = conn.query_row(
+            "SELECT CAST(COALESCE(ROUND(SUM(sri.base_qty * sri.unit_cost_snapshot)), 0) AS INTEGER)
+             FROM sale_return_items sri
+             JOIN sale_returns sr ON sr.id = sri.return_id
+             JOIN sales s ON s.id = sr.sale_id
+             WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+               AND sr.created_at >= ?1 AND sr.created_at < ?2",
+            params![period_from, period_to_excl],
+            |r| r.get(0),
+        )?;
+        let effective_hpp = (hpp_total - returned_hpp).max(0);
         let net_sales = (gross_sales - discounts_total - returns_total).max(0);
-        let gross_profit = net_sales - hpp_total;
+        let gross_profit = net_sales - effective_hpp;
 
-        let (cash_total, transfer_total, qris_total, debt_total): (i64, i64, i64, i64) = conn
+        let (raw_cash_total, transfer_total, qris_total, debt_total): (i64, i64, i64, i64) = conn
             .query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN sp.method = 'CASH' THEN sp.amount ELSE 0 END), 0) - COALESCE((
-                        SELECT SUM(change_amount) FROM sales
-                        WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-                          AND substr(created_at, 1, 10) BETWEEN ?1 AND ?2
-                    ), 0),
+            "SELECT
+                    COALESCE(SUM(CASE WHEN sp.method = 'CASH' THEN sp.amount ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN sp.method = 'TRANSFER' THEN sp.amount ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN sp.method = 'QRIS' THEN sp.amount ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN sp.method = 'DEBT' THEN sp.amount ELSE 0 END), 0)
-                 FROM sale_payments sp
-                 JOIN sales s ON s.id = sp.sale_id
+                 FROM sales s
+                 JOIN sale_payments sp ON sp.sale_id = s.id
                  WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
-                   AND substr(s.created_at, 1, 10) BETWEEN ?1 AND ?2",
-                params![period_from, period_to],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+                   AND s.created_at >= ?1 AND s.created_at < ?2",
+            params![period_from, period_to_excl],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let cash_total = (raw_cash_total - change_total).max(0);
 
         Ok(SalesSummaryReport {
             period_from,
@@ -697,7 +743,7 @@ pub fn sales_summary_report(db: &Database, filter: &ReportFilter) -> AppResult<S
             tax_total,
             returns_total,
             net_sales,
-            cash_total: cash_total.max(0),
+            cash_total,
             transfer_total,
             qris_total,
             debt_total,
@@ -733,17 +779,30 @@ pub fn inventory_valuation_report(db: &Database) -> AppResult<InventoryValuation
         )?;
 
         let mut sm_stmt = conn.prepare(
-            "SELECT p.id, p.sku, p.name, p.base_unit, p.stock_qty,
-                    CAST(ROUND(p.stock_qty * p.buy_price_avg) AS INTEGER) AS stock_val,
-                    MAX(s.created_at) AS last_sold
-             FROM products p
-             LEFT JOIN sale_items si ON si.product_id = p.id
-             LEFT JOIN sales s ON s.id = si.sale_id AND s.status IN ('COMPLETED', 'PARTIAL_RETURN')
-             WHERE p.is_active = 1 AND p.stock_qty > 0
-             GROUP BY p.id
-             HAVING last_sold IS NULL OR substr(last_sold, 1, 10) < ?1
-             ORDER BY stock_val DESC
-             LIMIT 30",
+            "WITH recent_sold AS (
+                SELECT DISTINCT si.product_id
+                FROM sales s
+                JOIN sale_items si ON si.sale_id = s.id
+                WHERE s.status IN ('COMPLETED', 'PARTIAL_RETURN')
+                  AND s.created_at >= ?1
+             ),
+             candidates AS (
+                SELECT p.id, p.sku, p.name, p.base_unit, p.stock_qty,
+                       CAST(ROUND(p.stock_qty * p.buy_price_avg) AS INTEGER) AS stock_val
+                FROM products p
+                WHERE p.is_active = 1 AND p.is_bundle = 0 AND p.stock_qty > 0
+                  AND p.id NOT IN (SELECT product_id FROM recent_sold)
+                ORDER BY stock_val DESC
+                LIMIT 30
+             )
+             SELECT c.id, c.sku, c.name, c.base_unit, c.stock_qty, c.stock_val,
+                    (SELECT MAX(s2.created_at)
+                     FROM sale_items si2
+                     JOIN sales s2 ON s2.id = si2.sale_id
+                     WHERE si2.product_id = c.id
+                       AND s2.status IN ('COMPLETED', 'PARTIAL_RETURN')) AS last_sold
+             FROM candidates c
+             ORDER BY c.stock_val DESC",
         )?;
         let slow_moving = sm_stmt
             .query_map(params![slow_cutoff], |r| {
@@ -851,17 +910,40 @@ pub fn debt_summary_report(db: &Database) -> AppResult<DebtSummaryReport> {
 }
 
 /// Menghasilkan rekomendasi restock / draft PO cerdas dari produk stok menipis (non-bundle),
-/// dikelompokkan berdasarkan suplier pembelian terakhir.
+/// dikelompokkan berdasarkan suplier pembelian terakhir (tanpa N+1 query).
 pub fn reorder_suggestions(db: &Database) -> AppResult<Vec<SupplierReorderGroup>> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, sku, name, base_unit, stock_qty, min_stock, buy_price_last, buy_price_avg
-             FROM products INDEXED BY idx_products_low_stock
-             WHERE is_active = 1 AND stock_qty <= min_stock AND is_bundle = 0
-             ORDER BY (stock_qty - min_stock) ASC, name ASC",
+            "WITH low_prods AS (
+                SELECT id, sku, name, base_unit, stock_qty, min_stock, buy_price_last, buy_price_avg
+                FROM products INDEXED BY idx_products_low_stock_nonbundle
+                WHERE is_active = 1 AND is_bundle = 0 AND stock_qty <= min_stock
+             ),
+             last_sup AS (
+                SELECT pi.product_id,
+                       pu.supplier_id,
+                       COALESCE(s.name, pu.supplier_name) AS sup_name,
+                       COALESCE(s.phone, '') AS sup_phone,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY pi.product_id
+                           ORDER BY pu.created_at DESC, pu.rowid DESC
+                       ) AS rn
+                FROM purchase_items pi
+                JOIN low_prods lp ON lp.id = pi.product_id
+                JOIN purchases pu ON pu.id = pi.purchase_id
+                LEFT JOIN suppliers s ON s.id = pu.supplier_id
+                WHERE pu.status = 'RECEIVED'
+                  AND pu.supplier_id IS NOT NULL
+             )
+             SELECT lp.id, lp.sku, lp.name, lp.base_unit, lp.stock_qty, lp.min_stock,
+                    lp.buy_price_last, lp.buy_price_avg,
+                    ls.supplier_id, ls.sup_name, ls.sup_phone
+             FROM low_prods lp
+             LEFT JOIN last_sup ls ON ls.product_id = lp.id AND ls.rn = 1
+             ORDER BY (lp.stock_qty - lp.min_stock) ASC, lp.name ASC",
         )?;
 
-        struct LowProd {
+        struct ReorderRow {
             id: String,
             sku: String,
             name: String,
@@ -870,11 +952,14 @@ pub fn reorder_suggestions(db: &Database) -> AppResult<Vec<SupplierReorderGroup>
             min_stock: f64,
             buy_last: i64,
             buy_avg: i64,
+            sup_id: Option<String>,
+            sup_name: Option<String>,
+            sup_phone: Option<String>,
         }
 
-        let low_items = stmt
+        let rows = stmt
             .query_map([], |r| {
-                Ok(LowProd {
+                Ok(ReorderRow {
                     id: r.get(0)?,
                     sku: r.get(1)?,
                     name: r.get(2)?,
@@ -883,30 +968,23 @@ pub fn reorder_suggestions(db: &Database) -> AppResult<Vec<SupplierReorderGroup>
                     min_stock: r.get(5)?,
                     buy_last: r.get(6)?,
                     buy_avg: r.get(7)?,
+                    sup_id: r.get(8)?,
+                    sup_name: r.get(9)?,
+                    sup_phone: r.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut groups_map: BTreeMap<Option<String>, SupplierReorderGroup> = BTreeMap::new();
-        let mut last_sup_stmt = conn.prepare(
-            "SELECT pu.supplier_id, COALESCE(s.name, pu.supplier_name), COALESCE(s.phone, '')
-             FROM purchase_items pi
-             JOIN purchases pu ON pu.id = pi.purchase_id
-             LEFT JOIN suppliers s ON s.id = pu.supplier_id
-             WHERE pi.product_id = ?1
-               AND pu.status = 'RECEIVED'
-               AND pu.supplier_id IS NOT NULL
-             ORDER BY pu.created_at DESC
-             LIMIT 1",
-        )?;
 
-        for p in low_items {
-            let sup_match: Option<(String, String, String)> = last_sup_stmt
-                .query_row(params![p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()?;
-
-            let (sup_id, sup_name, sup_phone) = match sup_match {
-                Some((sid, sname, sphone)) => (Some(sid), sname, sphone),
+        for p in rows {
+            let (sup_id, sup_name, sup_phone) = match p.sup_id {
+                Some(sid) => (
+                    Some(sid),
+                    p.sup_name
+                        .unwrap_or_else(|| "Tanpa Suplier / Belum Ada Riwayat PO".to_string()),
+                    p.sup_phone.unwrap_or_default(),
+                ),
                 None => (
                     None,
                     "Tanpa Suplier / Belum Ada Riwayat PO".to_string(),

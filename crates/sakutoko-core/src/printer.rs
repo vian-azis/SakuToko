@@ -375,6 +375,16 @@ pub fn build_escpos_receipt(
             ),
         );
     }
+    if sale.points_discount_amount > 0 {
+        push_line(
+            &mut buf,
+            &format_lr(
+                &format!("Tukar Poin ({})", sale.points_redeemed),
+                &format!("-{}", format_rupiah(sale.points_discount_amount)),
+                width,
+            ),
+        );
+    }
     if sale.tax_amount > 0 {
         push_line(
             &mut buf,
@@ -652,6 +662,15 @@ pub fn render_receipt_html(
     } else {
         String::new()
     };
+    let points_disc_html = if sale.points_discount_amount > 0 {
+        format!(
+            r#"<div class="row"><span>Tukar Poin ({})</span><span>-{}</span></div>"#,
+            sale.points_redeemed,
+            format_rupiah_html(sale.points_discount_amount)
+        )
+    } else {
+        String::new()
+    };
     let tax_html = if sale.tax_amount > 0 {
         format!(
             r#"<div class="row"><span>PPN ({:.1}%)</span><span>{}</span></div>"#,
@@ -808,6 +827,7 @@ pub fn render_receipt_html(
     <div class="hr"></div>
     <div class="row"><span>Subtotal</span><span>{subtotal}</span></div>
     {disc_html}
+    {points_disc_html}
     {tax_html}
     <div class="row grand"><span>TOTAL</span><span>{grand_total}</span></div>
     <div class="hr"></div>
@@ -866,6 +886,7 @@ pub fn render_receipt_html(
         rows = rows,
         subtotal = format_rupiah_html(sale.subtotal),
         disc_html = disc_html,
+        points_disc_html = points_disc_html,
         tax_html = tax_html,
         grand_total = format_rupiah_html(sale.grand_total),
         pay_rows = pay_rows,
@@ -1042,6 +1063,7 @@ pub fn render_invoice_a4_html(
         <table class="totals">
           <tr><td>Subtotal</td><td class="r">{subtotal}</td></tr>
           <tr><td>Total Diskon</td><td class="r">-{total_disc}</td></tr>
+          {points_disc_row}
           {tax_row}
           <tr class="grand"><td>TOTAL</td><td class="r">{grand_total}</td></tr>
           <tr><td>Dibayar</td><td class="r">{paid}</td></tr>
@@ -1106,6 +1128,15 @@ pub fn render_invoice_a4_html(
         pay_rows = pay_rows,
         subtotal = format_rupiah(sale.subtotal),
         total_disc = format_rupiah(total_disc),
+        points_disc_row = if sale.points_discount_amount > 0 {
+            format!(
+                r#"<tr><td>Tukar Poin ({})</td><td class="r">-{}</td></tr>"#,
+                sale.points_redeemed,
+                format_rupiah(sale.points_discount_amount)
+            )
+        } else {
+            String::new()
+        },
         tax_row = if sale.tax_amount > 0 {
             format!(
                 r#"<tr><td>PPN ({:.1}%)</td><td class="r">{}</td></tr>"#,
@@ -1462,6 +1493,14 @@ pub fn format_whatsapp_receipt(
     if total_disc > 0 {
         let _ = writeln!(out, "Diskon     : -{}", format_rupiah(total_disc));
     }
+    if sale.points_discount_amount > 0 {
+        let _ = writeln!(
+            out,
+            "Tukar Poin : -{} ({} poin)",
+            format_rupiah(sale.points_discount_amount),
+            sale.points_redeemed
+        );
+    }
     if sale.tax_amount > 0 {
         let _ = writeln!(
             out,
@@ -1550,7 +1589,7 @@ pub fn format_whatsapp_debt_reminder(
         );
         if let Some(ref due) = sale.due_date {
             if !due.trim().is_empty() {
-                let _ = write!(out, " — Jatuh tempo: {due}");
+                let _ = write!(out, " - Jatuh tempo: {due}");
             }
         }
         out.push('\n');

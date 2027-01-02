@@ -1,4 +1,5 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -12,9 +13,12 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::auth_mw::{resolve_auth_context, scrub_product_detail_cost_if_needed};
+use crate::auth_mw::{resolve_auth_context, scrub_product_detail_cost_always};
 use crate::error::ApiError;
 use crate::state::AppState;
+
+const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_BARCODE_LEN: usize = 128;
 
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
@@ -39,6 +43,63 @@ fn default_mode() -> String {
     "pos".to_string()
 }
 
+/// Guard RAII agar penghitung koneksi WebSocket selalu turun walau task dibatalkan.
+struct WsConnectionGuard(Arc<AtomicUsize>);
+
+impl WsConnectionGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn is_device_still_active(state: &AppState, device_id: &str) -> bool {
+    auth::list_paired_devices(&state.db)
+        .ok()
+        .and_then(|list| list.into_iter().find(|d| d.id == device_id))
+        .map(|d| d.approved && d.revoked_at.is_none())
+        .unwrap_or(false)
+}
+
+fn should_deliver_event_to_caller(caller: &AuthContext, text: &str) -> bool {
+    if caller.device_id.is_none() {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let Some(ev) = val.get("event").and_then(|e| e.as_str()) else {
+        return false;
+    };
+    match ev {
+        "device_revoked" => {
+            val.get("device_id").and_then(|v| v.as_str()) == caller.device_id.as_deref()
+        }
+        "barcode_scanned" => {
+            caller.has_permission("scanner_only")
+                || caller.has_permission("stock_view")
+                || caller.has_permission("stock_opname")
+                || caller.has_permission("mobile_pos")
+        }
+        "stock_updated" => {
+            caller.has_permission("stock_view")
+                || caller.has_permission("stock_opname")
+                || caller.has_permission("mobile_pos")
+        }
+        "sale_created" | "held_sales_updated" => caller.has_permission("mobile_pos"),
+        "opname_submitted" => caller.has_permission("stock_opname"),
+        "display_cart_updated" => caller.has_permission("customer_display"),
+        // Event internal desktop (`device_paired`, `mobile_staff_switched`, dll.) tidak dikirim ke HP.
+        _ => false,
+    }
+}
+
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     Query(q): Query<WsQuery>,
@@ -52,6 +113,10 @@ pub async fn ws_handler(
         ));
     }
 
+    let ws = ws
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES);
+
     if state.is_valid_display_token(trimmed) {
         return Ok(ws
             .on_upgrade(move |socket| handle_display_socket(socket, state))
@@ -59,8 +124,9 @@ pub async fn ws_handler(
     }
 
     let caller = resolve_auth_context(&state, trimmed)?;
-    let display_only =
-        caller.device_id.is_some() && caller.permissions.iter().all(|p| p == "customer_display");
+    let display_only = caller.device_id.is_some()
+        && !caller.permissions.is_empty()
+        && caller.permissions.iter().all(|p| p == "customer_display");
     if display_only {
         return Ok(ws
             .on_upgrade(move |socket| handle_display_device_socket(socket, state, caller.device_id))
@@ -81,11 +147,10 @@ async fn handle_display_device_socket(
     state: AppState,
     device_id: Option<String>,
 ) {
+    let _guard = WsConnectionGuard::acquire(state.connected_ws.clone());
     let (mut sender, mut receiver) = socket.split();
     let mut events_rx = state.events_tx.subscribe();
     let mut revoked_rx = state.revoked_tx.subscribe();
-
-    state.connected_ws.fetch_add(1, Ordering::Relaxed);
 
     let welcome = json!({
         "event": "connected",
@@ -94,7 +159,9 @@ async fn handle_display_device_socket(
         "ts": now_iso(),
     });
     if let Ok(text) = serde_json::to_string(&welcome) {
-        let _ = sender.send(Message::Text(text.into())).await;
+        if sender.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
     }
 
     loop {
@@ -116,14 +183,28 @@ async fn handle_display_device_socket(
                 }
             }
             rev = revoked_rx.recv() => {
-                if let (Ok(revoked_id), Some(ref my_id)) = (rev, &device_id) {
-                    if *my_id == revoked_id {
-                        let _ = sender.send(Message::Close(Some(CloseFrame {
-                            code: 4001,
-                            reason: "Akses perangkat telah dicabut".into(),
-                        }))).await;
-                        break;
+                match rev {
+                    Ok(revoked_id) => {
+                        if device_id.as_deref() == Some(revoked_id.as_str()) {
+                            let _ = sender.send(Message::Close(Some(CloseFrame {
+                                code: 4001,
+                                reason: "Akses perangkat telah dicabut".into(),
+                            }))).await;
+                            break;
+                        }
                     }
+                    Err(RecvError::Lagged(_)) => {
+                        if let Some(ref my_id) = device_id {
+                            if !is_device_still_active(&state, my_id) {
+                                let _ = sender.send(Message::Close(Some(CloseFrame {
+                                    code: 4001,
+                                    reason: "Akses perangkat telah dicabut".into(),
+                                }))).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
                 }
             }
             incoming = receiver.next() => {
@@ -151,16 +232,13 @@ async fn handle_display_device_socket(
             }
         }
     }
-
-    state.connected_ws.fetch_sub(1, Ordering::Relaxed);
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) {
+    let _guard = WsConnectionGuard::acquire(state.connected_ws.clone());
     let (mut sender, mut receiver) = socket.split();
     let mut events_rx = state.events_tx.subscribe();
     let mut revoked_rx = state.revoked_tx.subscribe();
-
-    state.connected_ws.fetch_add(1, Ordering::Relaxed);
 
     let client_type = if caller.device_id.is_some() {
         "device"
@@ -177,7 +255,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
         "ts": now_iso(),
     });
     if let Ok(text) = serde_json::to_string(&welcome) {
-        let _ = sender.send(Message::Text(text.into())).await;
+        if sender.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
     }
 
     loop {
@@ -185,7 +265,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
             ev = events_rx.recv() => {
                 match ev {
                     Ok(text) => {
-                        if sender.send(Message::Text(text.into())).await.is_err() {
+                        if should_deliver_event_to_caller(&caller, &text)
+                            && sender.send(Message::Text(text.into())).await.is_err()
+                        {
                             break;
                         }
                     }
@@ -194,14 +276,28 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
                 }
             }
             rev = revoked_rx.recv() => {
-                if let Ok(revoked_id) = rev {
-                    if caller.device_id.as_deref() == Some(revoked_id.as_str()) {
-                        let _ = sender.send(Message::Close(Some(CloseFrame {
-                            code: 4001,
-                            reason: "Akses perangkat telah dicabut".into(),
-                        }))).await;
-                        break;
+                match rev {
+                    Ok(revoked_id) => {
+                        if caller.device_id.as_deref() == Some(revoked_id.as_str()) {
+                            let _ = sender.send(Message::Close(Some(CloseFrame {
+                                code: 4001,
+                                reason: "Akses perangkat telah dicabut".into(),
+                            }))).await;
+                            break;
+                        }
                     }
+                    Err(RecvError::Lagged(_)) => {
+                        if let Some(ref my_id) = caller.device_id {
+                            if !is_device_still_active(&state, my_id) {
+                                let _ = sender.send(Message::Close(Some(CloseFrame {
+                                    code: 4001,
+                                    reason: "Akses perangkat telah dicabut".into(),
+                                }))).await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
                 }
             }
             incoming = receiver.next() => {
@@ -210,16 +306,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
                         if let Ok(cmd) = serde_json::from_str::<WsIncoming>(&text) {
                             let kind = if !cmd.action.is_empty() { cmd.action.as_str() } else { cmd.event.as_str() };
                             if kind == "barcode_scan" || kind == "barcode_scanned" {
+                                let can_scan = caller.device_id.is_none()
+                                    || caller.has_permission("scanner_only")
+                                    || caller.has_permission("stock_view")
+                                    || caller.has_permission("stock_opname")
+                                    || caller.has_permission("mobile_pos");
                                 let code = cmd.barcode.trim();
-                                if !code.is_empty() {
+                                if can_scan && !code.is_empty() && code.len() <= MAX_BARCODE_LEN {
                                     // Pastikan perangkat belum dicabut sebelum memproses scan.
                                     if let Some(ref dev_id) = caller.device_id {
-                                        let still_active = auth::list_paired_devices(&state.db)
-                                            .ok()
-                                            .and_then(|list| list.into_iter().find(|d| d.id == *dev_id))
-                                            .map(|d| d.approved && d.revoked_at.is_none())
-                                            .unwrap_or(false);
-                                        if !still_active {
+                                        if !is_device_still_active(&state, dev_id) {
                                             let _ = sender.send(Message::Close(Some(CloseFrame {
                                                 code: 4001,
                                                 reason: "Akses perangkat telah dicabut".into(),
@@ -230,7 +326,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
                                     }
                                     let mut product_opt = products::lookup_by_barcode(&state.db, code).ok();
                                     if let Some(ref mut found) = product_opt {
-                                        scrub_product_detail_cost_if_needed(&caller, &mut found.product);
+                                        // Event broadcast lintas perangkat tidak pernah memuat HPP/harga beli.
+                                        scrub_product_detail_cost_always(&mut found.product);
                                     }
                                     state.broadcast_event(
                                         "barcode_scanned",
@@ -271,6 +368,4 @@ async fn handle_socket(socket: WebSocket, state: AppState, caller: AuthContext) 
             }
         }
     }
-
-    state.connected_ws.fetch_sub(1, Ordering::Relaxed);
 }

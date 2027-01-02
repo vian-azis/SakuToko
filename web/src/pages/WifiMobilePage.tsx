@@ -61,6 +61,15 @@ interface PermissionPreset {
 
 const PRESETS: PermissionPreset[] = [
   {
+    id: 'mobile_pos',
+    title: 'Kasir Mobile Penuh',
+    description: 'Langsung buka Kasir di HP: cari atau scan barang, cek stok, dan selesaikan transaksi atau kirim ke kasir komputer.',
+    role: 'CASHIER',
+    permissions: ['scanner_only', 'stock_view', 'mobile_pos'],
+    icon: <ShoppingCart className="h-5 w-5" aria-hidden="true" />,
+    badgeTone: 'success',
+  },
+  {
     id: 'scanner',
     title: 'Hanya Scanner Kasir',
     description: 'HP bekerja sebagai scanner barcode nirkabel. Setiap scan langsung masuk keranjang POS komputer.',
@@ -86,15 +95,6 @@ const PRESETS: PermissionPreset[] = [
     permissions: ['scanner_only', 'stock_view', 'stock_opname'],
     icon: <ClipboardCheck className="h-5 w-5" aria-hidden="true" />,
     badgeTone: 'warning',
-  },
-  {
-    id: 'mobile_pos',
-    title: 'Kasir Mobile Penuh',
-    description: 'Kasir antrean jam ramai: scan, cek stok, dan selesaikan transaksi langsung dari HP.',
-    role: 'CASHIER',
-    permissions: ['scanner_only', 'stock_view', 'mobile_pos'],
-    icon: <ShoppingCart className="h-5 w-5" aria-hidden="true" />,
-    badgeTone: 'success',
   },
 ];
 
@@ -137,7 +137,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
 
   // QR Dialog state
   const [qrDialogOpen, setQrDialogOpen] = useState(false);
-  const [presetId, setPresetId] = useState<string>('scanner_stock');
+  const [presetId, setPresetId] = useState<string>('mobile_pos');
   const [generatingQr, setGeneratingQr] = useState(false);
   const [pairing, setPairing] = useState<PairingCodeResponse | null>(null);
   const [qrImageUrl, setQrImageUrl] = useState<string>('');
@@ -222,13 +222,14 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
       ]);
       void api.wifi.listDevices().then(setDevices).catch(() => undefined);
     } else if (ev.event === 'device_paired') {
+      const pairedName = ev.device_name || ev.device?.device_name;
       setActivities((prev) => [
         {
           id,
           event: ev.event,
           label: 'Perangkat Baru Terhubung',
-          detail: ev.device_name || 'HP baru berhasil dipairing',
-          deviceName: ev.device_name,
+          detail: pairedName || 'HP baru berhasil dipairing',
+          deviceName: pairedName,
           ts,
           tone: 'success',
         },
@@ -238,7 +239,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
       setQrDialogOpen(false);
       addToast({
         title: 'HP Berhasil Terhubung!',
-        description: ev.device_name ? `${ev.device_name} sekarang aktif di jaringan WiFi lokal.` : 'Perangkat baru siap digunakan.',
+        description: pairedName ? `${pairedName} sekarang aktif di jaringan WiFi lokal.` : 'Perangkat baru siap digunakan.',
         tone: 'success',
       });
     } else if (ev.event === 'device_revoked') {
@@ -376,7 +377,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
       } else {
         const port = Number(portInput);
         if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-          addToast({ title: 'Port tidak valid', description: 'Gunakan angka port antara 1024–65535.', tone: 'warning' });
+          addToast({ title: 'Port tidak valid', description: 'Gunakan angka port antara 1024-65535.', tone: 'warning' });
           return;
         }
         const next = await api.wifi.start(port);
@@ -904,7 +905,7 @@ export default function WifiMobilePage({ onNavigate: _onNavigate }: { onNavigate
             <li>Pastikan komputer &amp; HP tersambung ke <strong>jaringan WiFi / router yang sama</strong>.</li>
             <li>Saat jendela <em>Windows Defender Firewall</em> muncul pertama kali, centang <strong>Private networks</strong> lalu klik <strong>Allow access</strong>.</li>
             <li>Jika terblokir, buka <strong>Command Prompt (Run as Administrator)</strong> dan jalankan perintah di samping.</li>
-            <li>Catatan kamera HP: jika browser menampilkan peringatan HTTP, aplikasi HP otomatis menyediakan tombol <strong>Foto Barcode</strong> &amp; <strong>Input Manual</strong>.</li>
+            <li>Kamera scan barcode &amp; QR tampil otomatis jika browser HP mendukung kamera live; jika tidak, tampilan tetap rapi dengan pencarian cepat dan input kode manual.</li>
           </ol>
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3.5 space-y-2">
             <div className="flex items-center justify-between gap-2">

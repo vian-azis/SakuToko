@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
@@ -90,9 +91,15 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> AppResult<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = target.with_extension(format!("webp.{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, target)?;
+    let tmp = target.with_extension(format!("webp.{}.tmp", Uuid::new_v4()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

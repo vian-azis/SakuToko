@@ -4,28 +4,69 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use serde::Deserialize;
-use tauri::State;
 use sakutoko_core::db::Database;
 use sakutoko_core::error::AppError;
 use sakutoko_core::models::*;
 use sakutoko_core::{auth, backup, excel, inventory, printer, products, reports, sales, store};
+use sakutoko_server::auth_mw::{
+    scrub_dashboard_cost_if_needed, scrub_opname_cost_if_needed,
+    scrub_opname_detail_cost_if_needed, scrub_product_detail_cost_if_needed,
+    scrub_sale_cost_if_needed, scrub_sale_detail_cost_if_needed,
+    scrub_sale_return_detail_cost_if_needed, scrub_sales_summary_cost_if_needed,
+    scrub_stock_movement_cost_if_needed,
+};
 use sakutoko_server::{PairingCodeResponse, WifiServerManager, WifiServerStatus};
+use serde::Deserialize;
+use tauri::State;
 use tracing_subscriber::EnvFilter;
 
 pub struct DesktopState {
     pub db: Database,
     pub wifi: WifiServerManager,
     pub current_actor: Arc<RwLock<Option<AuthContext>>>,
-    pub startup_notice: Option<String>,
+    pub current_session_token: Arc<RwLock<Option<String>>>,
 }
 
 impl DesktopState {
+    fn set_active_session(&self, context: AuthContext) -> String {
+        if let Some(prev) = self.current_session_token.write().take() {
+            self.wifi.state().remove_session(&prev);
+        }
+        let token = self.wifi.state().create_session(context.clone());
+        *self.current_actor.write() = Some(context);
+        *self.current_session_token.write() = Some(token.clone());
+        token
+    }
+
+    fn clear_active_session(&self) {
+        if let Some(prev) = self.current_session_token.write().take() {
+            self.wifi.state().remove_session(&prev);
+        }
+        *self.current_actor.write() = None;
+    }
+
     fn require_actor(&self) -> Result<AuthContext, String> {
-        self.current_actor
+        let mut actor = self
+            .current_actor
             .read()
             .clone()
-            .ok_or_else(|| "Sesi belum masuk. Silakan login terlebih dahulu.".to_string())
+            .ok_or_else(|| "Sesi belum masuk. Silakan login terlebih dahulu.".to_string())?;
+        // Verifikasi akun masih aktif di SQLite & sinkronkan peran terbaru.
+        match auth::get_user(&self.db, &actor.user_id) {
+            Ok(user) if user.is_active => {
+                actor.role = user.role;
+                actor.username = user.username;
+                actor.full_name = user.full_name;
+                Ok(actor)
+            }
+            _ => {
+                self.clear_active_session();
+                Err(
+                    "Sesi tidak valid atau akun telah dinonaktifkan. Silakan masuk kembali."
+                        .to_string(),
+                )
+            }
+        }
     }
 
     fn require_role(&self, allowed: &[UserRole]) -> Result<AuthContext, String> {
@@ -40,6 +81,24 @@ impl DesktopState {
 
 fn err_str(e: AppError) -> String {
     e.to_string()
+}
+
+fn resolve_safe_backup_file(db: &Database, file_name: &str) -> Result<PathBuf, String> {
+    if !sakutoko_server::state::is_valid_safe_filename(file_name)
+        || !file_name.to_ascii_lowercase().ends_with(".zip")
+    {
+        return Err("Nama berkas backup tidak valid.".to_string());
+    }
+    let backups_dir = db.backups_dir();
+    let candidate = backups_dir.join(file_name);
+    let canon_dir = std::fs::canonicalize(&backups_dir)
+        .map_err(|_| "Folder backup tidak ditemukan.".to_string())?;
+    let canon_target = std::fs::canonicalize(&candidate)
+        .map_err(|_| "Berkas backup tidak ditemukan.".to_string())?;
+    if canon_target.parent() != Some(canon_dir.as_path()) || !canon_target.is_file() {
+        return Err("Nama berkas backup tidak valid.".to_string());
+    }
+    Ok(canon_target)
 }
 
 // ---------------------------------------------------------------------------
@@ -60,7 +119,7 @@ fn health_check(state: State<'_, DesktopState>) -> Result<serde_json::Value, Str
         "server_running": rt.running,
         "port": rt.port,
         "remote_print_available": state.wifi.state().has_remote_print_hook(),
-        "startup_notice": state.startup_notice,
+        "startup_notice": state.wifi.state().get_startup_notice(),
     }))
 }
 
@@ -75,8 +134,7 @@ fn complete_onboarding(
     req: OnboardingRequest,
 ) -> Result<LoginResponse, String> {
     let mut resp = auth::complete_onboarding(&state.db, &req).map_err(err_str)?;
-    let token = state.wifi.state().create_session(resp.context.clone());
-    *state.current_actor.write() = Some(resp.context.clone());
+    let token = state.set_active_session(resp.context.clone());
     resp.token = Some(token);
     Ok(resp)
 }
@@ -87,8 +145,7 @@ fn login_password(
     req: LoginPasswordRequest,
 ) -> Result<LoginResponse, String> {
     let mut resp = auth::login_password(&state.db, &req).map_err(err_str)?;
-    let token = state.wifi.state().create_session(resp.context.clone());
-    *state.current_actor.write() = Some(resp.context.clone());
+    let token = state.set_active_session(resp.context.clone());
     resp.token = Some(token);
     Ok(resp)
 }
@@ -99,15 +156,14 @@ fn login_pin(
     req: LoginPinRequest,
 ) -> Result<LoginResponse, String> {
     let mut resp = auth::login_pin(&state.db, &req).map_err(err_str)?;
-    let token = state.wifi.state().create_session(resp.context.clone());
-    *state.current_actor.write() = Some(resp.context.clone());
+    let token = state.set_active_session(resp.context.clone());
     resp.token = Some(token);
     Ok(resp)
 }
 
 #[tauri::command]
 fn logout(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
-    *state.current_actor.write() = None;
+    state.clear_active_session();
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -189,7 +245,14 @@ fn update_user(
     req: UpdateUserRequest,
 ) -> Result<User, String> {
     let actor = state.require_role(&[UserRole::Owner])?;
-    auth::update_user(&state.db, &actor, &id, &req).map_err(err_str)
+    let cred_changed = req.password.as_deref().is_some_and(|s| !s.is_empty())
+        || req.pin.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || req.clear_pin == Some(true);
+    let updated = auth::update_user(&state.db, &actor, &id, &req).map_err(err_str)?;
+    if !updated.is_active || (cred_changed && id != actor.user_id) {
+        state.wifi.state().invalidate_user_sessions(&id);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -335,14 +398,8 @@ fn list_products(
     let actor = state.require_actor()?;
     let mut res =
         products::list_products(&state.db, &filter.unwrap_or_default()).map_err(err_str)?;
-    if !actor.role.can_view_cost() {
-        for p in &mut res.items {
-            p.product.buy_price_avg = 0;
-            p.product.buy_price_last = 0;
-            for c in &mut p.bundle_items {
-                c.component_buy_price_avg = 0;
-            }
-        }
+    for p in &mut res.items {
+        scrub_product_detail_cost_if_needed(&actor, p);
     }
     Ok(res)
 }
@@ -351,13 +408,7 @@ fn list_products(
 fn get_product_detail(state: State<'_, DesktopState>, id: String) -> Result<ProductDetail, String> {
     let actor = state.require_actor()?;
     let mut detail = products::get_product_detail(&state.db, &id).map_err(err_str)?;
-    if !actor.role.can_view_cost() {
-        detail.product.buy_price_avg = 0;
-        detail.product.buy_price_last = 0;
-        for c in &mut detail.bundle_items {
-            c.component_buy_price_avg = 0;
-        }
-    }
+    scrub_product_detail_cost_if_needed(&actor, &mut detail);
     Ok(detail)
 }
 
@@ -368,13 +419,7 @@ fn lookup_by_barcode(
 ) -> Result<BarcodeLookupResult, String> {
     let actor = state.require_actor()?;
     let mut found = products::lookup_by_barcode(&state.db, &code).map_err(err_str)?;
-    if !actor.role.can_view_cost() {
-        found.product.product.buy_price_avg = 0;
-        found.product.product.buy_price_last = 0;
-        for c in &mut found.product.bundle_items {
-            c.component_buy_price_avg = 0;
-        }
-    }
+    scrub_product_detail_cost_if_needed(&actor, &mut found.product);
     Ok(found)
 }
 
@@ -411,6 +456,10 @@ fn update_product(
 fn delete_product(state: State<'_, DesktopState>, id: String) -> Result<serde_json::Value, String> {
     let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
     products::delete_product(&state.db, &actor, &id).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "product_deleted", "product_ids": [id] }),
+    );
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -494,21 +543,28 @@ fn list_sales(
     state: State<'_, DesktopState>,
     filter: Option<SaleFilter>,
 ) -> Result<PagedResult<Sale>, String> {
-    let _ = state.require_actor()?;
-    sales::list_sales(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+    let actor = state.require_actor()?;
+    let mut page = sales::list_sales(&state.db, &filter.unwrap_or_default()).map_err(err_str)?;
+    for s in &mut page.items {
+        scrub_sale_cost_if_needed(&actor, s);
+    }
+    Ok(page)
 }
 
 #[tauri::command]
 fn get_sale_detail(state: State<'_, DesktopState>, id: String) -> Result<SaleDetail, String> {
-    let _ = state.require_actor()?;
-    sales::get_sale_detail(&state.db, &id).map_err(err_str)
+    let actor = state.require_actor()?;
+    let mut detail = sales::get_sale_detail(&state.db, &id).map_err(err_str)?;
+    scrub_sale_detail_cost_if_needed(&actor, &mut detail);
+    Ok(detail)
 }
 
 #[tauri::command]
 fn checkout(state: State<'_, DesktopState>, req: CheckoutRequest) -> Result<SaleDetail, String> {
     let actor = state.require_actor()?;
     let had_hold = req.hold_sale_id.is_some();
-    let detail = sales::checkout(&state.db, &actor, &req).map_err(err_str)?;
+    let mut detail = sales::checkout(&state.db, &actor, &req).map_err(err_str)?;
+    let product_ids: Vec<String> = detail.items.iter().map(|i| i.product_id.clone()).collect();
     state.wifi.state().broadcast_event(
         "sale_created",
         serde_json::json!({
@@ -518,19 +574,24 @@ fn checkout(state: State<'_, DesktopState>, req: CheckoutRequest) -> Result<Sale
             "user_name": actor.full_name,
         }),
     );
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "sale_checkout", "product_ids": product_ids }),
+    );
     if had_hold {
         state.wifi.state().broadcast_event(
             "held_sales_updated",
             serde_json::json!({ "action": "resumed_checkout", "sale_id": detail.sale.id }),
         );
     }
+    scrub_sale_detail_cost_if_needed(&actor, &mut detail);
     Ok(detail)
 }
 
 #[tauri::command]
 fn hold_sale(state: State<'_, DesktopState>, req: HoldSaleRequest) -> Result<SaleDetail, String> {
     let actor = state.require_actor()?;
-    let detail = sales::hold_sale(&state.db, &actor, &req).map_err(err_str)?;
+    let mut detail = sales::hold_sale(&state.db, &actor, &req).map_err(err_str)?;
     state.wifi.state().broadcast_event(
         "held_sales_updated",
         serde_json::json!({
@@ -543,14 +604,21 @@ fn hold_sale(state: State<'_, DesktopState>, req: HoldSaleRequest) -> Result<Sal
             "notes": detail.sale.notes,
         }),
     );
+    scrub_sale_detail_cost_if_needed(&actor, &mut detail);
     Ok(detail)
 }
 
 #[tauri::command]
 fn list_held_sales(state: State<'_, DesktopState>) -> Result<Vec<Sale>, String> {
-    let _ = state.require_actor()?;
+    let actor = state.require_actor()?;
     let list = sales::list_held_sales(&state.db).map_err(err_str)?;
-    Ok(list.into_iter().map(|d| d.sale).collect())
+    Ok(list
+        .into_iter()
+        .map(|mut d| {
+            scrub_sale_cost_if_needed(&actor, &mut d.sale);
+            d.sale
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -574,7 +642,13 @@ fn void_sale(
     req: VoidSaleRequest,
 ) -> Result<SaleDetail, String> {
     let actor = state.require_actor()?;
-    sales::void_sale(&state.db, &actor, &sale_id, &req).map_err(err_str)
+    let mut detail = sales::void_sale(&state.db, &actor, &sale_id, &req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "sale_void", "sale_id": detail.sale.id }),
+    );
+    scrub_sale_detail_cost_if_needed(&actor, &mut detail);
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -583,7 +657,13 @@ fn create_sale_return(
     req: CreateSaleReturnRequest,
 ) -> Result<SaleReturnDetail, String> {
     let actor = state.require_actor()?;
-    sales::create_sale_return(&state.db, &actor, &req).map_err(err_str)
+    let mut detail = sales::create_sale_return(&state.db, &actor, &req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "sale_return", "sale_id": detail.sale_return.sale_id }),
+    );
+    scrub_sale_return_detail_cost_if_needed(&actor, &mut detail);
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -636,7 +716,13 @@ fn create_purchase(
     req: CreatePurchaseRequest,
 ) -> Result<PurchaseDetail, String> {
     let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
-    inventory::create_purchase(&state.db, &actor, &req).map_err(err_str)
+    let detail = inventory::create_purchase(&state.db, &actor, &req).map_err(err_str)?;
+    let product_ids: Vec<String> = detail.items.iter().map(|i| i.product_id.clone()).collect();
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "purchase_created", "product_ids": product_ids }),
+    );
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -644,8 +730,13 @@ fn list_stock_movements(
     state: State<'_, DesktopState>,
     filter: Option<StockMovementFilter>,
 ) -> Result<PagedResult<StockMovement>, String> {
-    let _ = state.require_actor()?;
-    inventory::list_stock_movements(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+    let actor = state.require_actor()?;
+    let mut page =
+        inventory::list_stock_movements(&state.db, &filter.unwrap_or_default()).map_err(err_str)?;
+    for mv in &mut page.items {
+        scrub_stock_movement_cost_if_needed(&actor, mv);
+    }
+    Ok(page)
 }
 
 #[tauri::command]
@@ -656,6 +747,10 @@ fn adjust_stock(
     let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
     let _ = inventory::adjust_stock(&state.db, &actor, &req).map_err(err_str)?;
     let detail = products::get_product_detail(&state.db, &req.product_id).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "manual_adjust", "product_ids": [detail.product.id] }),
+    );
     Ok(detail.product)
 }
 
@@ -664,8 +759,12 @@ fn list_opnames(
     state: State<'_, DesktopState>,
     status: Option<String>,
 ) -> Result<Vec<StockOpname>, String> {
-    let _ = state.require_actor()?;
-    inventory::list_opnames(&state.db, status.as_deref()).map_err(err_str)
+    let actor = state.require_actor()?;
+    let mut items = inventory::list_opnames(&state.db, status.as_deref()).map_err(err_str)?;
+    for op in &mut items {
+        scrub_opname_cost_if_needed(&actor, op);
+    }
+    Ok(items)
 }
 
 #[tauri::command]
@@ -673,8 +772,10 @@ fn get_opname_detail(
     state: State<'_, DesktopState>,
     id: String,
 ) -> Result<StockOpnameDetail, String> {
-    let _ = state.require_actor()?;
-    inventory::get_opname_detail(&state.db, &id).map_err(err_str)
+    let actor = state.require_actor()?;
+    let mut detail = inventory::get_opname_detail(&state.db, &id).map_err(err_str)?;
+    scrub_opname_detail_cost_if_needed(&actor, &mut detail);
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -693,7 +794,20 @@ fn upsert_opname_count(
     req: UpsertOpnameCountRequest,
 ) -> Result<StockOpnameDetail, String> {
     let actor = state.require_actor()?;
-    inventory::upsert_opname_count(&state.db, &actor, &opname_id, &req).map_err(err_str)
+    let mut detail =
+        inventory::upsert_opname_count(&state.db, &actor, &opname_id, &req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "opname_submitted",
+        serde_json::json!({
+            "opname_id": opname_id,
+            "product_id": req.product_id,
+            "counted_qty": req.counted_qty,
+            "device_id": actor.device_id,
+            "device_name": actor.full_name,
+        }),
+    );
+    scrub_opname_detail_cost_if_needed(&actor, &mut detail);
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -702,7 +816,12 @@ fn finalize_opname(
     opname_id: String,
 ) -> Result<StockOpnameDetail, String> {
     let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
-    inventory::finalize_opname(&state.db, &actor, &opname_id).map_err(err_str)
+    let detail = inventory::finalize_opname(&state.db, &actor, &opname_id).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "opname_finalized", "opname_id": opname_id }),
+    );
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -780,8 +899,11 @@ fn dashboard_summary(
     state: State<'_, DesktopState>,
     filter: Option<ReportFilter>,
 ) -> Result<DashboardSummary, String> {
-    let _ = state.require_actor()?;
-    reports::dashboard_summary(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+    let actor = state.require_actor()?;
+    let mut summary =
+        reports::dashboard_summary(&state.db, &filter.unwrap_or_default()).map_err(err_str)?;
+    scrub_dashboard_cost_if_needed(&actor, &mut summary);
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -798,8 +920,11 @@ fn sales_summary_report(
     state: State<'_, DesktopState>,
     filter: Option<ReportFilter>,
 ) -> Result<SalesSummaryReport, String> {
-    let _ = state.require_actor()?;
-    reports::sales_summary_report(&state.db, &filter.unwrap_or_default()).map_err(err_str)
+    let actor = state.require_actor()?;
+    let mut report =
+        reports::sales_summary_report(&state.db, &filter.unwrap_or_default()).map_err(err_str)?;
+    scrub_sales_summary_cost_if_needed(&actor, &mut report);
+    Ok(report)
 }
 
 #[tauri::command]
@@ -822,7 +947,12 @@ fn commit_import(
     req: ImportCommitRequest,
 ) -> Result<ImportCommitResult, String> {
     let actor = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
-    excel::commit_import(&state.db, &actor, req).map_err(err_str)
+    let res = excel::commit_import(&state.db, &actor, req).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "excel_import" }),
+    );
+    Ok(res)
 }
 
 #[tauri::command]
@@ -891,10 +1021,7 @@ fn verify_backup(
     file_name: String,
 ) -> Result<BackupManifest, String> {
     let _ = state.require_role(&[UserRole::Owner])?;
-    if !sakutoko_server::state::is_valid_safe_filename(&file_name) {
-        return Err("Nama berkas backup tidak valid.".to_string());
-    }
-    let path = state.db.backups_dir().join(file_name);
+    let path = resolve_safe_backup_file(&state.db, &file_name)?;
     backup::verify_backup(&path).map_err(err_str)
 }
 
@@ -904,11 +1031,10 @@ fn restore_backup(
     file_name: String,
 ) -> Result<BackupManifest, String> {
     let _ = state.require_role(&[UserRole::Owner])?;
-    if !sakutoko_server::state::is_valid_safe_filename(&file_name) {
-        return Err("Nama berkas backup tidak valid.".to_string());
-    }
-    let path = state.db.backups_dir().join(file_name);
-    backup::restore_backup(&state.db, &path).map_err(err_str)
+    let path = resolve_safe_backup_file(&state.db, &file_name)?;
+    let manifest = backup::restore_backup(&state.db, &path).map_err(err_str)?;
+    state.wifi.state().on_database_restored();
+    Ok(manifest)
 }
 
 // ---------------------------------------------------------------------------
@@ -949,7 +1075,7 @@ fn wifi_diagnostics(state: State<'_, DesktopState>) -> Result<serde_json::Value,
         "active_devices": st.active_devices,
         "remote_print_available": state.wifi.state().has_remote_print_hook(),
         "printer_name": store_profile.printer_name,
-        "startup_notice": state.startup_notice,
+        "startup_notice": state.wifi.state().get_startup_notice(),
         "firewall_ps_command": firewall_cmd,
         "is_loopback_only": st.primary_ip == "127.0.0.1",
     }))
@@ -961,7 +1087,13 @@ async fn wifi_start(
     port: Option<u16>,
 ) -> Result<WifiServerStatus, String> {
     let _ = state.require_role(&[UserRole::Owner, UserRole::Manager])?;
-    let target_port = port.unwrap_or_else(|| state.wifi.state().runtime_info().port);
+    let target_port = match port {
+        Some(p) if p < 1024 => {
+            return Err("Nomor port harus di antara 1024 sampai 65535.".to_string());
+        }
+        Some(p) => p,
+        None => state.wifi.state().runtime_info().port,
+    };
     state.wifi.start(target_port).await.map_err(err_str)
 }
 
@@ -979,7 +1111,7 @@ struct WifiPairingReq {
     permissions: Vec<String>,
     #[serde(default)]
     ttl_secs: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "preferred_ip")]
     selected_ip: Option<String>,
 }
 
@@ -1315,10 +1447,7 @@ mod single_instance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
-                for title in [
-                    "SakuToko - Aplikasi Kasir & Manajemen Toko",
-                    "SakuToko",
-                ] {
+                for title in ["SakuToko - Aplikasi Kasir & Manajemen Toko", "SakuToko"] {
                     let w = to_wide(title);
                     let hwnd = FindWindowW(ptr::null(), w.as_ptr());
                     if !hwnd.is_null() {
@@ -1395,29 +1524,34 @@ pub fn run() {
         serde_json::to_value(res).map_err(|e| e.to_string())
     }));
 
-    // Jalankan server HTTP/WS lokal dengan auto-port fallback (8787..8801) agar
-    // bentrok port dengan aplikasi lain tidak pernah mematikan fitur HP WiFi / upload / cetak.
+    // Jalankan server HTTP/WS lokal dengan auto-port fallback (8787..8801) secara sinkron
+    // saat startup agar port aktif (termasuk fallback) langsung tersedia sebelum UI memuat health_check.
     let wifi_boot = wifi.clone();
-    tauri::async_runtime::spawn(async move {
-        match wifi_boot.start_auto_port("0.0.0.0", 8787, 15).await {
-            Ok(st) => {
-                tracing::info!("Server WiFi lokal SakuToko aktif di {}", st.url);
-            }
-            Err(err) => {
-                tracing::warn!("Server WiFi lokal tidak bisa dibuka otomatis: {err}");
-            }
-        }
-    });
-
     let app_state = DesktopState {
         db,
         wifi,
         current_actor: Arc::new(RwLock::new(None)),
-        startup_notice,
+        current_session_token: Arc::new(RwLock::new(None)),
     };
 
     tauri::Builder::default()
         .manage(app_state)
+        .setup(move |_app| {
+            match tauri::async_runtime::block_on(wifi_boot.start_auto_port("0.0.0.0", 8787, 15)) {
+                Ok(st) => {
+                    tracing::info!("Server WiFi lokal SakuToko aktif di {}", st.url);
+                }
+                Err(err) => {
+                    tracing::warn!("Server WiFi lokal tidak bisa dibuka otomatis: {err}");
+                    if wifi_boot.state().get_startup_notice().is_none() {
+                        wifi_boot.set_startup_notice(Some(format!(
+                            "Server WiFi lokal belum dapat aktif otomatis ({err}). Anda bisa mencobanya lagi di menu Kasir HP (WiFi)."
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             health_check,
             onboarding_status,

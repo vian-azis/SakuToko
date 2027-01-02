@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertTriangle,
@@ -8,11 +8,8 @@ import {
   CameraOff,
   CheckCircle2,
   ClipboardCheck,
-  Copy,
   Flashlight,
   FlashlightOff,
-  ImageUp,
-  Info,
   KeyRound,
   LogOut,
   MapPin,
@@ -32,8 +29,16 @@ import {
   Trash2,
   UserCheck,
   Wifi,
+  WifiOff,
+  X,
 } from 'lucide-react';
-import { api, ApiError, resolveMediaUrl, useRealtimeEvents } from '../lib/api';
+import {
+  api,
+  ApiError,
+  onMobileAuthExpired,
+  resolveMediaUrl,
+  useRealtimeEvents,
+} from '../lib/api';
 import {
   daysUntil,
   formatDateIndo,
@@ -51,6 +56,7 @@ import type {
   Customer,
   DashboardSummary,
   LoyaltySettings,
+  PairExchangeResponse,
   PaymentMethod,
   Product,
   ProductDetail,
@@ -65,16 +71,18 @@ import {
   BrandLogo,
   Button,
   Card,
-  ColorThemePicker,
   Dialog,
   EmptyState,
   Input,
   PinPad,
+  RupiahInput,
   Select,
+  Spinner,
   ThemeToggle,
 } from '../components/ui';
 
 type MobileMode = 'scan' | 'stock' | 'opname' | 'pos' | 'history';
+type LiveCameraSupport = 'checking' | 'supported' | 'unsupported';
 
 interface NativeBarcodeResult {
   rawValue?: string;
@@ -84,7 +92,10 @@ interface NativeBarcodeDetector {
   detect: (source: ImageBitmapSource) => Promise<NativeBarcodeResult[]>;
 }
 
-type BarcodeDetectorConstructor = new (options?: { formats?: string[] }) => NativeBarcodeDetector;
+interface BarcodeDetectorConstructor {
+  new (options?: { formats?: string[] }): NativeBarcodeDetector;
+  getSupportedFormats?: () => Promise<string[]>;
+}
 
 interface TorchCapabilities extends MediaTrackCapabilities {
   torch?: boolean;
@@ -119,6 +130,109 @@ interface MobileCartLine {
 
 const MOBILE_CART_KEY = 'sakutoko-mobile-cart-v2';
 
+const DESIRED_NATIVE_FORMATS = [
+  'ean_13',
+  'ean_8',
+  'upc_a',
+  'upc_e',
+  'code_128',
+  'code_39',
+  'itf',
+  'codabar',
+  'qr_code',
+] as const;
+
+// Deduplicate single-use 6-digit pairing exchanges at module scope so React StrictMode
+// double-mount never consumes the same QR code twice.
+const inflightPairings = new Map<string, Promise<PairExchangeResponse>>();
+const PAIRING_SUCCESS_CACHE_MS = 10_000;
+const PAIRING_ERROR_DEDUP_MS = 1_500;
+
+function exchangePairingDedup(
+  cleanCode: string,
+  deviceName: string,
+  forceFresh = false,
+): Promise<PairExchangeResponse> {
+  if (forceFresh) {
+    inflightPairings.delete(cleanCode);
+  }
+  const existing = inflightPairings.get(cleanCode);
+  if (existing) return existing;
+
+  const promise = api.mobile
+    .exchangePairing({
+      pairing_code: cleanCode,
+      device_name: deviceName,
+    })
+    .then((res) => {
+      setTimeout(() => {
+        if (inflightPairings.get(cleanCode) === promise) {
+          inflightPairings.delete(cleanCode);
+        }
+      }, PAIRING_SUCCESS_CACHE_MS);
+      return res;
+    })
+    .catch((err) => {
+      setTimeout(() => {
+        if (inflightPairings.get(cleanCode) === promise) {
+          inflightPairings.delete(cleanCode);
+        }
+      }, PAIRING_ERROR_DEDUP_MS);
+      throw err;
+    });
+
+  inflightPairings.set(cleanCode, promise);
+  return promise;
+}
+
+function formatExpiredPairingMessage(reason?: string): string {
+  if (reason && /dicabut/i.test(reason)) {
+    return 'Akses HP ini telah dicabut dari komputer kasir. Pindai QR baru untuk menyambung lagi.';
+  }
+  return 'Sesi HP sudah berakhir. Pindai QR baru dari komputer kasir.';
+}
+
+function hasBasicLiveCameraApi(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    Boolean(window.isSecureContext) &&
+    Boolean(navigator.mediaDevices) &&
+    typeof navigator.mediaDevices.getUserMedia === 'function'
+  );
+}
+
+async function detectLiveCameraSupport(): Promise<boolean> {
+  if (!hasBasicLiveCameraApi()) {
+    return false;
+  }
+  if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      if (devices.length > 0 && !devices.some((d) => d.kind === 'videoinput')) {
+        return false;
+      }
+    } catch {
+      // Ignore enumerateDevices errors and allow getUserMedia probe
+    }
+  }
+  return true;
+}
+
+function isCameraNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  const name =
+    typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    name === 'NotFoundError' ||
+    name === 'DevicesNotFoundError' ||
+    /notfounderror|devicesnotfounderror|requested device not found|no camera|device not found|tidak ada kamera/i.test(
+      msg,
+    )
+  );
+}
+
 function computeMobileLinePrice(
   product: Product,
   units: ProductDetail['units'],
@@ -139,7 +253,7 @@ function computeMobileLinePrice(
   if (matchingTiers.length > 0) {
     const best = matchingTiers[0];
     price = best.unit_name === unitName ? best.price : Math.round(best.price * factor);
-    tierApplied = best.label || `Grosir >= ${best.min_qty}`;
+    tierApplied = best.label || `Grosir >= ${formatNumber(best.min_qty)}`;
   }
 
   return { unit_price: price, conversion_factor: factor, tier_applied: tierApplied };
@@ -185,154 +299,57 @@ function clearCodeFromUrl(): void {
   try {
     const url = new URL(window.location.href);
     url.searchParams.delete('code');
-    window.history.replaceState({}, '', url.pathname + url.search + (url.hash.includes('?') ? url.hash.slice(0, url.hash.indexOf('?')) : url.hash));
+    const cleanHash = url.hash.includes('?') ? url.hash.slice(0, url.hash.indexOf('?')) : url.hash;
+    window.history.replaceState({}, '', url.pathname + url.search + cleanHash);
   } catch {
     // Ignore history API restriction
   }
 }
 
-async function resizeImageFileForBarcode(
-  file: File,
-  maxDim: number,
-  cropCenterRatio?: number,
-): Promise<File> {
-  const url = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Gagal memuat foto'));
-      el.src = url;
-    });
-    const natW = img.naturalWidth || img.width;
-    const natH = img.naturalHeight || img.height;
-    if (!natW || !natH) return file;
-
-    const srcW = cropCenterRatio ? Math.round(natW * cropCenterRatio) : natW;
-    const srcH = cropCenterRatio ? Math.round(natH * cropCenterRatio) : natH;
-    const srcX = Math.round((natW - srcW) / 2);
-    const srcY = Math.round((natH - srcH) / 2);
-
-    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-    const dstW = Math.max(1, Math.round(srcW * scale));
-    const dstH = Math.max(1, Math.round(srcH * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = dstW;
-    canvas.height = dstH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return file;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, dstW, dstH);
-    ctx.drawImage(img, srcX, srcY, srcW, srcH, 0, 0, dstW, dstH);
-
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92),
-    );
-    if (!blob) return file;
-    return new File([blob], 'barcode-capture.jpg', { type: 'image/jpeg' });
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-async function decodeBarcodeFromPhoto(file: File): Promise<string> {
-  // 1. Try native BarcodeDetector first if browser supports it
-  const DetectorCtor = (
-    window as unknown as { BarcodeDetector?: BarcodeDetectorConstructor }
-  ).BarcodeDetector;
-  if (DetectorCtor && typeof createImageBitmap === 'function') {
-    try {
-      const detector = new DetectorCtor({
-        formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
-      });
-      const bmp = await createImageBitmap(file);
-      try {
-        const results = await detector.detect(bmp);
-        const val = results[0]?.rawValue?.trim();
-        if (val) return val;
-      } finally {
-        bmp.close?.();
-      }
-    } catch {
-      // Fall through to canvas + html5-qrcode
-    }
-  }
-
-  // 2. Prepare clean hidden host element for html5-qrcode scanFile
-  const { Html5Qrcode } = await import('html5-qrcode');
-  const tempId = 'tl-photo-decoder-tmp';
-  let el = document.getElementById(tempId);
-  if (!el) {
-    el = document.createElement('div');
-    el.id = tempId;
-    el.style.display = 'none';
-    document.body.appendChild(el);
-  }
-
-  // Try resized full frame (prevents iPhone 12MP OOM/failures), then center crop, then raw original
-  const attempts: Array<() => Promise<File>> = [
-    () => resizeImageFileForBarcode(file, 1400),
-    () => resizeImageFileForBarcode(file, 1100, 0.7),
-    async () => file,
-  ];
-
-  for (const makeCandidate of attempts) {
-    const scanner = new Html5Qrcode(tempId);
-    try {
-      const candidate = await makeCandidate();
-      const decoded = await scanner.scanFile(candidate, false);
-      if (decoded?.trim()) {
-        return decoded.trim();
-      }
-    } catch {
-      // Try next candidate
-    } finally {
-      try {
-        scanner.clear();
-      } catch {
-        // Ignore clear error
-      }
-    }
-  }
-  throw new Error('Barcode tidak terdeteksi');
-}
-
 interface ScannerWidgetProps {
   onDetected: (barcode: string) => void;
   paused?: boolean;
+  showManualInput?: boolean;
+  cameraSupport: LiveCameraSupport;
+  onCameraUnsupported: () => void;
 }
 
-function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps) {
+function BarcodeScannerWidget({
+  onDetected,
+  paused = false,
+  showManualInput = true,
+  cameraSupport,
+  onCameraUnsupported,
+}: ScannerWidgetProps) {
   const addToast = useAppStore((s) => s.addToast);
+  const rawId = useId();
+  const html5RegionId = useMemo(
+    () => `tl-cam-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+    [rawId],
+  );
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
   const html5ScannerRef = useRef<{ stop: () => Promise<void>; clear: () => void } | null>(null);
   const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
-
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const isIOS =
-    typeof navigator !== 'undefined' &&
-    (/iPhone|iPad|iPod/i.test(ua) ||
-      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
-  const isAndroid = /Android/i.test(ua);
-  const canLiveCamera =
-    typeof window !== 'undefined' &&
-    Boolean(
-      window.isSecureContext &&
-        navigator.mediaDevices &&
-        typeof navigator.mediaDevices.getUserMedia === 'function',
-    );
+  const mountedRef = useRef(true);
+  const startEpochRef = useRef(0);
+  const autoStartedRef = useRef(false);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const onDetectedRef = useRef(onDetected);
+  onDetectedRef.current = onDetected;
+  const onCameraUnsupportedRef = useRef(onCameraUnsupported);
+  onCameraUnsupportedRef.current = onCameraUnsupported;
 
   const [cameraActive, setCameraActive] = useState(false);
-  const [cameraError, setCameraError] = useState<string | null>(null);
-  const [engineLabel, setEngineLabel] = useState<string>('');
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [cameraPermissionHint, setCameraPermissionHint] = useState<string | null>(null);
+  const [engineMode, setEngineMode] = useState<'native' | 'html5' | null>(null);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
-  const [photoBusy, setPhotoBusy] = useState(false);
   const [manualCode, setManualCode] = useState('');
-  const [showFlagsTip, setShowFlagsTip] = useState(false);
 
   const emitBarcode = useCallback(
     (raw: string) => {
@@ -349,12 +366,13 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
       } catch {
         // Ignore vibrate unavailable
       }
-      onDetected(code);
+      onDetectedRef.current(code);
     },
-    [onDetected],
+    [],
   );
 
   const stopCamera = useCallback(async () => {
+    startEpochRef.current += 1;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -367,40 +385,76 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
       videoRef.current.srcObject = null;
     }
     if (html5ScannerRef.current) {
-      try {
-        await html5ScannerRef.current.stop();
-        html5ScannerRef.current.clear();
-      } catch {
-        // Ignore stop errors
-      }
+      const scanner = html5ScannerRef.current;
       html5ScannerRef.current = null;
+      try {
+        await scanner.stop();
+      } catch {
+        // Ignore stop errors if already stopped
+      }
+      try {
+        scanner.clear();
+      } catch {
+        // Ignore clear errors
+      }
     }
-    setCameraActive(false);
-    setTorchSupported(false);
-    setTorchOn(false);
+    if (mountedRef.current) {
+      setCameraActive(false);
+      setCameraStarting(false);
+      setEngineMode(null);
+      setTorchSupported(false);
+      setTorchOn(false);
+    }
   }, []);
 
+  // Clean up tracks cleanly on unmount or tab switch
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       void stopCamera();
     };
   }, [stopCamera]);
 
-  const startCamera = async () => {
-    setCameraError(null);
-    if (!canLiveCamera) {
-      setCameraError(
-        isIOS
-          ? 'Di iPhone lewat WiFi lokal, gunakan tombol Buka Kamera untuk memotret barcode.'
-          : 'Browser membatasi kamera live di alamat HTTP lokal. Gunakan tombol Buka Kamera di bawah.',
-      );
+  const startCamera = useCallback(async () => {
+    if (!hasBasicLiveCameraApi() || !mountedRef.current) {
+      onCameraUnsupportedRef.current();
       return;
     }
 
-    const DetectorCtor = (window as unknown as { BarcodeDetector?: BarcodeDetectorConstructor }).BarcodeDetector;
+    await stopCamera();
+    if (!mountedRef.current) return;
 
-    // Prefer fast native BarcodeDetector when available
+    const epoch = startEpochRef.current + 1;
+    startEpochRef.current = epoch;
+    setCameraStarting(true);
+    setCameraPermissionHint(null);
+
+    const isStale = () => !mountedRef.current || epoch !== startEpochRef.current;
+
+    // 1. Prefer native BarcodeDetector when available and supports both 1D barcodes & QR codes
+    const DetectorCtor = (
+      window as unknown as { BarcodeDetector?: BarcodeDetectorConstructor }
+    ).BarcodeDetector;
+
+    let nativeFormats: string[] | null = null;
     if (DetectorCtor) {
+      try {
+        if (typeof DetectorCtor.getSupportedFormats === 'function') {
+          const supported = await DetectorCtor.getSupportedFormats();
+          const filtered = DESIRED_NATIVE_FORMATS.filter((f) => supported.includes(f));
+          if (filtered.includes('qr_code') && filtered.includes('ean_13')) {
+            nativeFormats = filtered;
+          }
+        } else {
+          nativeFormats = [...DESIRED_NATIVE_FORMATS];
+        }
+      } catch {
+        nativeFormats = null;
+      }
+    }
+
+    if (DetectorCtor && nativeFormats) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
@@ -410,33 +464,47 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
           },
           audio: false,
         });
+        if (isStale()) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         streamRef.current = stream;
-        setEngineLabel('Kamera Native');
+        setEngineMode('native');
         setCameraActive(true);
+        setCameraStarting(false);
+
         await new Promise((r) => requestAnimationFrame(r));
+        if (isStale()) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
         const video = videoRef.current;
         if (video) {
           video.srcObject = stream;
-          await video.play();
+          await video.play().catch(() => undefined);
         }
+
         const track = stream.getVideoTracks()[0];
         if (track && typeof track.getCapabilities === 'function') {
-          const caps = track.getCapabilities() as TorchCapabilities;
-          setTorchSupported(Boolean(caps.torch));
+          try {
+            const caps = track.getCapabilities() as TorchCapabilities;
+            setTorchSupported(Boolean(caps.torch));
+          } catch {
+            setTorchSupported(false);
+          }
         }
 
-        const detector = new DetectorCtor({
-          formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
-        });
-
+        const detector = new DetectorCtor({ formats: nativeFormats });
         let busy = false;
         const scanLoop = () => {
-          if (!streamRef.current) return;
-          if (!paused && !busy && videoRef.current && videoRef.current.readyState >= 2) {
+          if (isStale() || !streamRef.current) return;
+          if (!pausedRef.current && !busy && videoRef.current && videoRef.current.readyState >= 2) {
             busy = true;
             detector
               .detect(videoRef.current)
               .then((results) => {
+                if (isStale()) return;
                 const value = results[0]?.rawValue;
                 if (value) emitBarcode(value);
               })
@@ -450,36 +518,151 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
         rafRef.current = requestAnimationFrame(scanLoop);
         return;
       } catch (err) {
+        if (isStale()) return;
         await stopCamera();
-        const message = err instanceof Error ? err.message : 'Tidak dapat mengakses kamera.';
-        setCameraError(`Kamera gagal dibuka: ${message}`);
+        if (!mountedRef.current) return;
+        if (isCameraNotFoundError(err)) {
+          onCameraUnsupportedRef.current();
+          return;
+        }
+        setCameraPermissionHint(
+          'Izin kamera belum aktif. Ketuk tombol di bawah untuk mengizinkan kamera.',
+        );
         return;
       }
     }
 
-    // Fallback to html5-qrcode library
+    // 2. Fallback to html5-qrcode supporting 1D barcodes & 2D QR codes
     try {
-      const { Html5Qrcode } = await import('html5-qrcode');
-      const regionId = 'tl-html5-qrcode-region';
-      setEngineLabel('Kamera Live');
+      const { Html5Qrcode, Html5QrcodeSupportedFormats } = await import('html5-qrcode');
+      if (isStale()) return;
+
+      const formatsToSupport = [
+        Html5QrcodeSupportedFormats.QR_CODE,
+        Html5QrcodeSupportedFormats.EAN_13,
+        Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.UPC_A,
+        Html5QrcodeSupportedFormats.UPC_E,
+        Html5QrcodeSupportedFormats.CODE_128,
+        Html5QrcodeSupportedFormats.CODE_39,
+        Html5QrcodeSupportedFormats.ITF,
+        Html5QrcodeSupportedFormats.CODABAR,
+      ];
+
+      setEngineMode('html5');
       setCameraActive(true);
-      await new Promise((r) => requestAnimationFrame(r));
-      const qr = new Html5Qrcode(regionId);
+      // Wait 2 animation frames so container width is settled before html5-qrcode measures it
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      if (isStale()) return;
+
+      const qr = new Html5Qrcode(html5RegionId, {
+        formatsToSupport,
+        verbose: false,
+      });
       html5ScannerRef.current = qr;
-      await qr.start(
-        { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 240, height: 140 } },
-        (decodedText) => {
-          if (!paused) emitBarcode(decodedText);
-        },
-        () => undefined,
-      );
+
+      const scanConfig = {
+        fps: 10,
+        qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
+          width: Math.min(260, Math.max(170, Math.floor(viewfinderWidth * 0.74))),
+          height: Math.min(132, Math.max(96, Math.floor(viewfinderHeight * 0.62))),
+        }),
+      };
+
+      const onDecoded = (decodedText: string) => {
+        if (!pausedRef.current && !isStale()) emitBarcode(decodedText);
+      };
+
+      try {
+        await qr.start({ facingMode: 'environment' }, scanConfig, onDecoded, () => undefined);
+      } catch (firstErr) {
+        if (isStale()) {
+          await qr.stop().catch(() => undefined);
+          try {
+            qr.clear();
+          } catch {
+            // Ignore clear error
+          }
+          return;
+        }
+        const firstName =
+          firstErr && typeof firstErr === 'object' && 'name' in firstErr
+            ? String((firstErr as { name?: unknown }).name)
+            : '';
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        if (firstName === 'OverconstrainedError' || /overconstrained/i.test(firstMsg)) {
+          await qr.start({ facingMode: 'user' }, scanConfig, onDecoded, () => undefined);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (isStale()) {
+        await qr.stop().catch(() => undefined);
+        try {
+          qr.clear();
+        } catch {
+          // Ignore clear error
+        }
+        return;
+      }
+      // Enforce full-bleed cover sizing on injected video element so no black side strip appears
+      const regionEl = document.getElementById(html5RegionId);
+      const injectedVideo = regionEl?.querySelector('video');
+      if (injectedVideo) {
+        injectedVideo.style.width = '100%';
+        injectedVideo.style.height = '100%';
+        injectedVideo.style.objectFit = 'cover';
+        injectedVideo.style.display = 'block';
+      }
+      setCameraStarting(false);
     } catch (err) {
+      if (isStale()) return;
       await stopCamera();
-      const message = err instanceof Error ? err.message : 'Izin kamera ditolak atau tidak tersedia.';
-      setCameraError(`Kamera live gagal dibuka: ${message}. Gunakan tombol Buka Kamera di bawah.`);
+      if (!mountedRef.current) return;
+      if (isCameraNotFoundError(err)) {
+        onCameraUnsupportedRef.current();
+        return;
+      }
+      setCameraPermissionHint(
+        'Izin kamera belum aktif. Ketuk tombol di bawah untuk mengizinkan kamera.',
+      );
     }
-  };
+  }, [emitBarcode, html5RegionId, stopCamera]);
+
+  // Auto-request camera permission / start live camera when live camera is supported
+  useEffect(() => {
+    if (cameraSupport !== 'supported' || autoStartedRef.current) return;
+    let active = true;
+
+    const tryAutoStart = async () => {
+      try {
+        if (navigator.permissions?.query) {
+          const perm = await navigator.permissions.query({
+            name: 'camera' as PermissionName,
+          });
+          if (!active || !mountedRef.current || autoStartedRef.current) return;
+          if (perm.state === 'denied') {
+            autoStartedRef.current = true;
+            setCameraPermissionHint(
+              'Izin kamera diblokir browser. Izinkan kamera lalu ketuk tombol di bawah.',
+            );
+            return;
+          }
+        }
+      } catch {
+        // Safari/Firefox may not support camera permission query; proceed to getUserMedia popup
+      }
+      if (!active || !mountedRef.current || autoStartedRef.current) return;
+      autoStartedRef.current = true;
+      void startCamera();
+    };
+
+    void tryAutoStart();
+    return () => {
+      active = false;
+    };
+  }, [cameraSupport, startCamera]);
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -493,34 +676,6 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
     }
   };
 
-  const handlePhotoCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const input = e.currentTarget;
-    const file = input.files?.[0];
-    if (!file) return;
-    setPhotoBusy(true);
-    setCameraError(null);
-    try {
-      const decoded = await decodeBarcodeFromPhoto(file);
-      emitBarcode(decoded);
-      addToast({
-        title: 'Barcode terbaca',
-        description: decoded,
-        tone: 'success',
-        durationMs: 2500,
-      });
-    } catch {
-      playBeep('error');
-      addToast({
-        title: 'Barcode belum terbaca',
-        description: 'Coba foto lebih dekat, fokus pada garis barcode, dan cukup cahaya.',
-        tone: 'warning',
-      });
-    } finally {
-      setPhotoBusy(false);
-      input.value = '';
-    }
-  };
-
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualCode.trim()) return;
@@ -528,207 +683,118 @@ function BarcodeScannerWidget({ onDetected, paused = false }: ScannerWidgetProps
     setManualCode('');
   };
 
-  const originUrl = typeof window !== 'undefined' ? window.location.origin : 'http://192.168.1.10:8787';
+  const manualForm = showManualInput ? (
+    <form onSubmit={handleManualSubmit} className="flex gap-2">
+      <Input
+        placeholder="Ketik barcode / SKU..."
+        inputMode="text"
+        value={manualCode}
+        onChange={(e) => setManualCode(e.target.value)}
+        wrapperClassName="flex-1"
+        className="min-h-12 text-base"
+        leftAddon={<ScanBarcode className="h-4 w-4" aria-hidden="true" />}
+      />
+      <Button type="submit" variant="success" size="lg" className="min-h-12 px-5">
+        Kirim
+      </Button>
+    </form>
+  ) : null;
+
+  // Automatically hide entire live camera UI whenever unsupported (HTTP LAN or no camera)
+  if (cameraSupport !== 'supported') {
+    return manualForm;
+  }
 
   return (
     <div className="space-y-3">
-      {/* Live Camera Viewport: only rendered when live stream is supported (never shows dead black box on iOS HTTP) */}
-      {canLiveCamera && (
+      {cameraActive ? (
         <div className="relative overflow-hidden rounded-2xl border border-[var(--border)] bg-[#071412] text-white">
+          <style>{`#${html5RegionId}{width:100%!important;height:13rem!important;position:relative!important;}#${html5RegionId} video{width:100%!important;height:13rem!important;object-fit:cover!important;display:block!important;}#${html5RegionId}>div{width:100%!important;}`}</style>
           <video
             ref={videoRef}
             autoPlay
             muted
             playsInline
-            className={`h-52 w-full object-cover ${cameraActive && engineLabel === 'Kamera Native' ? 'block' : 'hidden'}`}
+            className={`h-52 w-full object-cover ${
+              engineMode === 'native' ? 'block' : 'hidden'
+            }`}
           />
           <div
-            id="tl-html5-qrcode-region"
-            className={`w-full ${cameraActive && engineLabel === 'Kamera Live' ? 'block min-h-[210px]' : 'hidden'}`}
+            id={html5RegionId}
+            className={`w-full h-52 overflow-hidden [&_video]:w-full! [&_video]:h-52! [&_video]:object-cover! [&_video]:block! [&>div]:w-full! ${
+              engineMode === 'html5' ? 'block' : 'hidden'
+            }`}
           />
 
-          {cameraActive && engineLabel === 'Kamera Native' && (
+          {engineMode === 'native' && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="h-28 w-64 rounded-xl border-2 border-teal-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]">
+              <div className="h-28 w-60 rounded-xl border-2 border-teal-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]">
                 <div className="mt-14 h-0.5 w-full bg-teal-400/80 animate-pulse" />
               </div>
             </div>
           )}
 
-          {!cameraActive && (
-            <div className="flex min-h-[144px] flex-col items-center justify-center gap-2.5 p-4 text-center">
-              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-teal-500/20 text-teal-300">
-                <Camera className="h-5 w-5" />
-              </div>
-              <p className="text-xs text-slate-300 max-w-xs">
-                Tekan <strong>Kamera Live</strong> atau <strong>Foto Barcode</strong> untuk scan.
-              </p>
-            </div>
-          )}
-
-          {cameraActive && (
-            <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
-              <span className="rounded-full bg-black/60 px-2.5 py-1 text-[10px] font-semibold text-teal-200 backdrop-blur-xs">
-                ● Live · {engineLabel}
-              </span>
-              <div className="flex items-center gap-1.5">
-                {torchSupported && (
-                  <button
-                    type="button"
-                    onClick={() => void toggleTorch()}
-                    aria-label={torchOn ? 'Matikan senter' : 'Nyalakan senter'}
-                    className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-xs cursor-pointer"
-                  >
-                    {torchOn ? <FlashlightOff className="h-4.5 w-4.5" /> : <Flashlight className="h-4.5 w-4.5" />}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      <div id="tl-photo-decoder-tmp" className="hidden" />
-
-      {cameraError && (
-        <div className="rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--ink)] flex items-start gap-2">
-          <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{cameraError}</span>
-        </div>
-      )}
-
-      {/* Primary Camera & Photo Buttons (Native <label> ensures iOS Safari triggers camera popup reliably!) */}
-      {canLiveCamera ? (
-        <div className="grid grid-cols-2 gap-2.5">
-          {cameraActive ? (
-            <Button
-              variant="danger"
-              size="lg"
-              className="min-h-12"
-              leftIcon={<CameraOff className="h-5 w-5" aria-hidden="true" />}
-              onClick={() => void stopCamera()}
-            >
-              Stop Kamera
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              size="lg"
-              className="min-h-12"
-              leftIcon={<Camera className="h-5 w-5" aria-hidden="true" />}
-              onClick={() => void startCamera()}
-            >
-              Kamera Live
-            </Button>
-          )}
-
-          <label
-            className={`inline-flex items-center justify-center gap-2 min-h-12 px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] text-sm font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer transition-colors ${photoBusy ? 'opacity-60 pointer-events-none' : ''}`}
-          >
-            <input
-              type="file"
-              accept="image/*"
-              capture="environment"
-              className="sr-only"
-              disabled={photoBusy}
-              onChange={(e) => void handlePhotoCapture(e)}
-            />
-            <ImageUp className="h-5 w-5 shrink-0" aria-hidden="true" />
-            <span>{photoBusy ? 'Membaca...' : 'Foto Barcode'}</span>
-          </label>
-        </div>
-      ) : (
-        <div className="space-y-2">
-          <div className="grid grid-cols-3 gap-2">
-            <label
-              className={`col-span-2 inline-flex items-center justify-center gap-2 min-h-12 px-4 rounded-xl bg-[var(--brand)] text-[var(--brand-ink)] text-sm font-bold hover:bg-[var(--brand-hover)] cursor-pointer transition-colors shadow-xs ${photoBusy ? 'opacity-60 pointer-events-none' : ''}`}
-            >
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                className="sr-only"
-                disabled={photoBusy}
-                onChange={(e) => void handlePhotoCapture(e)}
-              />
-              <Camera className="h-5 w-5 shrink-0" aria-hidden="true" />
-              <span>{photoBusy ? 'Membaca barcode...' : 'Buka Kamera'}</span>
-            </label>
-
-            <label
-              className={`inline-flex items-center justify-center gap-1.5 min-h-12 px-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] text-xs font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer transition-colors ${photoBusy ? 'opacity-60 pointer-events-none' : ''}`}
-            >
-              <input
-                type="file"
-                accept="image/*"
-                className="sr-only"
-                disabled={photoBusy}
-                onChange={(e) => void handlePhotoCapture(e)}
-              />
-              <ImageUp className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Galeri</span>
-            </label>
-          </div>
-          <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed px-0.5">
-            {isIOS
-              ? 'Tekan Buka Kamera untuk memotret barcode pakai kamera iPhone, lalu pilih Gunakan Foto.'
-              : 'Tekan Buka Kamera untuk foto barcode, atau ketik SKU/barcode di bawah.'}
-          </p>
-        </div>
-      )}
-
-      {/* Manual Barcode Input */}
-      <form onSubmit={handleManualSubmit} className="flex gap-2">
-        <Input
-          placeholder="Ketik barcode / SKU manual..."
-          inputMode="text"
-          value={manualCode}
-          onChange={(e) => setManualCode(e.target.value)}
-          wrapperClassName="flex-1"
-          className="min-h-12 text-base"
-          leftAddon={<ScanBarcode className="h-4 w-4" aria-hidden="true" />}
-        />
-        <Button type="submit" variant="success" size="lg" className="min-h-12 px-5">
-          Kirim
-        </Button>
-      </form>
-
-      {/* Expandable Chrome HTTP Flag Tip (Android only; iPhone does not support chrome://flags) */}
-      {!canLiveCamera && isAndroid && (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3 text-xs">
-          <button
-            type="button"
-            onClick={() => setShowFlagsTip((v) => !v)}
-            className="flex w-full items-center justify-between gap-2 text-left font-semibold text-[var(--ink)] cursor-pointer min-h-8"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Info className="h-4 w-4 text-[var(--info)] shrink-0" aria-hidden="true" />
-              Ingin kamera live terus menyala di Chrome Android?
+          <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
+            <span className="rounded-full bg-black/65 px-2.5 py-1 text-[10px] font-semibold text-teal-200 backdrop-blur-xs">
+              Live · Barcode &amp; QR
             </span>
-            <span className="text-[var(--brand)]">{showFlagsTip ? 'Tutup' : 'Lihat Cara'}</span>
-          </button>
-          {showFlagsTip && (
-            <div className="mt-2.5 space-y-2 border-t border-[var(--border)] pt-2.5 text-[var(--ink-muted)] leading-relaxed">
-              <p>1. Buka tab baru di Chrome, kunjungi: <code className="rounded bg-[var(--surface)] px-1 py-0.5 text-[var(--ink)] [overflow-wrap:anywhere]">chrome://flags/#unsafely-treat-insecure-origin-as-secure</code></p>
-              <p>2. Tambahkan alamat di bawah, pilih <strong>Enabled</strong>, lalu tekan <strong>Relaunch</strong>.</p>
-              <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--surface)] border border-[var(--border)] px-2.5 py-1.5">
-                <code className="font-mono text-[11px] text-[var(--brand)] [overflow-wrap:anywhere]">{originUrl}</code>
+            <div className="flex items-center gap-1.5">
+              {torchSupported && (
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(originUrl).catch(() => undefined);
-                    addToast({ title: 'Alamat disalin', tone: 'success', durationMs: 1800 });
-                  }}
-                  aria-label="Salin alamat server"
-                  className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                  onClick={() => void toggleTorch()}
+                  aria-label={torchOn ? 'Matikan senter' : 'Nyalakan senter'}
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-xs cursor-pointer"
                 >
-                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  {torchOn ? (
+                    <FlashlightOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Flashlight className="h-4 w-4" aria-hidden="true" />
+                  )}
                 </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void stopCamera()}
+                className="inline-flex h-9 items-center gap-1 rounded-full bg-black/65 px-3 text-[11px] font-semibold text-white backdrop-blur-xs cursor-pointer"
+              >
+                <CameraOff className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Stop</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3.5 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--brand-soft)] text-[var(--brand)] shrink-0">
+                <Camera className="h-4.5 w-4.5" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[var(--ink)]">Kamera Barcode &amp; QR</p>
+                <p className="text-[11px] text-[var(--ink-muted)] truncate">
+                  {cameraStarting
+                    ? 'Meminta izin kamera...'
+                    : cameraPermissionHint || 'Arahkan kamera ke barcode atau kode QR.'}
+                </p>
               </div>
             </div>
-          )}
+          </div>
+          <Button
+            variant="primary"
+            size="md"
+            className="w-full min-h-11"
+            loading={cameraStarting}
+            leftIcon={<Camera className="h-4.5 w-4.5" aria-hidden="true" />}
+            onClick={() => void startCamera()}
+          >
+            Izinkan / Aktifkan Kamera
+          </Button>
         </div>
       )}
+
+      {manualForm}
     </div>
   );
 }
@@ -740,17 +806,57 @@ export default function MobileCompanionPage() {
   const store = useAppStore((s) => s.store);
   const wsConnected = useAppStore((s) => s.wsConnected);
   const setDevicePairing = useAppStore((s) => s.setDevicePairing);
+  const updateDeviceInfo = useAppStore((s) => s.updateDeviceInfo);
   const clearDevicePairing = useAppStore((s) => s.clearDevicePairing);
+  const clearSession = useAppStore((s) => s.clearSession);
   const setMobileStaff = useAppStore((s) => s.setMobileStaff);
   const clearMobileStaff = useAppStore((s) => s.clearMobileStaff);
   const addToast = useAppStore((s) => s.addToast);
 
-  // Pairing State
+  // Pairing & Session Verification State
+  const [pendingUrlCode, setPendingUrlCode] = useState(() => extractPairingCodeFromUrl());
   const [pairingCode, setPairingCode] = useState(() => extractPairingCodeFromUrl());
   const [deviceName, setDeviceName] = useState(() => detectDeviceName());
-  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(() => extractPairingCodeFromUrl().length === 6);
   const [pairingError, setPairingError] = useState<string | null>(null);
-  const autoAttemptedRef = useRef(false);
+  const [pairedStoreName, setPairedStoreName] = useState('');
+  const [verifiedDeviceToken, setVerifiedDeviceToken] = useState<string | null>(null);
+  const [verifyingSession, setVerifyingSession] = useState(
+    () => Boolean(useAppStore.getState().deviceToken) && extractPairingCodeFromUrl().length !== 6,
+  );
+  const [sessionNetworkError, setSessionNetworkError] = useState<string | null>(null);
+  const [verifyRetryTick, setVerifyRetryTick] = useState(0);
+  const [liveCameraSupport, setLiveCameraSupport] = useState<LiveCameraSupport>(() =>
+    hasBasicLiveCameraApi() ? 'checking' : 'unsupported',
+  );
+  const handleCameraUnsupported = useCallback(() => {
+    setLiveCameraSupport('unsupported');
+  }, []);
+
+  // Automatically detect live camera capability once at page level
+  useEffect(() => {
+    let active = true;
+    if (!hasBasicLiveCameraApi()) {
+      setLiveCameraSupport('unsupported');
+      return;
+    }
+    detectLiveCameraSupport()
+      .then((supported) => {
+        if (!active) return;
+        setLiveCameraSupport(supported ? 'supported' : 'unsupported');
+      })
+      .catch(() => {
+        if (!active) return;
+        setLiveCameraSupport('unsupported');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isPairedReady = Boolean(
+    deviceToken && verifiedDeviceToken === deviceToken && pendingUrlCode.length !== 6,
+  );
 
   // Staff PIN Switcher
   const [pinDialogOpen, setPinDialogOpen] = useState(false);
@@ -793,6 +899,7 @@ export default function MobileCompanionPage() {
   const [lookupResults, setLookupResults] = useState<Product[]>([]);
   const [selectedDetail, setSelectedDetail] = useState<ProductDetail | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
+  const lookupSeqRef = useRef(0);
 
   // Mode 3: Opname
   const [opnames, setOpnames] = useState<StockOpname[]>([]);
@@ -801,18 +908,25 @@ export default function MobileCompanionPage() {
   const [opnameQty, setOpnameQty] = useState('0');
   const [opnameNote, setOpnameNote] = useState('');
   const [opnameSaving, setOpnameSaving] = useState(false);
-  const [opnameHistory, setOpnameHistory] = useState<{ name: string; qty: number; unit: string; ts: string }[]>([]);
+  const [opnameHistory, setOpnameHistory] = useState<
+    { name: string; qty: number; unit: string; ts: string }[]
+  >([]);
 
-  // Mode 4: Kasir Keliling Pro (persisted cart, multi-unit, customer, discount, QRIS, Hold, Remote Print, WA)
+  // Mode 4: Kasir Keliling Pro
   const [posQuery, setPosQuery] = useState('');
   const [posResults, setPosResults] = useState<Product[]>([]);
+  const [posSearching, setPosSearching] = useState(false);
+  const posSearchSeqRef = useRef(0);
+  const productDetailCacheRef = useRef<Map<string, ProductDetail>>(new Map());
+  const cartSectionRef = useRef<HTMLDivElement | null>(null);
+
   const [cart, setCart] = useState<MobileCartLine[]>(() => loadSavedMobileCart());
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
-  const [cartDiscountInput, setCartDiscountInput] = useState('');
+  const [cartDiscountRp, setCartDiscountRp] = useState<number>(0);
   const [redeemPointsInput, setRedeemPointsInput] = useState('');
   const [buyerNote, setBuyerNote] = useState('');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('CASH');
-  const [cashReceived, setCashReceived] = useState('');
+  const [cashReceivedRp, setCashReceivedRp] = useState<number>(0);
   const [checkingOut, setCheckingOut] = useState(false);
   const [holdingCart, setHoldingCart] = useState(false);
   const [remotePrintingId, setRemotePrintingId] = useState<string | null>(null);
@@ -835,9 +949,211 @@ export default function MobileCompanionPage() {
     }
   }, [cart]);
 
-  // Load store profile, customers, loyalty settings, and newest products after pairing
+  // Listen for runtime 401 / WS 4001 mobile session expiration
   useEffect(() => {
-    if (!deviceToken) return;
+    return onMobileAuthExpired((reason) => {
+      setVerifiedDeviceToken(null);
+      setVerifyingSession(false);
+      setSessionNetworkError(null);
+      setPairingError(formatExpiredPairingMessage(reason));
+      playBeep('error');
+    });
+  }, []);
+
+  // Auto-pair whenever URL contains ?code=XXXXXX, ALWAYS clearing any stale tokens first!
+  useEffect(() => {
+    const urlCode = extractPairingCodeFromUrl();
+    if (urlCode.length !== 6) {
+      if (pendingUrlCode) setPendingUrlCode('');
+      return;
+    }
+
+    let active = true;
+    setPendingUrlCode(urlCode);
+    setPairingCode(urlCode);
+    setPairingBusy(true);
+    setPairingError(null);
+    setSessionNetworkError(null);
+    setVerifiedDeviceToken(null);
+
+    // Wipe any stale deviceToken, mobileStaffToken, or desktop token before exchanging new QR code
+    clearDevicePairing();
+    clearSession();
+
+    const targetName = deviceName.trim() || detectDeviceName();
+    exchangePairingDedup(urlCode, targetName, false)
+      .then((res) => {
+        if (!active) return;
+        setDevicePairing(res.token, res.device);
+        setVerifiedDeviceToken(res.token);
+        setPairedStoreName(res.store_name || '');
+        setPendingUrlCode('');
+        setPairingBusy(false);
+        setVerifyingSession(false);
+        clearCodeFromUrl();
+        playBeep('success');
+        addToast({
+          title: 'HP Berhasil Terhubung!',
+          description: res.store_name ? `Tersambung ke ${res.store_name}` : 'Siap digunakan.',
+          tone: 'success',
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setPendingUrlCode('');
+        setPairingBusy(false);
+        setVerifyingSession(false);
+        clearCodeFromUrl();
+        playBeep('error');
+        setPairingError(
+          err instanceof ApiError
+            ? err.message
+            : 'Kode pairing tidak valid atau sudah kedaluwarsa. Buat QR baru di komputer.',
+        );
+      });
+
+    return () => {
+      active = false;
+    };
+    // Run once on mount for URL pairing code
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Validate existing deviceToken on mount (when no new ?code= in URL) via /api/wifi/me
+  useEffect(() => {
+    if (pendingUrlCode.length === 6) return;
+    if (!deviceToken) {
+      setVerifyingSession(false);
+      setVerifiedDeviceToken(null);
+      setSessionNetworkError(null);
+      return;
+    }
+    if (verifiedDeviceToken === deviceToken) {
+      setVerifyingSession(false);
+      return;
+    }
+
+    let active = true;
+    setVerifyingSession(true);
+    setSessionNetworkError(null);
+
+    api.mobile
+      .me()
+      .then((res) => {
+        if (!active) return;
+        updateDeviceInfo(res.device);
+        if (!res.staff_user && useAppStore.getState().mobileStaffToken) {
+          clearMobileStaff();
+        }
+        if (res.store_name) {
+          setPairedStoreName(res.store_name);
+        }
+        setVerifiedDeviceToken(deviceToken);
+        setVerifyingSession(false);
+        setSessionNetworkError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setVerifyingSession(false);
+        if (err instanceof ApiError && err.status === 401) {
+          clearDevicePairing();
+          setVerifiedDeviceToken(null);
+          setPairingError(formatExpiredPairingMessage(err.message));
+        } else {
+          setSessionNetworkError(
+            err instanceof ApiError
+              ? err.message
+              : 'Tidak dapat terhubung ke komputer kasir. Cek WiFi lalu coba lagi.',
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    pendingUrlCode,
+    deviceToken,
+    verifiedDeviceToken,
+    verifyRetryTick,
+    updateDeviceInfo,
+    clearMobileStaff,
+    clearDevicePairing,
+  ]);
+
+  const handleManualExchangePairing = useCallback(
+    async (codeToUse: string) => {
+      const clean = codeToUse.replace(/\D/g, '').slice(0, 6);
+      if (clean.length !== 6) {
+        setPairingError('Masukkan 6 digit kode pairing dari layar komputer.');
+        return;
+      }
+      setPairingBusy(true);
+      setPairingError(null);
+      setSessionNetworkError(null);
+      clearDevicePairing();
+      clearSession();
+      try {
+        const res = await exchangePairingDedup(
+          clean,
+          deviceName.trim() || detectDeviceName(),
+          true,
+        );
+        setDevicePairing(res.token, res.device);
+        setVerifiedDeviceToken(res.token);
+        setPairedStoreName(res.store_name || '');
+        setPendingUrlCode('');
+        clearCodeFromUrl();
+        playBeep('success');
+        addToast({
+          title: 'HP Berhasil Terhubung!',
+          description: res.store_name ? `Tersambung ke ${res.store_name}` : 'Siap digunakan.',
+          tone: 'success',
+        });
+      } catch (err) {
+        playBeep('error');
+        setPairingError(
+          err instanceof ApiError
+            ? err.message
+            : 'Kode pairing tidak valid atau sudah kedaluwarsa. Buat QR baru di komputer.',
+        );
+      } finally {
+        setPairingBusy(false);
+      }
+    },
+    [deviceName, setDevicePairing, clearDevicePairing, clearSession, addToast],
+  );
+
+  // Fetch products helper for Kasir (newest or filtered)
+  const fetchPosProducts = useCallback(async (queryText: string) => {
+    const seq = ++posSearchSeqRef.current;
+    setPosSearching(true);
+    try {
+      const trimmed = queryText.trim();
+      const res = await api.products.list(
+        {
+          search: trimmed || undefined,
+          sort_by: 'newest',
+          page_size: 20,
+        },
+        true,
+      );
+      if (seq === posSearchSeqRef.current) {
+        setPosResults(res.items);
+      }
+      return res.items;
+    } catch {
+      return null;
+    } finally {
+      if (seq === posSearchSeqRef.current) {
+        setPosSearching(false);
+      }
+    }
+  }, []);
+
+  // Load store profile, customers, loyalty settings after verified pairing
+  useEffect(() => {
+    if (!isPairedReady) return;
     api.store
       .get(true)
       .then(setRemoteStore)
@@ -851,12 +1167,46 @@ export default function MobileCompanionPage() {
         .getLoyaltySettings(true)
         .then(setLoyaltyCfg)
         .catch(() => undefined);
-      api.products
-        .list({ sort_by: 'newest', page_size: 12 }, true)
-        .then((res) => setPosResults(res.items))
-        .catch(() => undefined);
     }
-  }, [deviceToken, canPos, mobileStaffUser?.id]);
+  }, [isPairedReady, canPos, mobileStaffUser?.id]);
+
+  // Debounced live search & immediate preload of newest products in Kasir
+  useEffect(() => {
+    if (!isPairedReady || !canPos) return;
+    const trimmed = posQuery.trim();
+    const delay = trimmed ? 220 : 0;
+    const timer = setTimeout(() => {
+      void fetchPosProducts(trimmed);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [isPairedReady, canPos, posQuery, mobileStaffUser?.id, fetchPosProducts]);
+
+  // Debounced live search in Cek Stok
+  useEffect(() => {
+    if (!isPairedReady || !canViewStock || mode !== 'stock') return;
+    const trimmed = lookupQuery.trim();
+    if (!trimmed) {
+      setLookupResults([]);
+      return;
+    }
+    const seq = ++lookupSeqRef.current;
+    const timer = setTimeout(async () => {
+      setLookupBusy(true);
+      try {
+        const res = await api.products.list({ search: trimmed, page_size: 14 }, true);
+        if (seq === lookupSeqRef.current) {
+          setLookupResults(res.items);
+        }
+      } catch {
+        // Ignore transient search error while typing
+      } finally {
+        if (seq === lookupSeqRef.current) {
+          setLookupBusy(false);
+        }
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [isPairedReady, canViewStock, mode, lookupQuery]);
 
   // Generate QRIS image when QRIS modal opens
   const activeStore = remoteStore ?? store;
@@ -873,7 +1223,7 @@ export default function MobileCompanionPage() {
 
   // Load history + parked orders (+ owner summary if OWNER/MANAGER) when entering history tab
   const loadMobileHistory = useCallback(async () => {
-    if (!deviceToken || !canPos) return;
+    if (!isPairedReady || !canPos) return;
     setHistoryLoading(true);
     const today = toIsoDateInput();
     try {
@@ -894,13 +1244,13 @@ export default function MobileCompanionPage() {
     } finally {
       setHistoryLoading(false);
     }
-  }, [deviceToken, canPos, isStaffOwnerOrManager]);
+  }, [isPairedReady, canPos, isStaffOwnerOrManager]);
 
   useEffect(() => {
-    if (mode === 'history') {
+    if (mode === 'history' && isPairedReady) {
       void loadMobileHistory();
     }
-  }, [mode, loadMobileHistory]);
+  }, [mode, isPairedReady, loadMobileHistory]);
 
   const handleStaffPinSubmit = async (pinValue: string) => {
     if (pinValue.length < 4) return;
@@ -914,12 +1264,23 @@ export default function MobileCompanionPage() {
       playBeep('success');
       addToast({
         title: `Petugas aktif: ${res.user.full_name}`,
-        description: `Peran ${roleLabel(res.user.role)}. Seluruh transaksi & pesanan tercatat atas nama Anda.`,
+        description: `Peran ${roleLabel(res.user.role)}. Transaksi tercatat atas nama Anda.`,
         tone: 'success',
       });
     } catch (err) {
       setStaffPinInput('');
       playBeep('error');
+      if (
+        err instanceof ApiError &&
+        err.status === 401 &&
+        /dicabut|sesi tidak valid|berakhir/i.test(err.message)
+      ) {
+        setPinDialogOpen(false);
+        clearDevicePairing();
+        setVerifiedDeviceToken(null);
+        setPairingError(formatExpiredPairingMessage(err.message));
+        return;
+      }
       setStaffPinError(
         err instanceof ApiError ? err.message : 'PIN petugas tidak cocok. Coba lagi.',
       );
@@ -940,73 +1301,39 @@ export default function MobileCompanionPage() {
     addToast({ title: 'Keluar dari sesi petugas PIN', tone: 'info' });
   };
 
-  const handleExchangePairing = useCallback(
-    async (codeToUse: string) => {
-      const clean = codeToUse.replace(/\D/g, '').slice(0, 6);
-      if (clean.length !== 6) {
-        setPairingError('Masukkan 6 digit kode pairing dari layar komputer.');
-        return;
-      }
-      setPairingBusy(true);
-      setPairingError(null);
-      try {
-        const res = await api.mobile.exchangePairing({
-          pairing_code: clean,
-          device_name: deviceName.trim() || detectDeviceName(),
-        });
-        setDevicePairing(res.token, res.device);
-        clearCodeFromUrl();
-        playBeep('success');
-        addToast({
-          title: 'HP Berhasil Terhubung!',
-          description: res.store_name ? `Tersambung ke ${res.store_name}` : 'Siap digunakan.',
-          tone: 'success',
-        });
-      } catch (err) {
-        playBeep('error');
-        setPairingError(
-          err instanceof ApiError
-            ? err.message
-            : 'Kode pairing tidak valid atau sudah kedaluwarsa. Buat QR baru di komputer.',
-        );
-      } finally {
-        setPairingBusy(false);
-      }
-    },
-    [deviceName, setDevicePairing, addToast],
-  );
-
-  // Auto-pair if URL contains ?code=XXXXXX
-  useEffect(() => {
-    if (deviceToken || autoAttemptedRef.current) return;
-    const urlCode = extractPairingCodeFromUrl();
-    if (urlCode.length === 6) {
-      autoAttemptedRef.current = true;
-      setPairingCode(urlCode);
-      void handleExchangePairing(urlCode);
-    }
-  }, [deviceToken, handleExchangePairing]);
-
-  // Watch WS for device revocation
+  // Watch WS for device revocation & stock updates
   const handleWsEvent = useCallback(
     (ev: RealtimeEvent) => {
       if (ev.event === 'device_revoked' && deviceInfo?.id && ev.device_id === deviceInfo.id) {
         clearDevicePairing();
+        setVerifiedDeviceToken(null);
         playBeep('error');
-        setPairingError('Akses perangkat ini telah dicabut dari komputer kasir.');
+        setPairingError(formatExpiredPairingMessage('dicabut'));
         addToast({ title: 'Koneksi dicabut oleh komputer', tone: 'error' });
+      } else if (ev.event === 'stock_updated' || ev.event === 'sale_created') {
+        productDetailCacheRef.current.clear();
+        if (canPos) {
+          void fetchPosProducts(posQuery);
+        }
       }
     },
-    [deviceInfo?.id, clearDevicePairing, addToast],
+    [deviceInfo?.id, clearDevicePairing, addToast, canPos, fetchPosProducts, posQuery],
   );
 
-  useRealtimeEvents(handleWsEvent, { enabled: Boolean(deviceToken), preferDeviceToken: true });
+  useRealtimeEvents(handleWsEvent, {
+    enabled: isPairedReady,
+    preferDeviceToken: true,
+    onAuthRevoked: (reason) => {
+      setVerifiedDeviceToken(null);
+      setPairingError(formatExpiredPairingMessage(reason));
+    },
+  });
 
   // Load DRAFT opnames when entering opname tab
   useEffect(() => {
-    if (!deviceToken || mode !== 'opname' || !canOpname) return;
+    if (!isPairedReady || mode !== 'opname' || !canOpname) return;
     api.inventory
-      .listOpnames('DRAFT')
+      .listOpnames('DRAFT', true)
       .then((list) => {
         setOpnames(list);
         if (list.length > 0 && !selectedOpnameId) {
@@ -1014,7 +1341,7 @@ export default function MobileCompanionPage() {
         }
       })
       .catch(() => undefined);
-  }, [deviceToken, mode, canOpname, selectedOpnameId]);
+  }, [isPairedReady, mode, canOpname, selectedOpnameId]);
 
   const handleScanKasir = useCallback(
     async (barcode: string) => {
@@ -1036,9 +1363,19 @@ export default function MobileCompanionPage() {
           ...prev.slice(0, 14),
         ]);
         if (product) {
-          addToast({ title: product.name, description: `Terkirim ke POS • ${formatRupiah(product.sell_price)}`, tone: 'success', durationMs: 2200 });
+          addToast({
+            title: product.name,
+            description: `Terkirim ke POS · ${formatRupiah(product.sell_price)}`,
+            tone: 'success',
+            durationMs: 2200,
+          });
         } else {
-          addToast({ title: 'Barcode terkirim, produk tidak ditemukan', description: barcode, tone: 'warning', durationMs: 2600 });
+          addToast({
+            title: 'Barcode terkirim, produk tidak ditemukan',
+            description: barcode,
+            tone: 'warning',
+            durationMs: 2600,
+          });
         }
       } catch (err) {
         playBeep('error');
@@ -1076,16 +1413,21 @@ export default function MobileCompanionPage() {
 
   const handleLookupSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!lookupQuery.trim()) return;
+    const trimmed = lookupQuery.trim();
+    if (!trimmed) return;
     setLookupBusy(true);
     try {
-      const res = await api.products.list({ search: lookupQuery.trim(), page_size: 12 });
+      const res = await api.products.list({ search: trimmed, page_size: 14 }, true);
       setLookupResults(res.items);
       if (res.items.length === 1) {
-        setSelectedDetail(await api.products.get(res.items[0].id));
+        setSelectedDetail(await api.products.get(res.items[0].id, true));
       }
     } catch (err) {
-      addToast({ title: 'Gagal mencari produk', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({
+        title: 'Gagal mencari produk',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
     } finally {
       setLookupBusy(false);
     }
@@ -1132,22 +1474,29 @@ export default function MobileCompanionPage() {
         { name: opnameProduct.name, qty, unit: opnameProduct.base_unit, ts: new Date().toISOString() },
         ...prev.slice(0, 9),
       ]);
-      addToast({ title: 'Hitungan opname terkirim!', description: `${opnameProduct.name}: ${qty} ${opnameProduct.base_unit}`, tone: 'success' });
+      addToast({
+        title: 'Hitungan opname terkirim!',
+        description: `${opnameProduct.name}: ${formatNumber(qty)} ${opnameProduct.base_unit}`,
+        tone: 'success',
+      });
       setOpnameProduct(null);
       setOpnameNote('');
     } catch (err) {
       playBeep('error');
-      addToast({ title: 'Gagal menyimpan opname', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({
+        title: 'Gagal menyimpan opname',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
     } finally {
       setOpnameSaving(false);
     }
   };
 
-  const addProductDetailToCart = useCallback((detail: ProductDetail) => {
+  const addProductDetailToCart = useCallback((detail: ProductDetail, preferredUnit?: string) => {
+    const unitToUse = preferredUnit || detail.base_unit;
     setCart((prev) => {
-      const idx = prev.findIndex(
-        (l) => l.product.id === detail.id && l.unit_name === detail.base_unit,
-      );
+      const idx = prev.findIndex((l) => l.product.id === detail.id && l.unit_name === unitToUse);
       if (idx >= 0) {
         const existing = prev[idx];
         const nextQty = existing.qty + 1;
@@ -1166,7 +1515,7 @@ export default function MobileCompanionPage() {
         detail,
         detail.units ?? [],
         detail.price_tiers ?? [],
-        detail.base_unit,
+        unitToUse,
         1,
       );
       return [
@@ -1175,7 +1524,7 @@ export default function MobileCompanionPage() {
           product: detail,
           units: detail.units ?? [],
           price_tiers: detail.price_tiers ?? [],
-          unit_name: detail.base_unit,
+          unit_name: unitToUse,
           ...pricing,
           qty: 1,
           discount_amount: 0,
@@ -1187,8 +1536,14 @@ export default function MobileCompanionPage() {
 
   const addToCart = useCallback(
     async (product: Product) => {
+      const cached = productDetailCacheRef.current.get(product.id);
+      if (cached) {
+        addProductDetailToCart(cached);
+        return;
+      }
       try {
         const detail = await api.products.get(product.id, true);
+        productDetailCacheRef.current.set(product.id, detail);
         addProductDetailToCart(detail);
       } catch {
         addProductDetailToCart({ ...product, units: [], price_tiers: [] });
@@ -1218,8 +1573,31 @@ export default function MobileCompanionPage() {
   };
 
   const changeCartLineUnit = (productId: string, oldUnit: string, newUnit: string) => {
-    setCart((prev) =>
-      prev.map((line) => {
+    if (oldUnit === newUnit) return;
+    setCart((prev) => {
+      const targetLine = prev.find((l) => l.product.id === productId && l.unit_name === oldUnit);
+      if (!targetLine) return prev;
+      const existingSameUnit = prev.find(
+        (l) => l.product.id === productId && l.unit_name === newUnit,
+      );
+      if (existingSameUnit) {
+        const mergedQty = existingSameUnit.qty + targetLine.qty;
+        const pricing = computeMobileLinePrice(
+          existingSameUnit.product,
+          existingSameUnit.units,
+          existingSameUnit.price_tiers,
+          newUnit,
+          mergedQty,
+        );
+        return prev
+          .filter((l) => !(l.product.id === productId && l.unit_name === oldUnit))
+          .map((l) =>
+            l.product.id === productId && l.unit_name === newUnit
+              ? { ...l, qty: mergedQty, ...pricing }
+              : l,
+          );
+      }
+      return prev.map((line) => {
         if (line.product.id !== productId || line.unit_name !== oldUnit) return line;
         const pricing = computeMobileLinePrice(
           line.product,
@@ -1229,15 +1607,16 @@ export default function MobileCompanionPage() {
           line.qty,
         );
         return { ...line, unit_name: newUnit, ...pricing };
-      }),
-    );
+      });
+    });
   };
 
   const handlePosBarcode = useCallback(
     async (barcode: string) => {
       try {
         const res = await api.products.lookupBarcode(barcode, true);
-        addProductDetailToCart(res.product);
+        productDetailCacheRef.current.set(res.product.id, res.product);
+        addProductDetailToCart(res.product, res.matched_unit?.unit_name);
       } catch {
         playBeep('error');
         addToast({ title: 'Barcode tidak ditemukan', description: barcode, tone: 'warning' });
@@ -1246,18 +1625,43 @@ export default function MobileCompanionPage() {
     [addProductDetailToCart, addToast],
   );
 
-  const handlePosSearch = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    try {
-      const res = await api.products.list(
-        { search: posQuery.trim() || undefined, sort_by: 'newest', page_size: 16 },
-        true,
-      );
-      setPosResults(res.items);
-    } catch {
-      addToast({ title: 'Gagal mencari produk', tone: 'error' });
+  const handlePosSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = posQuery.trim();
+    const items = await fetchPosProducts(trimmed);
+    if (!trimmed) return;
+    // Quick-add on Enter if query is an exact barcode or SKU match
+    const lower = trimmed.toLowerCase();
+    const exactMatch = items?.find(
+      (p) =>
+        (p.barcode && p.barcode.toLowerCase() === lower) || p.sku.toLowerCase() === lower,
+    );
+    if (exactMatch) {
+      await addToCart(exactMatch);
+      setPosQuery('');
+      return;
+    }
+    if (!items || items.length === 0) {
+      try {
+        const found = await api.products.lookupBarcode(trimmed, true);
+        productDetailCacheRef.current.set(found.product.id, found.product);
+        addProductDetailToCart(found.product, found.matched_unit?.unit_name);
+        setPosQuery('');
+      } catch {
+        // Keep empty search state
+      }
     }
   };
+
+  const cartQtyByProduct = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const line of cart) {
+      map.set(line.product.id, (map.get(line.product.id) ?? 0) + line.qty);
+    }
+    return map;
+  }, [cart]);
+
+  const totalCartItems = useMemo(() => cart.reduce((s, l) => s + l.qty, 0), [cart]);
 
   const selectedCustomer = useMemo(
     () => customers.find((c) => c.id === selectedCustomerId) ?? null,
@@ -1272,10 +1676,7 @@ export default function MobileCompanionPage() {
       ),
     [cart],
   );
-  const cartDiscountNum = Math.min(
-    cartSubtotal,
-    Math.max(0, Number(cartDiscountInput.replace(/\D/g, '')) || 0),
-  );
+  const cartDiscountNum = Math.min(cartSubtotal, Math.max(0, cartDiscountRp));
   const maxRedeemablePoints =
     loyaltyCfg?.enabled && selectedCustomer ? selectedCustomer.points ?? 0 : 0;
   const redeemPointsNum = Math.min(
@@ -1287,13 +1688,13 @@ export default function MobileCompanionPage() {
       ? Math.min(cartSubtotal - cartDiscountNum, redeemPointsNum * loyaltyCfg.point_value_rp)
       : 0;
   const cartTotal = Math.max(0, cartSubtotal - cartDiscountNum - pointsDiscountRp);
-  const cashNum = Number(cashReceived.replace(/\D/g, '')) || 0;
+  const cashNum = Math.max(0, cashReceivedRp);
   const changeAmount = payMethod === 'CASH' ? Math.max(0, cashNum - cartTotal) : 0;
 
   const resetMobileCart = () => {
     setCart([]);
-    setCashReceived('');
-    setCartDiscountInput('');
+    setCashReceivedRp(0);
+    setCartDiscountRp(0);
     setRedeemPointsInput('');
     setBuyerNote('');
     setSelectedCustomerId('');
@@ -1360,11 +1761,7 @@ export default function MobileCompanionPage() {
     setCheckingOut(true);
     try {
       const paidAmount =
-        payMethod === 'CASH'
-          ? cashNum >= cartTotal
-            ? cashNum
-            : cartTotal
-          : cartTotal;
+        payMethod === 'CASH' ? (cashNum >= cartTotal ? cashNum : cartTotal) : cartTotal;
       const res = await api.sales.checkout(
         {
           customer_id: selectedCustomerId || null,
@@ -1384,10 +1781,12 @@ export default function MobileCompanionPage() {
       );
       setLastReceipt(res);
       resetMobileCart();
+      productDetailCacheRef.current.clear();
+      void fetchPosProducts(posQuery);
       playBeep('success');
       addToast({
         title: 'Transaksi selesai!',
-        description: `${res.sale.invoice_no} tersimpan di server laptop.`,
+        description: `${res.sale.invoice_no} tersimpan di komputer kasir.`,
         tone: 'success',
       });
     } catch (err) {
@@ -1427,13 +1826,24 @@ export default function MobileCompanionPage() {
     } catch (err) {
       addToast({
         title: 'Gagal mencetak ke printer kasir',
-        description: err instanceof ApiError ? err.message : 'Periksa pengaturan printer di komputer utama.',
+        description:
+          err instanceof ApiError ? err.message : 'Periksa pengaturan printer di komputer utama.',
         tone: 'error',
       });
     } finally {
       setRemotePrintingId(null);
     }
   };
+
+  // --- AUTO-PAIRING PROGRESS SCREEN (when arriving from QR ?code=XXXXXX) ---
+  if (pendingUrlCode.length === 6) {
+    return (
+      <div className="min-h-[100dvh] bg-[var(--bg)] px-4 py-8 flex flex-col items-center justify-center gap-4">
+        <BrandLogo size={56} />
+        <Spinner size="md" label="Menghubungkan HP ke komputer kasir..." />
+      </div>
+    );
+  }
 
   // --- PAIRING SCREEN ---
   if (!deviceToken) {
@@ -1480,7 +1890,7 @@ export default function MobileCompanionPage() {
               loading={pairingBusy}
               disabled={pairingCode.length !== 6}
               leftIcon={<Smartphone className="h-5 w-5" aria-hidden="true" />}
-              onClick={() => void handleExchangePairing(pairingCode)}
+              onClick={() => void handleManualExchangePairing(pairingCode)}
             >
               Hubungkan Sekarang
             </Button>
@@ -1495,34 +1905,109 @@ export default function MobileCompanionPage() {
     );
   }
 
+  // --- SESSION VALIDATION / NETWORK RETRY SCREEN ---
+  if (sessionNetworkError) {
+    return (
+      <div className="min-h-[100dvh] bg-[var(--bg)] px-4 py-8 flex items-center justify-center">
+        <Card padding="lg" className="w-full max-w-sm text-center space-y-4">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--warning-soft)] text-[var(--warning)]">
+            <WifiOff className="h-7 w-7" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="text-lg font-extrabold text-[var(--ink)]">
+              Gagal Terhubung ke Kasir
+            </h1>
+            <p className="mt-1 text-sm text-[var(--ink-muted)]">{sessionNetworkError}</p>
+          </div>
+          <div className="flex flex-col gap-2">
+            <Button
+              variant="primary"
+              size="lg"
+              className="w-full min-h-12"
+              leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+              onClick={() => setVerifyRetryTick((t) => t + 1)}
+            >
+              Coba Lagi
+            </Button>
+            <Button
+              variant="outline"
+              size="md"
+              className="w-full min-h-11"
+              onClick={() => {
+                clearDevicePairing();
+                setVerifiedDeviceToken(null);
+                setSessionNetworkError(null);
+              }}
+            >
+              Sambung Ulang Kode QR
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  if (verifyingSession || !isPairedReady) {
+    return (
+      <div className="min-h-[100dvh] bg-[var(--bg)] px-4 py-8 flex flex-col items-center justify-center gap-4">
+        <BrandLogo size={52} />
+        <Spinner size="md" label="Memeriksa koneksi HP..." />
+      </div>
+    );
+  }
+
   // --- PAIRED MOBILE APP ---
   const navItems: { id: MobileMode; label: string; icon: React.ReactNode; allowed: boolean }[] = [
     ...(canPos
-      ? [{ id: 'pos' as const, label: 'Kasir', icon: <ShoppingCart className="h-5 w-5" />, allowed: true }]
+      ? [
+          {
+            id: 'pos' as const,
+            label: 'Kasir',
+            icon: <ShoppingCart className="h-5 w-5" />,
+            allowed: true,
+          },
+        ]
       : []),
     { id: 'scan', label: 'Scan PC', icon: <ScanBarcode className="h-5 w-5" />, allowed: canScan },
     { id: 'stock', label: 'Cek Stok', icon: <Search className="h-5 w-5" />, allowed: canViewStock },
     ...(canOpname
-      ? [{ id: 'opname' as const, label: 'Opname', icon: <ClipboardCheck className="h-5 w-5" />, allowed: true }]
+      ? [
+          {
+            id: 'opname' as const,
+            label: 'Opname',
+            icon: <ClipboardCheck className="h-5 w-5" />,
+            allowed: true,
+          },
+        ]
       : []),
     ...(canPos
-      ? [{ id: 'history' as const, label: 'Riwayat', icon: <Receipt className="h-5 w-5" />, allowed: true }]
+      ? [
+          {
+            id: 'history' as const,
+            label: 'Riwayat',
+            icon: <Receipt className="h-5 w-5" />,
+            allowed: true,
+          },
+        ]
       : []),
   ];
 
-  const stockDetailExpiryDays = selectedDetail?.expired_date ? daysUntil(selectedDetail.expired_date) : null;
+  const stockDetailExpiryDays = selectedDetail?.expired_date
+    ? daysUntil(selectedDetail.expired_date)
+    : null;
+  const headerStoreTitle = activeStore?.name || pairedStoreName || 'SakuToko Mobile';
 
   return (
     <div className="min-h-[100dvh] bg-[var(--bg)] pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))]">
       {/* Compact Sticky Header with Staff PIN Switcher */}
       <header className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)]/95 px-3.5 py-2.5 backdrop-blur-sm">
         <div className="min-w-0">
-          <p className="truncate text-sm font-extrabold text-[var(--ink)]">
-            {activeStore?.name || 'SakuToko Mobile'}
-          </p>
+          <p className="truncate text-sm font-extrabold text-[var(--ink)]">{headerStoreTitle}</p>
           <p className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)] truncate">
             <span
-              className={`h-2 w-2 rounded-full shrink-0 ${wsConnected ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'}`}
+              className={`h-2 w-2 rounded-full shrink-0 ${
+                wsConnected ? 'bg-[var(--success)]' : 'bg-[var(--warning)]'
+              }`}
             />
             <span>{wsConnected ? 'Terhubung' : 'Menyambung...'}</span>
             <span>·</span>
@@ -1556,6 +2041,8 @@ export default function MobileCompanionPage() {
             aria-label="Putuskan koneksi HP"
             onClick={() => {
               clearDevicePairing();
+              setVerifiedDeviceToken(null);
+              setPairingError(null);
               addToast({ title: 'Perangkat diputuskan', tone: 'info' });
             }}
           >
@@ -1565,9 +2052,9 @@ export default function MobileCompanionPage() {
       </header>
 
       <main className="mx-auto max-w-lg px-3.5 py-4 space-y-4">
-        {/* Staff identity + subtle theme strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap gap-1.5">
+        {/* Staff identity strip */}
+        {(mobileStaffUser || permissions.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5">
             {mobileStaffUser ? (
               <Badge tone="success">
                 Petugas: {mobileStaffUser.full_name} ({roleLabel(mobileStaffUser.role)})
@@ -1580,21 +2067,28 @@ export default function MobileCompanionPage() {
               ))
             )}
           </div>
-          <ColorThemePicker variant="dots" className="gap-1" />
-        </div>
+        )}
 
         {/* MODE 1: SCAN KASIR */}
         {mode === 'scan' && canScan && (
           <div className="space-y-4">
-            <BarcodeScannerWidget onDetected={(code) => void handleScanKasir(code)} paused={scanSending} />
+            <BarcodeScannerWidget
+              onDetected={(code) => void handleScanKasir(code)}
+              paused={scanSending}
+              showManualInput
+              cameraSupport={liveCameraSupport}
+              onCameraUnsupported={handleCameraUnsupported}
+            />
             <Card padding="sm" className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-bold text-[var(--ink)]">Riwayat Scan Terakhir</h2>
-                <Badge tone="neutral">{recentScans.length}</Badge>
+                <Badge tone="neutral">{formatNumber(recentScans.length)}</Badge>
               </div>
               {recentScans.length === 0 ? (
                 <p className="py-4 text-center text-xs text-[var(--ink-muted)]">
-                  Scan barcode barang, otomatis langsung masuk ke keranjang POS di komputer.
+                  {liveCameraSupport === 'supported'
+                    ? 'Scan atau ketik barcode barang, otomatis langsung masuk ke keranjang POS di komputer.'
+                    : 'Ketik barcode atau SKU barang di atas, otomatis langsung masuk ke keranjang POS di komputer.'}
                 </p>
               ) : (
                 <ul className="divide-y divide-[var(--border)]">
@@ -1609,7 +2103,9 @@ export default function MobileCompanionPage() {
                       <div className="text-right shrink-0">
                         {s.price !== null ? (
                           <>
-                            <p className="font-bold text-[var(--brand)] tabular-nums">{formatRupiah(s.price)}</p>
+                            <p className="font-bold text-[var(--brand)] tabular-nums">
+                              {formatRupiah(s.price)}
+                            </p>
                             <p className="text-[10px] text-[var(--ink-muted)] tabular-nums">
                               Stok: {formatNumber(s.stock)} {s.unit}
                             </p>
@@ -1629,18 +2125,45 @@ export default function MobileCompanionPage() {
         {/* MODE 2: CEK STOK */}
         {mode === 'stock' && canViewStock && (
           <div className="space-y-4">
-            <BarcodeScannerWidget onDetected={(code) => void handleLookupBarcode(code)} paused={lookupBusy} />
+            <BarcodeScannerWidget
+              onDetected={(code) => void handleLookupBarcode(code)}
+              paused={lookupBusy}
+              showManualInput={false}
+              cameraSupport={liveCameraSupport}
+              onCameraUnsupported={handleCameraUnsupported}
+            />
 
             <form onSubmit={(e) => void handleLookupSearch(e)} className="flex gap-2">
               <Input
-                placeholder="Cari nama produk / SKU..."
+                placeholder="Cari nama produk, SKU, atau barcode..."
                 value={lookupQuery}
                 onChange={(e) => setLookupQuery(e.target.value)}
                 wrapperClassName="flex-1"
                 className="min-h-12"
-                leftAddon={<Search className="h-4 w-4" />}
+                leftAddon={<Search className="h-4 w-4" aria-hidden="true" />}
+                rightAddon={
+                  lookupQuery ? (
+                    <button
+                      type="button"
+                      aria-label="Hapus pencarian"
+                      onClick={() => {
+                        setLookupQuery('');
+                        setLookupResults([]);
+                      }}
+                      className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  ) : undefined
+                }
               />
-              <Button type="submit" variant="primary" size="lg" className="min-h-12" loading={lookupBusy}>
+              <Button
+                type="submit"
+                variant="primary"
+                size="lg"
+                className="min-h-12"
+                loading={lookupBusy}
+              >
                 Cari
               </Button>
             </form>
@@ -1660,9 +2183,12 @@ export default function MobileCompanionPage() {
                     </div>
                   )}
                   <div className="min-w-0 flex-1">
-                    <h2 className="text-base font-extrabold text-[var(--ink)]">{selectedDetail.name}</h2>
+                    <h2 className="text-base font-extrabold text-[var(--ink)]">
+                      {selectedDetail.name}
+                    </h2>
                     <p className="text-xs font-mono text-[var(--ink-subtle)]">
-                      SKU: {selectedDetail.sku} {selectedDetail.barcode ? `• ${selectedDetail.barcode}` : ''}
+                      SKU: {selectedDetail.sku}
+                      {selectedDetail.barcode ? ` · ${selectedDetail.barcode}` : ''}
                     </p>
                   </div>
                 </div>
@@ -1671,7 +2197,10 @@ export default function MobileCompanionPage() {
                   <span className="text-xs font-semibold text-[var(--ink-muted)]">Harga Ecer</span>
                   <span className="text-2xl font-extrabold text-[var(--brand)] tabular-nums">
                     {formatRupiah(selectedDetail.sell_price)}
-                    <span className="text-xs font-medium text-[var(--ink-muted)]"> /{selectedDetail.base_unit}</span>
+                    <span className="text-xs font-medium text-[var(--ink-muted)]">
+                      {' '}
+                      /{selectedDetail.base_unit}
+                    </span>
                   </span>
                 </div>
 
@@ -1703,7 +2232,13 @@ export default function MobileCompanionPage() {
                     <span className="inline-flex items-center gap-1.5 text-[var(--ink-muted)]">
                       <Calendar className="h-4 w-4" /> Kedaluwarsa
                     </span>
-                    <Badge tone={stockDetailExpiryDays !== null && stockDetailExpiryDays <= 30 ? 'danger' : 'info'}>
+                    <Badge
+                      tone={
+                        stockDetailExpiryDays !== null && stockDetailExpiryDays <= 30
+                          ? 'danger'
+                          : 'info'
+                      }
+                    >
                       {formatDateIndo(selectedDetail.expired_date)}
                     </Badge>
                   </div>
@@ -1716,9 +2251,12 @@ export default function MobileCompanionPage() {
                       {selectedDetail.units.map((u) => (
                         <div key={u.id} className="flex items-center justify-between py-2">
                           <span>
-                            <strong>{u.unit_name}</strong> ({formatNumber(u.conversion_factor)} {selectedDetail.base_unit})
+                            <strong>{u.unit_name}</strong> ({formatNumber(u.conversion_factor)}{' '}
+                            {selectedDetail.base_unit})
                           </span>
-                          <span className="font-bold text-[var(--brand)] tabular-nums">{formatRupiah(u.sell_price)}</span>
+                          <span className="font-bold text-[var(--brand)] tabular-nums">
+                            {formatRupiah(u.sell_price)}
+                          </span>
                         </div>
                       ))}
                     </div>
@@ -1733,9 +2271,11 @@ export default function MobileCompanionPage() {
                         <div key={t.id} className="flex items-center justify-between py-2">
                           <span>
                             Min {formatNumber(t.min_qty)} {t.unit_name || selectedDetail.base_unit}
-                            {t.label ? ` • ${t.label}` : ''}
+                            {t.label ? ` · ${t.label}` : ''}
                           </span>
-                          <span className="font-bold text-[var(--success)] tabular-nums">{formatRupiah(t.price)}</span>
+                          <span className="font-bold text-[var(--success)] tabular-nums">
+                            {formatRupiah(t.price)}
+                          </span>
                         </div>
                       ))}
                     </div>
@@ -1750,13 +2290,16 @@ export default function MobileCompanionPage() {
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => void api.products.get(p.id).then(setSelectedDetail).catch(() => undefined)}
+                    onClick={() =>
+                      void api.products.get(p.id, true).then(setSelectedDetail).catch(() => undefined)
+                    }
                     className="flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-left min-h-14 cursor-pointer active:scale-[0.99]"
                   >
                     <div className="min-w-0">
                       <p className="font-bold text-sm text-[var(--ink)] truncate">{p.name}</p>
                       <p className="text-xs text-[var(--ink-subtle)] tabular-nums">
-                        Stok: {formatNumber(p.stock_qty)} {p.base_unit} • Rak: {p.rack_location || '-'}
+                        Stok: {formatNumber(p.stock_qty)} {p.base_unit} · Rak:{' '}
+                        {p.rack_location || '-'}
                       </p>
                     </div>
                     <span className="font-extrabold text-sm text-[var(--brand)] tabular-nums shrink-0">
@@ -1778,11 +2321,15 @@ export default function MobileCompanionPage() {
                 <Button
                   variant="ghost"
                   size="sm"
+                  aria-label="Muat ulang sesi opname"
                   onClick={() =>
-                    void api.inventory.listOpnames('DRAFT').then((l) => {
-                      setOpnames(l);
-                      if (l.length && !selectedOpnameId) setSelectedOpnameId(l[0].id);
-                    })
+                    void api.inventory
+                      .listOpnames('DRAFT', true)
+                      .then((l) => {
+                        setOpnames(l);
+                        if (l.length && !selectedOpnameId) setSelectedOpnameId(l[0].id);
+                      })
+                      .catch(() => undefined)
                   }
                 >
                   <RefreshCw className="h-4 w-4" aria-hidden="true" />
@@ -1790,7 +2337,7 @@ export default function MobileCompanionPage() {
               </div>
               {opnames.length === 0 ? (
                 <p className="text-xs text-[var(--warning)]">
-                  Belum ada sesi Stock Opname berstatus DRAFT. Buat sesi baru terlebih dahulu di komputer menu Stok &amp; Pembelian → Stock Opname.
+                  Belum ada sesi Stock Opname aktif. Buat sesi baru di komputer lewat menu Stok &amp; Pembelian.
                 </p>
               ) : (
                 <Select
@@ -1801,15 +2348,26 @@ export default function MobileCompanionPage() {
               )}
             </Card>
 
-            <BarcodeScannerWidget onDetected={(code) => void handleOpnameScan(code)} paused={opnameSaving} />
+            <BarcodeScannerWidget
+              onDetected={(code) => void handleOpnameScan(code)}
+              paused={opnameSaving}
+              showManualInput
+              cameraSupport={liveCameraSupport}
+              onCameraUnsupported={handleCameraUnsupported}
+            />
 
             {opnameProduct && (
               <Card className="space-y-3.5 border-[var(--warning)]/50">
                 <div>
                   <p className="text-xs font-mono text-[var(--ink-subtle)]">{opnameProduct.sku}</p>
-                  <h2 className="text-base font-extrabold text-[var(--ink)]">{opnameProduct.name}</h2>
+                  <h2 className="text-base font-extrabold text-[var(--ink)]">
+                    {opnameProduct.name}
+                  </h2>
                   <p className="text-xs text-[var(--ink-muted)]">
-                    Stok di sistem: <strong className="tabular-nums">{formatNumber(opnameProduct.stock_qty)} {opnameProduct.base_unit}</strong>
+                    Stok di sistem:{' '}
+                    <strong className="tabular-nums">
+                      {formatNumber(opnameProduct.stock_qty)} {opnameProduct.base_unit}
+                    </strong>
                   </p>
                 </div>
 
@@ -1871,7 +2429,7 @@ export default function MobileCompanionPage() {
                     <li key={i} className="flex items-center justify-between py-2">
                       <span className="truncate font-medium">{h.name}</span>
                       <span className="shrink-0 font-bold text-[var(--success)] tabular-nums">
-                        {formatNumber(h.qty)} {h.unit} • {formatTimeIndo(h.ts)}
+                        {formatNumber(h.qty)} {h.unit} · {formatTimeIndo(h.ts)}
                       </span>
                     </li>
                   ))}
@@ -1881,9 +2439,9 @@ export default function MobileCompanionPage() {
           </div>
         )}
 
-        {/* MODE 4: KASIR KELILING PRO */}
+        {/* MODE 4: KASIR KELILING PRO (Default Entry) */}
         {mode === 'pos' && canPos && (
-          <div className="space-y-4">
+          <div className="space-y-3.5">
             {lastReceipt && (
               <Card className="border-[var(--success)]/45 bg-[var(--success-soft)] space-y-3">
                 <div className="flex items-center justify-between">
@@ -1932,333 +2490,408 @@ export default function MobileCompanionPage() {
               </Card>
             )}
 
+            {/* Quick jump-to-cart bar when cart has items */}
+            {cart.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  cartSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }
+                className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--brand)]/35 bg-[var(--brand)] px-3.5 py-2.5 text-left text-[var(--brand-ink)] shadow-xs cursor-pointer active:scale-[0.99]"
+              >
+                <span className="inline-flex items-center gap-2 text-xs font-bold">
+                  <ShoppingCart className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{formatNumber(totalCartItems)} item di keranjang</span>
+                </span>
+                <span className="text-sm font-extrabold tabular-nums">
+                  {formatRupiah(cartTotal)} &rsaquo;
+                </span>
+              </button>
+            )}
+
+            {/* Live camera Barcode & QR scanner (auto-hidden when unsupported!) */}
             <BarcodeScannerWidget
               onDetected={(code) => void handlePosBarcode(code)}
               paused={checkingOut || holdingCart}
+              showManualInput={false}
+              cameraSupport={liveCameraSupport}
+              onCameraUnsupported={handleCameraUnsupported}
             />
 
-            <form onSubmit={(e) => void handlePosSearch(e)} className="flex gap-2">
+            {/* Instant debounced product & barcode search */}
+            <form onSubmit={(e) => void handlePosSearchSubmit(e)} className="flex gap-2">
               <Input
-                placeholder="Cari barang (tahan salah ketik)..."
+                placeholder="Cari barang, SKU, atau ketik barcode..."
                 value={posQuery}
                 onChange={(e) => setPosQuery(e.target.value)}
                 wrapperClassName="flex-1"
-                className="min-h-12"
+                className="min-h-12 text-base"
+                leftAddon={<Search className="h-4 w-4" aria-hidden="true" />}
+                rightAddon={
+                  posQuery ? (
+                    <button
+                      type="button"
+                      aria-label="Hapus pencarian"
+                      onClick={() => setPosQuery('')}
+                      className="p-1.5 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  ) : undefined
+                }
               />
-              <Button type="submit" variant="primary" size="lg" className="min-h-12">
-                Cari
-              </Button>
             </form>
 
-            {posResults.length > 0 && (
+            {/* Product List */}
+            {posSearching && posResults.length === 0 ? (
+              <div className="py-6 flex justify-center">
+                <Spinner size="sm" label="Memuat produk..." />
+              </div>
+            ) : posResults.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)] p-5 text-center text-xs text-[var(--ink-muted)]">
+                {posQuery.trim()
+                  ? `Produk "${posQuery.trim()}" tidak ditemukan.`
+                  : 'Belum ada produk aktif. Tambahkan produk di komputer kasir.'}
+              </div>
+            ) : (
               <div className="grid grid-cols-1 gap-2">
-                {posResults.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => void addToCart(p)}
-                    className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-left min-h-14 cursor-pointer active:scale-[0.99]"
-                  >
-                    <div className="min-w-0 pr-2">
-                      <p className="font-bold text-sm truncate text-[var(--ink)]">{p.name}</p>
-                      <p className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
-                        Stok: {formatNumber(p.stock_qty)} {p.base_unit}
-                        {p.rack_location ? ` · Rak ${p.rack_location}` : ''}
-                      </p>
-                    </div>
-                    <Badge tone="brand">+ {formatRupiah(p.sell_price)}</Badge>
-                  </button>
-                ))}
+                {posResults.map((p) => {
+                  const inCartQty = cartQtyByProduct.get(p.id) ?? 0;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => void addToCart(p)}
+                      className={`flex items-center justify-between gap-2 rounded-xl border bg-[var(--surface)] p-3 text-left min-h-14 cursor-pointer active:scale-[0.99] transition-colors ${
+                        inCartQty > 0
+                          ? 'border-[var(--brand)]/55 bg-[var(--brand-soft)]/35'
+                          : 'border-[var(--border)] hover:border-[var(--brand)]/40'
+                      }`}
+                    >
+                      <div className="min-w-0 pr-1">
+                        <p className="font-bold text-sm truncate text-[var(--ink)]">{p.name}</p>
+                        <p className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
+                          Stok: {formatNumber(p.stock_qty)} {p.base_unit}
+                          {p.rack_location ? ` · Rak ${p.rack_location}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {inCartQty > 0 && (
+                          <Badge tone="success">{formatNumber(inCartQty)}x</Badge>
+                        )}
+                        <Badge tone="brand">+ {formatRupiah(p.sell_price)}</Badge>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
-            <Card className="space-y-3.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-extrabold text-[var(--ink)]">
-                  Keranjang Belanja ({cart.length} item)
-                </h2>
-                {cart.length > 0 && (
-                  <Button variant="ghost" size="sm" onClick={resetMobileCart}>
-                    Kosongkan
-                  </Button>
-                )}
-              </div>
+            {/* Cart & Checkout */}
+            <div ref={cartSectionRef}>
+              <Card className="space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-extrabold text-[var(--ink)]">
+                    Keranjang Belanja ({cart.length} item)
+                  </h2>
+                  {cart.length > 0 && (
+                    <Button variant="ghost" size="sm" onClick={resetMobileCart}>
+                      Kosongkan
+                    </Button>
+                  )}
+                </div>
 
-              {cart.length === 0 ? (
-                <EmptyState
-                  icon={<ShoppingCart className="h-5 w-5" />}
-                  title="Keranjang masih kosong"
-                  description="Scan barcode atau cari barang di atas untuk mulai melayani pembeli."
-                  className="py-6"
-                />
-              ) : (
-                <>
-                  <ul className="divide-y divide-[var(--border)]">
-                    {cart.map((line) => {
-                      const unitOptions = [
-                        { value: line.product.base_unit, label: line.product.base_unit },
-                        ...(line.units ?? [])
-                          .filter((u) => u.unit_name !== line.product.base_unit)
-                          .map((u) => ({
-                            value: u.unit_name,
-                            label: `${u.unit_name} (${u.conversion_factor} ${line.product.base_unit})`,
-                          })),
-                      ];
-                      return (
-                        <li
-                          key={`${line.product.id}-${line.unit_name}`}
-                          className="py-3 space-y-2"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0 flex-1">
-                              <p className="text-sm font-bold text-[var(--ink)] truncate">
-                                {line.product.name}
-                              </p>
-                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                                <span className="text-xs font-extrabold text-[var(--brand)] tabular-nums">
-                                  {formatRupiah(line.unit_price * line.qty)}
+                {cart.length === 0 ? (
+                  <EmptyState
+                    icon={<ShoppingCart className="h-5 w-5" />}
+                    title="Keranjang masih kosong"
+                    description={
+                      liveCameraSupport === 'supported'
+                        ? 'Ketuk produk di atas atau scan barcode untuk mulai transaksi.'
+                        : 'Ketuk produk di atas atau ketik barcode untuk mulai transaksi.'
+                    }
+                    className="py-6"
+                  />
+                ) : (
+                  <>
+                    <ul className="divide-y divide-[var(--border)]">
+                      {cart.map((line) => {
+                        const unitOptions = [
+                          { value: line.product.base_unit, label: line.product.base_unit },
+                          ...(line.units ?? [])
+                            .filter((u) => u.unit_name !== line.product.base_unit)
+                            .map((u) => ({
+                              value: u.unit_name,
+                              label: `${u.unit_name} (${formatNumber(u.conversion_factor)} ${line.product.base_unit})`,
+                            })),
+                        ];
+                        return (
+                          <li
+                            key={`${line.product.id}-${line.unit_name}`}
+                            className="py-3 space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <p className="text-sm font-bold text-[var(--ink)] truncate">
+                                  {line.product.name}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  <span className="text-xs font-extrabold text-[var(--brand)] tabular-nums">
+                                    {formatRupiah(line.unit_price * line.qty)}
+                                  </span>
+                                  <span className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
+                                    ({formatRupiah(line.unit_price)}/{line.unit_name})
+                                  </span>
+                                  {line.tier_applied && (
+                                    <Badge tone="success">{line.tier_applied}</Badge>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  aria-label="Kurangi qty"
+                                  onClick={() =>
+                                    updateCartLineQty(line.product.id, line.unit_name, -1)
+                                  }
+                                  className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
+                                >
+                                  <Minus className="h-4 w-4" />
+                                </button>
+                                <span className="w-7 text-center text-sm font-bold tabular-nums">
+                                  {formatNumber(line.qty)}
                                 </span>
-                                <span className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
-                                  ({formatRupiah(line.unit_price)}/{line.unit_name})
-                                </span>
-                                {line.tier_applied && (
-                                  <Badge tone="success">{line.tier_applied}</Badge>
-                                )}
+                                <button
+                                  type="button"
+                                  aria-label="Tambah qty"
+                                  onClick={() =>
+                                    updateCartLineQty(line.product.id, line.unit_name, 1)
+                                  }
+                                  className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
+                                >
+                                  <Plus className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="Hapus item"
+                                  onClick={() =>
+                                    setCart((prev) =>
+                                      prev.filter(
+                                        (l) =>
+                                          !(
+                                            l.product.id === line.product.id &&
+                                            l.unit_name === line.unit_name
+                                          ),
+                                      ),
+                                    )
+                                  }
+                                  className="flex h-11 w-11 items-center justify-center rounded-lg text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
                               </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                aria-label="Kurangi qty"
-                                onClick={() =>
-                                  updateCartLineQty(line.product.id, line.unit_name, -1)
-                                }
-                                className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
-                              >
-                                <Minus className="h-4 w-4" />
-                              </button>
-                              <span className="w-7 text-center text-sm font-bold tabular-nums">
-                                {line.qty}
-                              </span>
-                              <button
-                                type="button"
-                                aria-label="Tambah qty"
-                                onClick={() =>
-                                  updateCartLineQty(line.product.id, line.unit_name, 1)
-                                }
-                                className="flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] cursor-pointer"
-                              >
-                                <Plus className="h-4 w-4" />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label="Hapus item"
-                                onClick={() =>
-                                  setCart((prev) =>
-                                    prev.filter(
-                                      (l) =>
-                                        !(
-                                          l.product.id === line.product.id &&
-                                          l.unit_name === line.unit_name
-                                        ),
-                                    ),
+
+                            {unitOptions.length > 1 && (
+                              <Select
+                                aria-label="Pilih satuan"
+                                value={line.unit_name}
+                                onChange={(e) =>
+                                  changeCartLineUnit(
+                                    line.product.id,
+                                    line.unit_name,
+                                    e.target.value,
                                   )
                                 }
-                                className="flex h-11 w-11 items-center justify-center rounded-lg text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
-                            </div>
-                          </div>
+                                options={unitOptions}
+                              />
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
 
-                          {unitOptions.length > 1 && (
-                            <Select
-                              aria-label="Pilih satuan"
-                              value={line.unit_name}
-                              onChange={(e) =>
-                                changeCartLineUnit(
-                                  line.product.id,
-                                  line.unit_name,
-                                  e.target.value,
-                                )
-                              }
-                              options={unitOptions}
-                            />
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-
-                  {/* Customer, Note, Discount & Loyalty */}
-                  <div className="border-t border-[var(--border)] pt-3 space-y-2.5">
-                    <Select
-                      label="Pelanggan / Member (opsional)"
-                      value={selectedCustomerId}
-                      onChange={(e) => {
-                        setSelectedCustomerId(e.target.value);
-                        setRedeemPointsInput('');
-                      }}
-                      options={[
-                        { value: '', label: 'Pembeli Umum' },
-                        ...customers.map((c) => ({
-                          value: c.id,
-                          label: `${c.name}${c.points ? ` (${c.points} poin)` : ''}`,
-                        })),
-                      ]}
-                    />
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <Input
-                        label="Catatan / Nama Pembeli"
-                        placeholder="Mis. Ibu Ani, Rak Cat"
-                        value={buyerNote}
-                        onChange={(e) => setBuyerNote(e.target.value)}
+                    {/* Customer, Note, Discount & Loyalty */}
+                    <div className="border-t border-[var(--border)] pt-3 space-y-2.5">
+                      <Select
+                        label="Pelanggan / Member (opsional)"
+                        value={selectedCustomerId}
+                        onChange={(e) => {
+                          setSelectedCustomerId(e.target.value);
+                          setRedeemPointsInput('');
+                        }}
+                        options={[
+                          { value: '', label: 'Pembeli Umum' },
+                          ...customers.map((c) => ({
+                            value: c.id,
+                            label: `${c.name}${c.points ? ` (${formatNumber(c.points)} poin)` : ''}`,
+                          })),
+                        ]}
                       />
-                      <Input
-                        label="Diskon Nota (Rp)"
-                        inputMode="numeric"
-                        placeholder="0"
-                        value={cartDiscountInput}
-                        onChange={(e) =>
-                          setCartDiscountInput(e.target.value.replace(/\D/g, ''))
-                        }
-                      />
-                    </div>
 
-                    {selectedCustomer && loyaltyCfg?.enabled && maxRedeemablePoints > 0 && (
-                      <Input
-                        label={`Tukar Poin Member (saldo: ${maxRedeemablePoints} poin)`}
-                        inputMode="numeric"
-                        placeholder="0"
-                        value={redeemPointsInput}
-                        onChange={(e) =>
-                          setRedeemPointsInput(e.target.value.replace(/\D/g, ''))
-                        }
-                        hint={`1 poin = ${formatRupiah(loyaltyCfg.point_value_rp)}`}
-                      />
-                    )}
-                  </div>
-
-                  {/* Summary & Payment */}
-                  <div className="border-t border-[var(--border)] pt-3 space-y-3">
-                    <div className="space-y-1 text-xs tabular-nums">
-                      {(cartDiscountNum > 0 || pointsDiscountRp > 0) && (
-                        <div className="flex items-center justify-between text-[var(--ink-muted)]">
-                          <span>Subtotal</span>
-                          <span>{formatRupiah(cartSubtotal)}</span>
-                        </div>
-                      )}
-                      {cartDiscountNum > 0 && (
-                        <div className="flex items-center justify-between text-[var(--success)]">
-                          <span>Diskon Nota</span>
-                          <span>-{formatRupiah(cartDiscountNum)}</span>
-                        </div>
-                      )}
-                      {pointsDiscountRp > 0 && (
-                        <div className="flex items-center justify-between text-[var(--success)]">
-                          <span>Tukar {redeemPointsNum} Poin</span>
-                          <span>-{formatRupiah(pointsDiscountRp)}</span>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between text-lg font-extrabold text-[var(--ink)] pt-1">
-                        <span>Total Bayar</span>
-                        <span className="text-[var(--brand)]">{formatRupiah(cartTotal)}</span>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                      {(['CASH', 'QRIS', 'TRANSFER', 'DEBT'] as PaymentMethod[]).map((m) => (
-                        <Button
-                          key={m}
-                          size="md"
-                          className="min-h-11"
-                          disabled={m === 'DEBT' && !selectedCustomerId}
-                          variant={payMethod === m ? 'primary' : 'outline'}
-                          onClick={() => setPayMethod(m)}
-                        >
-                          {m === 'CASH'
-                            ? 'Tunai'
-                            : m === 'DEBT'
-                              ? 'Kasbon'
-                              : m}
-                        </Button>
-                      ))}
-                    </div>
-
-                    {payMethod === 'QRIS' && activeStore?.receipt_qr_text?.trim() && (
-                      <Button
-                        variant="secondary"
-                        size="md"
-                        className="w-full min-h-11"
-                        leftIcon={<QrCode className="h-4 w-4" aria-hidden="true" />}
-                        onClick={() => setQrisModalOpen(true)}
-                      >
-                        Tampilkan QRIS Toko di Layar HP
-                      </Button>
-                    )}
-
-                    {payMethod === 'CASH' && (
-                      <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
                         <Input
-                          label="Uang Diterima (opsional)"
-                          inputMode="numeric"
-                          placeholder={String(cartTotal)}
-                          value={cashReceived}
-                          onChange={(e) => setCashReceived(e.target.value.replace(/\D/g, ''))}
-                          className="min-h-12 text-base tabular-nums"
+                          label="Catatan / Pembeli"
+                          placeholder="Mis. Ibu Ani"
+                          value={buyerNote}
+                          onChange={(e) => setBuyerNote(e.target.value)}
+                          className="min-h-11"
                         />
-                        <div className="flex flex-wrap gap-1.5">
-                          {[cartTotal, 20000, 50000, 100000].map((amt, i) => (
-                            <Button
-                              key={i}
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => setCashReceived(String(amt))}
-                            >
-                              {i === 0 ? 'Uang Pas' : formatRupiah(amt, false)}
-                            </Button>
-                          ))}
-                        </div>
-                        {cashNum > 0 && (
-                          <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                            Kembalian:{' '}
-                            <strong className="text-[var(--success)]">
-                              {formatRupiah(changeAmount)}
-                            </strong>
-                          </p>
-                        )}
+                        <RupiahInput
+                          label="Diskon Nota"
+                          leftAddon="Rp"
+                          allowEmpty
+                          placeholder="0"
+                          value={cartDiscountRp}
+                          onValueChange={(val) => setCartDiscountRp(val)}
+                          className="min-h-11 font-semibold"
+                        />
                       </div>
-                    )}
 
-                    <div className="space-y-2 pt-1">
-                      <Button
-                        variant="outline"
-                        size="lg"
-                        className="w-full min-h-12"
-                        loading={holdingCart}
-                        disabled={checkingOut}
-                        leftIcon={<Send className="h-4.5 w-4.5" aria-hidden="true" />}
-                        onClick={() => void handleMobileHoldToDesktop()}
-                      >
-                        Kirim ke Kasir
-                      </Button>
-                      <Button
-                        variant="success"
-                        size="lg"
-                        className="w-full min-h-12"
-                        loading={checkingOut}
-                        disabled={holdingCart}
-                        leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
-                        onClick={() => void handleMobileCheckout()}
-                      >
-                        Bayar ({paymentMethodLabel(payMethod)})
-                      </Button>
+                      {selectedCustomer && loyaltyCfg?.enabled && maxRedeemablePoints > 0 && (
+                        <Input
+                          label={`Tukar Poin Member (saldo: ${formatNumber(maxRedeemablePoints)} poin)`}
+                          inputMode="numeric"
+                          placeholder="0"
+                          value={redeemPointsInput}
+                          onChange={(e) =>
+                            setRedeemPointsInput(e.target.value.replace(/\D/g, ''))
+                          }
+                          hint={`1 poin = ${formatRupiah(loyaltyCfg.point_value_rp)}`}
+                          className="min-h-11"
+                        />
+                      )}
                     </div>
-                  </div>
-                </>
-              )}
-            </Card>
+
+                    {/* Summary & Payment */}
+                    <div className="border-t border-[var(--border)] pt-3 space-y-3">
+                      <div className="space-y-1 text-xs tabular-nums">
+                        {(cartDiscountNum > 0 || pointsDiscountRp > 0) && (
+                          <div className="flex items-center justify-between text-[var(--ink-muted)]">
+                            <span>Subtotal</span>
+                            <span>{formatRupiah(cartSubtotal)}</span>
+                          </div>
+                        )}
+                        {cartDiscountNum > 0 && (
+                          <div className="flex items-center justify-between text-[var(--success)]">
+                            <span>Diskon Nota</span>
+                            <span>-{formatRupiah(cartDiscountNum)}</span>
+                          </div>
+                        )}
+                        {pointsDiscountRp > 0 && (
+                          <div className="flex items-center justify-between text-[var(--success)]">
+                            <span>Tukar {formatNumber(redeemPointsNum)} Poin</span>
+                            <span>-{formatRupiah(pointsDiscountRp)}</span>
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between text-lg font-extrabold text-[var(--ink)] pt-1">
+                          <span>Total Bayar</span>
+                          <span className="text-[var(--brand)]">{formatRupiah(cartTotal)}</span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                        {(['CASH', 'QRIS', 'TRANSFER', 'DEBT'] as PaymentMethod[]).map((m) => (
+                          <Button
+                            key={m}
+                            size="md"
+                            className="min-h-11"
+                            disabled={m === 'DEBT' && !selectedCustomerId}
+                            variant={payMethod === m ? 'primary' : 'outline'}
+                            onClick={() => setPayMethod(m)}
+                          >
+                            {m === 'CASH' ? 'Tunai' : m === 'DEBT' ? 'Kasbon' : m}
+                          </Button>
+                        ))}
+                      </div>
+
+                      {payMethod === 'QRIS' && activeStore?.receipt_qr_text?.trim() && (
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          className="w-full min-h-11"
+                          leftIcon={<QrCode className="h-4 w-4" aria-hidden="true" />}
+                          onClick={() => setQrisModalOpen(true)}
+                        >
+                          Tampilkan QRIS Toko di Layar HP
+                        </Button>
+                      )}
+
+                      {payMethod === 'CASH' && (
+                        <div className="space-y-2">
+                          <RupiahInput
+                            label="Uang Diterima (opsional)"
+                            leftAddon="Rp"
+                            allowEmpty
+                            placeholder={formatRupiah(cartTotal, false)}
+                            value={cashReceivedRp}
+                            onValueChange={(val) => setCashReceivedRp(val)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter' &&
+                                cart.length > 0 &&
+                                !checkingOut &&
+                                !holdingCart &&
+                                (cashNum === 0 || cashNum >= cartTotal)
+                              ) {
+                                e.preventDefault();
+                                void handleMobileCheckout();
+                              }
+                            }}
+                            className="min-h-12 text-base font-bold"
+                          />
+                          <div className="flex flex-wrap gap-1.5">
+                            {[cartTotal, 20000, 50000, 100000].map((amt, i) => (
+                              <Button
+                                key={i}
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => setCashReceivedRp(amt)}
+                              >
+                                {i === 0 ? 'Uang Pas' : formatRupiah(amt, false)}
+                              </Button>
+                            ))}
+                          </div>
+                          {cashNum > 0 && (
+                            <p className="text-xs text-[var(--ink-muted)] tabular-nums">
+                              Kembalian:{' '}
+                              <strong className="text-[var(--success)]">
+                                {formatRupiah(changeAmount)}
+                              </strong>
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="space-y-2 pt-1">
+                        <Button
+                          variant="outline"
+                          size="lg"
+                          className="w-full min-h-12"
+                          loading={holdingCart}
+                          disabled={checkingOut}
+                          leftIcon={<Send className="h-4.5 w-4.5" aria-hidden="true" />}
+                          onClick={() => void handleMobileHoldToDesktop()}
+                        >
+                          Kirim ke Kasir
+                        </Button>
+                        <Button
+                          variant="success"
+                          size="lg"
+                          className="w-full min-h-12"
+                          loading={checkingOut}
+                          disabled={holdingCart}
+                          leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
+                          onClick={() => void handleMobileCheckout()}
+                        >
+                          Bayar ({paymentMethodLabel(payMethod)})
+                        </Button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </Card>
+            </div>
           </div>
         )}
 
@@ -2296,19 +2929,19 @@ export default function MobileCompanionPage() {
                   <div className="rounded-lg bg-[var(--surface)] p-2 border border-[var(--border)]">
                     <div className="text-[10px] text-[var(--ink-muted)]">Nota</div>
                     <div className="font-extrabold text-[var(--ink)]">
-                      {ownerSummary.transactions_count}
+                      {formatNumber(ownerSummary.transactions_count)}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[var(--surface)] p-2 border border-[var(--border)]">
                     <div className="text-[10px] text-[var(--ink-muted)]">Stok Menipis</div>
                     <div className="font-extrabold text-[var(--warning)]">
-                      {ownerSummary.low_stock_count}
+                      {formatNumber(ownerSummary.low_stock_count)}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[var(--surface)] p-2 border border-[var(--border)]">
                     <div className="text-[10px] text-[var(--ink-muted)]">Parkir</div>
                     <div className="font-extrabold text-[var(--brand)]">
-                      {ownerSummary.held_orders_count}
+                      {formatNumber(ownerSummary.held_orders_count)}
                     </div>
                   </div>
                 </div>
@@ -2412,7 +3045,9 @@ export default function MobileCompanionPage() {
             <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 text-xs">
               <div>
                 <div className="font-bold text-[var(--ink)]">{mobileStaffUser.full_name}</div>
-                <div className="text-[var(--ink-muted)]">{roleLabel(mobileStaffUser.role)} aktif</div>
+                <div className="text-[var(--ink-muted)]">
+                  {roleLabel(mobileStaffUser.role)} aktif
+                </div>
               </div>
               <Button variant="outline" size="sm" onClick={() => void handleStaffLogout()}>
                 Keluar Staf

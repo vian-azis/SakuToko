@@ -40,6 +40,7 @@ import type {
   LoyaltySettings,
   ManualStockAdjustRequest,
   MediaSaveResult,
+  MobileMeResponse,
   MobileStaffPinResponse,
   OnboardingRequest,
   OnboardingStatus,
@@ -140,10 +141,30 @@ function getApiBase(): string {
   return '';
 }
 
+type MobileAuthExpiredListener = (reason?: string) => void;
+const mobileAuthExpiredListeners = new Set<MobileAuthExpiredListener>();
+
+export function onMobileAuthExpired(listener: MobileAuthExpiredListener): () => void {
+  mobileAuthExpiredListeners.add(listener);
+  return () => {
+    mobileAuthExpiredListeners.delete(listener);
+  };
+}
+
+function notifyMobileAuthExpired(reason?: string): void {
+  for (const listener of mobileAuthExpiredListeners) {
+    try {
+      listener(reason);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
 function getActiveToken(preferDeviceToken = false, forceRawDeviceToken = false): string | null {
   const state = useAppStore.getState();
-  if (forceRawDeviceToken) return state.deviceToken ?? state.token;
-  if (preferDeviceToken) return state.mobileStaffToken ?? state.deviceToken ?? state.token;
+  if (forceRawDeviceToken) return state.deviceToken;
+  if (preferDeviceToken) return state.mobileStaffToken ?? state.deviceToken;
   return state.token ?? state.mobileStaffToken ?? state.deviceToken;
 }
 
@@ -165,6 +186,7 @@ interface HttpOptions {
   headers?: Record<string, string>;
   preferDeviceToken?: boolean;
   forceRawDeviceToken?: boolean;
+  skipDeviceAutoClear?: boolean;
   skipAuth?: boolean;
   tauriCmd?: string;
   tauriArgs?: Record<string, unknown>;
@@ -208,6 +230,15 @@ async function request<T>(path: string, opts: HttpOptions = {}): Promise<T> {
   }
 
   if (!res.ok) {
+    // Auto-recover if a temporary mobile staff PIN session expired (e.g. after desktop restart)
+    // while the persistent SQLite device token is still valid.
+    if (res.status === 401 && opts.preferDeviceToken && !opts.forceRawDeviceToken && !opts.skipAuth) {
+      const st = useAppStore.getState();
+      if (st.mobileStaffToken && st.deviceToken) {
+        st.clearMobileStaff();
+        return request<T>(path, { ...opts, forceRawDeviceToken: true });
+      }
+    }
     let message = `Permintaan gagal (${res.status}).`;
     let code: string | undefined;
     try {
@@ -223,6 +254,20 @@ async function request<T>(path: string, opts: HttpOptions = {}): Promise<T> {
       }
     } catch {
       // Keep default message
+    }
+    // If a mobile request still fails with 401 even on the raw device token (e.g. device revoked or DB reset),
+    // clear stale pairing and notify MobileCompanionPage so the UI cleanly returns to pairing without looping.
+    if (
+      res.status === 401 &&
+      (opts.preferDeviceToken || opts.forceRawDeviceToken) &&
+      !opts.skipAuth &&
+      !opts.skipDeviceAutoClear
+    ) {
+      const st = useAppStore.getState();
+      if (st.deviceToken) {
+        st.clearDevicePairing();
+        notifyMobileAuthExpired(message);
+      }
     }
     throw new ApiError(message, res.status, code);
   }
@@ -733,9 +778,10 @@ export const api = {
         tauriCmd: 'adjust_stock',
         tauriArgs: { req: data },
       }),
-    listOpnames: (status?: string) =>
+    listOpnames: (status?: string, preferDeviceToken = false) =>
       request<StockOpname[]>('/api/opname', {
         query: status ? { status } : undefined,
+        preferDeviceToken,
         tauriCmd: 'list_opnames',
         tauriArgs: { status },
       }),
@@ -1070,6 +1116,11 @@ export const api = {
 
   // Mobile Companion Endpoints (phone over WiFi)
   mobile: {
+    me: (forceRawDeviceToken = false) =>
+      request<MobileMeResponse>('/api/wifi/me', {
+        preferDeviceToken: true,
+        forceRawDeviceToken,
+      }),
     exchangePairing: (data: { pairing_code: string; device_name: string }) =>
       request<PairExchangeResponse>('/api/wifi/pair', {
         method: 'POST',
@@ -1081,6 +1132,7 @@ export const api = {
         method: 'POST',
         body: { pin },
         forceRawDeviceToken: true,
+        skipDeviceAutoClear: true,
       }),
     staffLogout: () =>
       request<{ ok: boolean }>('/api/wifi/staff-logout', {
@@ -1100,19 +1152,27 @@ export interface UseRealtimeOptions {
   enabled?: boolean;
   preferDeviceToken?: boolean;
   tokenOverride?: string | null;
+  onAuthRevoked?: (reason?: string) => void;
 }
 
 export function useRealtimeEvents(
   onEvent: (event: RealtimeEvent) => void,
   options: UseRealtimeOptions = {},
 ): void {
-  const { enabled = true, preferDeviceToken = false, tokenOverride = null } = options;
+  const {
+    enabled = true,
+    preferDeviceToken = false,
+    tokenOverride = null,
+    onAuthRevoked,
+  } = options;
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
+  const onAuthRevokedRef = useRef(onAuthRevoked);
+  onAuthRevokedRef.current = onAuthRevoked;
 
   const storeToken = useAppStore((s) =>
     preferDeviceToken
-      ? s.mobileStaffToken ?? s.deviceToken ?? s.token
+      ? s.mobileStaffToken ?? s.deviceToken
       : s.token ?? s.mobileStaffToken ?? s.deviceToken,
   );
   const apiPort = useAppStore((s) => s.apiPort);
@@ -1130,12 +1190,14 @@ export function useRealtimeEvents(
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     let attempts = 0;
     let disposed = false;
+    let authChecking = false;
 
     const connect = () => {
       if (disposed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const host = isTauri() ? `127.0.0.1:${apiPort || 8787}` : window.location.host;
       const url = `${proto}//${host}/ws?token=${encodeURIComponent(token)}`;
+      let openedThisAttempt = false;
 
       try {
         ws = new WebSocket(url);
@@ -1145,6 +1207,7 @@ export function useRealtimeEvents(
       }
 
       ws.onopen = () => {
+        openedThisAttempt = true;
         attempts = 0;
         setWsConnected(true);
         pingTimer = setInterval(() => {
@@ -1165,13 +1228,49 @@ export function useRealtimeEvents(
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setWsConnected(false);
         if (pingTimer) {
           clearInterval(pingTimer);
           pingTimer = null;
         }
-        if (!disposed) scheduleReconnect();
+        if (disposed) return;
+        // 4001: Server explicitly revoked this device; stop reconnecting immediately.
+        if (ev.code === 4001) {
+          disposed = true;
+          const reason = ev.reason || 'Akses perangkat ini telah dicabut.';
+          if (preferDeviceToken) {
+            const st = useAppStore.getState();
+            if (st.deviceToken) {
+              st.clearDevicePairing();
+            }
+            notifyMobileAuthExpired(reason);
+          }
+          onAuthRevokedRef.current?.(reason);
+          return;
+        }
+        // If mobile WS closed before ever opening (e.g. HTTP 401 on upgrade from expired staff
+        // token or revoked device), probe /api/wifi/me to auto-recover or cleanly stop looping.
+        if (preferDeviceToken && !openedThisAttempt && !authChecking && attempts >= 1) {
+          authChecking = true;
+          api.mobile
+            .me()
+            .then(() => {
+              authChecking = false;
+              if (!disposed) scheduleReconnect();
+            })
+            .catch((err) => {
+              authChecking = false;
+              if (err instanceof ApiError && err.status === 401) {
+                disposed = true;
+                onAuthRevokedRef.current?.(err.message);
+                return;
+              }
+              if (!disposed) scheduleReconnect();
+            });
+          return;
+        }
+        scheduleReconnect();
       };
 
       ws.onerror = () => {

@@ -1408,7 +1408,7 @@ pub struct PairingCodeRecord {
 }
 
 // ---------------------------------------------------------------------------
-// Shared I/O contracts (Excel, Media, Printer, Backup — implemented by core-io)
+// Shared I/O contracts (Excel, Media, Printer, Backup - implemented by core-io)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{Local, Utc};
+use chrono::{Duration, Local, NaiveDate, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{AuthContext, DbDiagnostics, DbTableCount, StorageStats};
+
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "001_init", include_str!("../migrations/001_init.sql")),
@@ -27,6 +29,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         4,
         "004_rnd_phase2",
         include_str!("../migrations/004_rnd_phase2.sql"),
+    ),
+    (
+        5,
+        "005_performance_indexes",
+        include_str!("../migrations/005_performance_indexes.sql"),
     ),
 ];
 
@@ -505,7 +512,7 @@ pub fn apply_pragmas(conn: &Connection, in_memory: bool) -> AppResult<()> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;",
+             PRAGMA cache_size = -32000;",
         )?;
     } else {
         conn.execute_batch(
@@ -513,8 +520,9 @@ pub fn apply_pragmas(conn: &Connection, in_memory: bool) -> AppResult<()> {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -16000;
+             PRAGMA cache_size = -32000;
              PRAGMA temp_store = MEMORY;
+             PRAGMA wal_autocheckpoint = 1000;
              PRAGMA mmap_size = 67108864;",
         )?;
     }
@@ -530,6 +538,7 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         );",
     )?;
 
+    let mut ran_any = false;
     for (version, name, sql) in MIGRATIONS {
         let applied: Option<i64> = conn
             .query_row(
@@ -550,6 +559,11 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
             params![version, name, now_iso()],
         )?;
         tx.commit()?;
+        ran_any = true;
+    }
+
+    if ran_any {
+        let _ = conn.execute_batch("PRAGMA optimize;");
     }
 
     Ok(())
@@ -569,6 +583,18 @@ pub fn today_ymd() -> String {
 
 pub fn today_compact() -> String {
     Local::now().format("%Y%m%d").to_string()
+}
+
+/// Menghasilkan batas atas eksklusif untuk filter rentang tanggal berbasis timestamp ISO-8601
+/// agar SQLite dapat memanfaatkan index range scan (`col >= ?1 AND col < ?2`) tanpa `substr()`.
+pub fn date_range_upper_exclusive(ymd: &str) -> String {
+    let trimmed = ymd.trim();
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(next) = date.checked_add_signed(Duration::days(1)) {
+            return next.format("%Y-%m-%d").to_string();
+        }
+    }
+    format!("{trimmed}~")
 }
 
 /// Menghasilkan nomor dokumen berurutan atomik harian, mis. `INV-20261231-0001`.
@@ -704,11 +730,17 @@ pub fn optimize_database(db: &Database) -> AppResult<DbDiagnostics> {
             )
             .unwrap_or(0);
 
+        // Merge FTS5 segments before compacting database pages
+        let _ = conn.execute(
+            "INSERT INTO products_fts(products_fts) VALUES('optimize')",
+            [],
+        );
         conn.execute_batch("PRAGMA optimize; ANALYZE;")?;
         if is_file_db {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
         conn.execute_batch("VACUUM;")?;
+        conn.execute_batch("ANALYZE; PRAGMA optimize;")?;
         if is_file_db {
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
@@ -872,7 +904,7 @@ mod resilience_tests {
 
         let outcome = Database::open_resilient_at(&dir, false).expect("harus tetap terbuka");
         assert!(outcome.notice.is_some());
-        assert_eq!(outcome.db.schema_version().unwrap(), 4);
+        assert_eq!(outcome.db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
 
         let has_quarantine = fs::read_dir(&dir)
             .unwrap()

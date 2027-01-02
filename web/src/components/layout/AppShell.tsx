@@ -25,7 +25,7 @@ import {
 import { cn } from '../../lib/cn';
 import { useAppStore } from '../../lib/store';
 import { roleLabel } from '../../lib/format';
-import { BrandLogo, ColorThemePicker, ThemeToggle } from '../ui';
+import { BrandLogo, ThemeToggle } from '../ui';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import type { NavRoute, WifiServerStatus } from '../../types';
 
@@ -175,7 +175,7 @@ export function AppShell({
                           className={cn(
                             'ml-auto rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums shrink-0',
                             active
-                              ? 'bg-white/20 text-[var(--brand-ink)]'
+                              ? 'bg-[var(--brand-ink)]/15 text-[var(--brand-ink)]'
                               : posCartCount > 0 && route !== 'pos'
                                 ? 'bg-[var(--warning-soft)] text-[var(--warning)]'
                                 : 'bg-[var(--brand-soft)] text-[var(--brand)]',
@@ -189,7 +189,7 @@ export function AppShell({
                         <span
                           className={cn(
                             'ml-auto h-2 w-2 rounded-full shrink-0',
-                            active ? 'bg-white' : 'bg-[var(--success)]',
+                            active ? 'bg-[var(--brand-ink)]' : 'bg-[var(--success)]',
                           )}
                           aria-label="Server WiFi aktif"
                         />
@@ -205,7 +205,7 @@ export function AppShell({
     </div>
   );
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === route)?.label ?? 'Dashboard';
+  const activeNavLabel = NAV_ITEMS.find((n) => n.id === route)?.label ?? 'Ringkasan Toko';
 
   return (
     <div className="flex min-h-dvh w-full bg-[var(--bg)] text-[var(--ink)]">
@@ -255,30 +255,21 @@ export function AppShell({
               <PanelLeftOpen className="h-4.5 w-4.5" aria-hidden="true" />
             </button>
           ) : (
-            <div className="space-y-2.5">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-2">
-                <div className="text-[11px] font-semibold text-[var(--ink-muted)] mb-1.5 px-0.5">
-                  Warna Tema
-                </div>
-                <ColorThemePicker variant="dots" />
+            <div className="rounded-xl bg-[var(--surface-muted)] px-3 py-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[var(--ink)] truncate">
+                  {user?.full_name || user?.username}
+                </span>
+                <span className="rounded-full bg-[var(--brand-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand)] shrink-0">
+                  {roleLabel(user?.role)}
+                </span>
               </div>
-
-              <div className="rounded-xl bg-[var(--surface-muted)] px-3 py-2.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-[var(--ink)] truncate">
-                    {user?.full_name || user?.username}
-                  </span>
-                  <span className="rounded-full bg-[var(--brand-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--brand)] shrink-0">
-                    {roleLabel(user?.role)}
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center gap-1.5 text-[var(--ink-subtle)]">
-                  <span
-                    className="h-2 w-2 rounded-full shrink-0 bg-[var(--success)]"
-                    aria-hidden="true"
-                  />
-                  <span>{wsConnected ? 'Terhubung WiFi' : 'Data lokal siap'}</span>
-                </div>
+              <div className="mt-1 flex items-center gap-1.5 text-[var(--ink-subtle)]">
+                <span
+                  className="h-2 w-2 rounded-full shrink-0 bg-[var(--success)]"
+                  aria-hidden="true"
+                />
+                <span>{wsConnected ? 'Terhubung WiFi' : 'Data lokal siap'}</span>
               </div>
             </div>
           )}
@@ -326,14 +317,10 @@ export function AppShell({
           </div>
           <nav className="flex-1 overflow-y-auto py-2">{renderNavLinks(false)}</nav>
           <div className="border-t border-[var(--border)] p-3 space-y-2.5">
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-2">
-              <div className="text-[11px] font-semibold text-[var(--ink-muted)] mb-1.5 px-0.5">
-                Warna Tema
-              </div>
-              <ColorThemePicker variant="dots" />
-            </div>
             <div className="flex items-center justify-between text-xs px-2 py-1">
-              <span className="font-semibold text-[var(--ink)] truncate">{user?.full_name}</span>
+              <span className="font-semibold text-[var(--ink)] truncate">
+                {user?.full_name || user?.username}
+              </span>
               <span className="text-[var(--brand)] font-bold">{roleLabel(user?.role)}</span>
             </div>
             <button
@@ -344,8 +331,12 @@ export function AppShell({
               }}
               className="flex w-full items-center justify-center gap-2 min-h-10 rounded-xl bg-[var(--danger-soft)] text-[var(--danger)] text-sm font-semibold cursor-pointer"
             >
-              <LogOut className="h-4 w-4" aria-hidden="true" />
-              Kunci / Keluar
+              {user?.has_pin ? (
+                <Lock className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <LogOut className="h-4 w-4" aria-hidden="true" />
+              )}
+              {user?.has_pin ? 'Kunci / Ganti Akun' : 'Keluar'}
             </button>
           </div>
         </div>

@@ -75,7 +75,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
       }
 
       addToast({
-        title: 'Setup selesai',
+        title: 'Persiapan selesai',
         description:
           startMode === 'demo'
             ? 'Data contoh berhasil dimuat.'
@@ -102,7 +102,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
   return (
     <div className="min-h-dvh bg-[var(--bg)] flex flex-col">
       <header className="flex items-center justify-between px-4 sm:px-8 h-16 border-b border-[var(--border)] bg-[var(--surface)]">
-        <BrandLogo size={34} showText subtitle="Setup" />
+        <BrandLogo size={34} showText subtitle="Persiapan Awal" />
         <ThemeToggle variant="icon" />
       </header>
 
@@ -130,7 +130,7 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                       active
                         ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
                         : done
-                          ? 'bg-[var(--success)] text-white'
+                          ? 'bg-[var(--success)] text-[var(--success-ink)]'
                           : 'bg-[var(--surface-muted)] text-[var(--ink-muted)]'
                     }`}
                     aria-hidden="true"
@@ -150,7 +150,13 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
 
           <Card padding="lg" className="shadow-[var(--shadow-sm)]">
             {step === 1 && (
-              <div className="space-y-4">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (canProceedStep1) setStep(2);
+                }}
+                className="space-y-4"
+              >
                 <div>
                   <h1 className="text-xl sm:text-2xl font-extrabold text-[var(--ink)] tracking-tight">
                     Profil Toko
@@ -205,18 +211,24 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
 
                 <div className="flex justify-end pt-2">
                   <Button
+                    type="submit"
                     disabled={!canProceedStep1}
-                    onClick={() => setStep(2)}
                     rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
                   >
                     Lanjut
                   </Button>
                 </div>
-              </div>
+              </form>
             )}
 
             {step === 2 && (
-              <div className="space-y-4">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (canProceedStep2) setStep(3);
+                }}
+                className="space-y-4"
+              >
                 <div>
                   <h1 className="text-xl sm:text-2xl font-extrabold text-[var(--ink)] tracking-tight">
                     Akun Pemilik
@@ -282,14 +294,14 @@ export function OnboardingPage({ onComplete, portableMode, dataDir }: Onboarding
                     Kembali
                   </Button>
                   <Button
+                    type="submit"
                     disabled={!canProceedStep2}
-                    onClick={() => setStep(3)}
                     rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
                   >
                     Lanjut
                   </Button>
                 </div>
-              </div>
+              </form>
             )}
 
             {step === 3 && (

@@ -12,6 +12,7 @@ use qrcode::render::svg;
 use qrcode::QrCode;
 use rand::rngs::OsRng;
 use rand::RngCore;
+use sakutoko_core::auth;
 use sakutoko_core::db::{now_iso, Database};
 use sakutoko_core::error::{AppError, AppResult};
 use sakutoko_core::models::{AuthContext, UserRole};
@@ -27,6 +28,10 @@ const KV_DISPLAY_TOKEN: &str = "wifi_display_token";
 const SESSION_TTL_SECS: i64 = 60 * 60 * 24; // 24 jam
 const PAIR_MAX_ATTEMPTS: usize = 10;
 const PAIR_WINDOW: Duration = Duration::from_secs(300);
+const PAIR_REPLAY_WINDOW: Duration = Duration::from_secs(15);
+const PAIR_REPLAY_MAX_USES: u8 = 2;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+const DEVICE_TOUCH_INTERVAL: Duration = Duration::from_secs(30);
 
 pub const ALLOWED_PERMISSIONS: &[&str] = &[
     "scanner_only",
@@ -96,6 +101,51 @@ impl PairAttemptTracker {
     }
 }
 
+#[derive(Debug, Default)]
+struct AuthFailureTracker {
+    by_key: HashMap<String, Vec<Instant>>,
+}
+
+impl AuthFailureTracker {
+    fn is_limited(&mut self, key: &str, max_failures: usize) -> bool {
+        let now = Instant::now();
+        let Some(entries) = self.by_key.get_mut(key) else {
+            return false;
+        };
+        entries.retain(|t| now.duration_since(*t) < AUTH_FAILURE_WINDOW);
+        if entries.is_empty() {
+            self.by_key.remove(key);
+            return false;
+        }
+        entries.len() >= max_failures
+    }
+
+    fn record_failure(&mut self, key: &str) {
+        let now = Instant::now();
+        let entries = self.by_key.entry(key.to_string()).or_default();
+        entries.retain(|t| now.duration_since(*t) < AUTH_FAILURE_WINDOW);
+        entries.push(now);
+    }
+
+    fn reset(&mut self, key: &str) {
+        self.by_key.remove(key);
+    }
+}
+
+/// Cache singkat di memori untuk menoleransi double-submit atau reload otomatis
+/// browser HP (mis. iOS Safari) tepat setelah pairing berhasil, tanpa melemahkan
+/// keamanan single-use lintas perangkat atau lintas IP.
+#[derive(Debug, Clone)]
+struct RecentPairingReplay {
+    client_ip: String,
+    user_agent: String,
+    device_name: String,
+    device_id: String,
+    token: String,
+    paired_at: Instant,
+    replays_used: u8,
+}
+
 pub type RemotePrintHook = Arc<dyn Fn(&str, &str, &[u8]) -> Result<Value, String> + Send + Sync>;
 
 #[derive(Clone)]
@@ -109,8 +159,10 @@ pub struct AppState {
     pub runtime: Arc<RwLock<ServerRuntimeInfo>>,
     pub startup_notice: Arc<RwLock<Option<String>>>,
     remote_print_hook: Arc<RwLock<Option<RemotePrintHook>>>,
-    hmac_secret: Arc<Vec<u8>>,
     pair_attempts: Arc<Mutex<PairAttemptTracker>>,
+    auth_failures: Arc<Mutex<AuthFailureTracker>>,
+    recent_pairings: Arc<Mutex<HashMap<String, RecentPairingReplay>>>,
+    last_device_touch: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl AppState {
@@ -120,7 +172,8 @@ impl AppState {
         host: String,
         port: u16,
     ) -> AppResult<Self> {
-        let hmac_secret = load_or_create_hmac_secret(&db)?;
+        // Pastikan rahasia HMAC sudah diinisialisasi secara atomik di SQLite sejak awal.
+        let _ = load_or_create_hmac_secret(&db)?;
         let (events_tx, _) = broadcast::channel(512);
         let (revoked_tx, _) = broadcast::channel(64);
         Ok(Self {
@@ -137,8 +190,10 @@ impl AppState {
             })),
             startup_notice: Arc::new(RwLock::new(None)),
             remote_print_hook: Arc::new(RwLock::new(None)),
-            hmac_secret: Arc::new(hmac_secret),
             pair_attempts: Arc::new(Mutex::new(PairAttemptTracker::default())),
+            auth_failures: Arc::new(Mutex::new(AuthFailureTracker::default())),
+            recent_pairings: Arc::new(Mutex::new(HashMap::new())),
+            last_device_touch: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -208,11 +263,145 @@ impl AppState {
         self.sessions.write().remove(&hash);
     }
 
+    pub fn invalidate_user_sessions(&self, user_id: &str) {
+        let mut sessions = self.sessions.write();
+        sessions.retain(|_, entry| entry.context.user_id != user_id);
+    }
+
+    /// Selalu memuat rahasia HMAC dari SQLite agar desktop Tauri, standalone server,
+    /// dan database pasca-restore tidak pernah mengalami ketidaksinkronan HMAC.
     pub fn hmac_pairing_code(&self, code: &str) -> AppResult<String> {
-        let mut mac = HmacSha256::new_from_slice(&self.hmac_secret)
+        let secret = load_or_create_hmac_secret(&self.db)?;
+        let mut mac = HmacSha256::new_from_slice(&secret)
             .map_err(|e| AppError::Internal(format!("Gagal menginisialisasi HMAC: {e}")))?;
         mac.update(code.trim().as_bytes());
         Ok(hex::encode(mac.finalize().into_bytes()))
+    }
+
+    pub fn create_pairing_code(
+        &self,
+        actor: &AuthContext,
+        role: UserRole,
+        permissions: Vec<String>,
+        ttl_secs: Option<i64>,
+        preferred_ip: Option<&str>,
+    ) -> AppResult<PairingCodeResponse> {
+        if actor.role != UserRole::Owner && role == UserRole::Owner {
+            return Err(AppError::Forbidden(
+                "Hanya Pemilik yang dapat membuat perangkat dengan peran Pemilik.".to_string(),
+            ));
+        }
+        let ttl = ttl_secs.unwrap_or(300).clamp(60, 900);
+        let safe_perms = sanitize_permissions(&permissions);
+        let expires_at = (Utc::now() + chrono::Duration::seconds(ttl))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        // Buat kode 6 digit unik yang di-HMAC (plaintext tidak pernah disimpan di DB).
+        let mut last_err = None;
+        let mut chosen_code = String::new();
+        let mut chosen_id = String::new();
+        for _ in 0..8 {
+            let code = generate_6_digit_code();
+            let code_hmac = self.hmac_pairing_code(&code)?;
+            match auth::create_pairing_code_record(
+                &self.db,
+                &code_hmac,
+                role,
+                &safe_perms,
+                &actor.user_id,
+                &expires_at,
+            ) {
+                Ok(rec) => {
+                    chosen_code = code;
+                    chosen_id = rec.id;
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+
+        let lan_ips = detect_lan_ips();
+        let chosen_ip = preferred_ip
+            .map(str::trim)
+            .filter(|ip| {
+                !ip.is_empty()
+                    && (lan_ips.iter().any(|cand| cand == ip)
+                        || *ip == "127.0.0.1"
+                        || *ip == "localhost")
+            })
+            .map(str::to_string)
+            .or_else(|| lan_ips.first().cloned())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let rt = self.runtime_info();
+        let url = format!("http://{chosen_ip}:{}/pair?code={chosen_code}", rt.port);
+        let qr_svg = render_qr_svg(&url)?;
+
+        Ok(PairingCodeResponse {
+            id: chosen_id,
+            pairing_code: chosen_code,
+            url,
+            qr_svg,
+            expires_at,
+            ttl_secs: ttl,
+            role,
+            permissions: safe_perms,
+            lan_ips,
+        })
+    }
+
+    pub fn record_recent_pairing(
+        &self,
+        code_hmac: String,
+        client_ip: String,
+        user_agent: String,
+        device_name: String,
+        device_id: String,
+        token: String,
+    ) {
+        let now = Instant::now();
+        let mut cache = self.recent_pairings.lock();
+        cache.retain(|_, v| now.duration_since(v.paired_at) <= PAIR_REPLAY_WINDOW);
+        cache.insert(
+            code_hmac,
+            RecentPairingReplay {
+                client_ip,
+                user_agent,
+                device_name,
+                device_id,
+                token,
+                paired_at: now,
+                replays_used: 0,
+            },
+        );
+    }
+
+    pub fn lookup_recent_pairing(
+        &self,
+        code_hmac: &str,
+        client_ip: &str,
+        user_agent: &str,
+        device_name: &str,
+    ) -> Option<(String, String)> {
+        let now = Instant::now();
+        let mut cache = self.recent_pairings.lock();
+        cache.retain(|_, v| now.duration_since(v.paired_at) <= PAIR_REPLAY_WINDOW);
+        let entry = cache.get_mut(code_hmac)?;
+        if entry.client_ip != client_ip
+            || entry.user_agent != user_agent
+            || entry.device_name != device_name
+            || entry.replays_used >= PAIR_REPLAY_MAX_USES
+        {
+            return None;
+        }
+        entry.replays_used += 1;
+        Some((entry.token.clone(), entry.device_id.clone()))
     }
 
     pub fn check_pair_rate_limit(&self, ip: &str) -> bool {
@@ -221,6 +410,35 @@ impl AppState {
 
     pub fn reset_pair_rate_limit(&self, ip: &str) {
         self.pair_attempts.lock().reset(ip);
+    }
+
+    pub fn is_auth_rate_limited(&self, key: &str, max_failures: usize) -> bool {
+        self.auth_failures.lock().is_limited(key, max_failures)
+    }
+
+    pub fn record_auth_failure(&self, key: &str) {
+        self.auth_failures.lock().record_failure(key);
+    }
+
+    pub fn reset_auth_failures(&self, key: &str) {
+        self.auth_failures.lock().reset(key);
+    }
+
+    pub fn touch_device_seen_throttled(&self, device_id: &str) {
+        let now = Instant::now();
+        let should_write = {
+            let mut map = self.last_device_touch.lock();
+            match map.get(device_id) {
+                Some(prev) if now.duration_since(*prev) < DEVICE_TOUCH_INTERVAL => false,
+                _ => {
+                    map.insert(device_id.to_string(), now);
+                    true
+                }
+            }
+        };
+        if should_write {
+            let _ = auth::touch_device_seen(&self.db, device_id, None);
+        }
     }
 
     pub fn broadcast_event(&self, event: &str, mut payload: Value) {
@@ -246,8 +464,48 @@ impl AppState {
             let mut sessions = self.sessions.write();
             sessions.retain(|_, entry| entry.context.device_id.as_deref() != Some(device_id));
         }
+        {
+            let mut cache = self.recent_pairings.lock();
+            cache.retain(|_, entry| entry.device_id != device_id);
+        }
+        self.last_device_touch.lock().remove(device_id);
         let _ = self.revoked_tx.send(device_id.to_string());
         self.broadcast_event("device_revoked", json!({ "device_id": device_id }));
+    }
+
+    /// Bersihkan cache memori & sesi yang tidak lagi cocok setelah restore backup.
+    pub fn on_database_restored(&self) {
+        self.recent_pairings.lock().clear();
+        self.last_device_touch.lock().clear();
+
+        let active_devices: std::collections::HashSet<String> = auth::list_paired_devices(&self.db)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.approved && d.revoked_at.is_none())
+            .map(|d| d.id)
+            .collect();
+
+        let mut dropped_device_ids = Vec::new();
+        {
+            let mut sessions = self.sessions.write();
+            sessions.retain(|_, entry| {
+                if let Some(ref dev_id) = entry.context.device_id {
+                    if !active_devices.contains(dev_id) {
+                        dropped_device_ids.push(dev_id.clone());
+                        return false;
+                    }
+                }
+                if !entry.context.user_id.starts_with("device:") {
+                    matches!(auth::get_user(&self.db, &entry.context.user_id), Ok(u) if u.is_active)
+                } else {
+                    true
+                }
+            });
+        }
+        for dev_id in dropped_device_ids {
+            let _ = self.revoked_tx.send(dev_id);
+        }
+        self.broadcast_event("stock_updated", json!({ "reason": "backup_restored" }));
     }
 
     pub fn set_running(&self, running: bool, host: String, port: u16) {
@@ -303,10 +561,33 @@ fn load_or_create_hmac_secret(db: &Database) -> AppResult<Vec<u8>> {
             }
         }
     }
-    let mut secret = vec![0u8; 32];
-    OsRng.fill_bytes(&mut secret);
-    db.set_kv(KV_HMAC_SECRET, &hex::encode(&secret))?;
-    Ok(secret)
+    // Gunakan transaksi IMMEDIATE agar dua proses bersamaan tidak saling menimpa secret.
+    db.with_tx(|tx| {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT value FROM app_kv WHERE key = ?1",
+                [KV_HMAC_SECRET],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(existing_hex) = existing {
+            if let Ok(bytes) = hex::decode(existing_hex.trim()) {
+                if bytes.len() >= 32 {
+                    return Ok(bytes);
+                }
+            }
+        }
+        let mut secret = vec![0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        let secret_hex = hex::encode(&secret);
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO app_kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [KV_HMAC_SECRET, &secret_hex, &now],
+        )?;
+        Ok(secret)
+    })
 }
 
 pub fn generate_bearer_token(prefix: &str) -> String {
@@ -316,10 +597,16 @@ pub fn generate_bearer_token(prefix: &str) -> String {
 }
 
 pub fn generate_6_digit_code() -> String {
-    let mut bytes = [0u8; 4];
-    OsRng.fill_bytes(&mut bytes);
-    let n = u32::from_le_bytes(bytes) % 1_000_000;
-    format!("{n:06}")
+    // Rejection sampling agar distribusi 000000..999999 seragam tanpa modulo bias.
+    const LIMIT: u32 = (u32::MAX / 1_000_000) * 1_000_000;
+    loop {
+        let mut bytes = [0u8; 4];
+        OsRng.fill_bytes(&mut bytes);
+        let v = u32::from_le_bytes(bytes);
+        if v < LIMIT {
+            return format!("{:06}", v % 1_000_000);
+        }
+    }
 }
 
 pub fn sha256_hex(input: &str) -> String {
@@ -382,8 +669,18 @@ pub fn detect_lan_ips() -> Vec<String> {
 }
 
 fn probe_default_route_ipv4() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    for target in ["192.168.1.1:80", "1.1.1.1:80", "8.8.8.8:80"] {
+    // Gunakan socket UDP baru per target agar binding lokal Windows akurat;
+    // cek rute default dulu lalu subnet LAN umum untuk jaringan 100% offline.
+    for target in [
+        "1.1.1.1:80",
+        "8.8.8.8:80",
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+    ] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
         if sock.connect(target).is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 if let IpAddr::V4(v4) = addr.ip() {
@@ -401,16 +698,26 @@ fn score_lan_interface(name: &str, ip: &str, default_route_ip: Option<&str>) -> 
     let lower = name.to_ascii_lowercase();
     let is_virtual = [
         "vethernet",
+        "default switch",
+        "virtual",
         "virtualbox",
         "vbox",
         "vmware",
         "vmnet",
+        "vnic",
         "docker",
         "wsl",
         "hyper-v",
         "tailscale",
         "zerotier",
         "hamachi",
+        "radmin",
+        "openvpn",
+        "wireguard",
+        "nordlynx",
+        "proton",
+        "cloudflare",
+        "warp",
         "loopback",
         "npcap",
         "bridge",
@@ -470,8 +777,13 @@ pub fn render_qr_svg(content: &str) -> AppResult<String> {
 pub fn is_valid_safe_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
+        && name.trim() == name
+        && !name.starts_with('.')
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
         && !name.contains('\0')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ':' | '"' | '\'' | '<' | '>' | '|' | '?' | '*'))
 }

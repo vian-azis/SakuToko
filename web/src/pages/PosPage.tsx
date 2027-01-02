@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Archive,
@@ -68,6 +68,7 @@ import {
   EmptyState,
   Input,
   PinPad,
+  RupiahInput,
   Select,
   Skeleton,
   Spinner,
@@ -180,7 +181,7 @@ function saleStatusBadge(status: string): { label: string; tone: 'success' | 'wa
     case 'HOLD':
       return { label: 'Ditahan', tone: 'warning' };
     case 'VOID':
-      return { label: 'Dibatalkan (Void)', tone: 'danger' };
+      return { label: 'Dibatalkan', tone: 'danger' };
     case 'PARTIAL_RETURN':
       return { label: 'Retur Sebagian', tone: 'info' };
     case 'RETURNED':
@@ -384,6 +385,22 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
   const [clearCartConfirm, setClearCartConfirm] = useState(false);
   const [scanFlash, setScanFlash] = useState<string | null>(null);
+  const scanFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (scanFlashTimerRef.current) clearTimeout(scanFlashTimerRef.current);
+    };
+  }, []);
+
+  // Reset redeemed points only when the selected customer actually changes
+  const prevCustomerIdRef = useRef(selectedCustomerId);
+  useEffect(() => {
+    if (prevCustomerIdRef.current !== selectedCustomerId) {
+      prevCustomerIdRef.current = selectedCustomerId;
+      setRedeemPoints(0);
+    }
+  }, [selectedCustomerId]);
 
   // Sync store receipt paper width (only set tax default if user has not toggled it in current draft)
   useEffect(() => {
@@ -431,6 +448,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         page,
         page_size: 24,
       }),
+    placeholderData: keepPreviousData,
   });
 
   // Fetch customers
@@ -492,16 +510,17 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         ? Math.min(afterItemDisc, Math.round((afterItemDisc * Math.max(0, Math.min(100, cartDiscountValue))) / 100))
         : Math.min(afterItemDisc, Math.max(0, Math.round(cartDiscountValue)));
 
-    const taxableBase = Math.max(0, afterItemDisc - cartDiscountAmount);
+    const afterCartDisc = Math.max(0, afterItemDisc - cartDiscountAmount);
     const taxPercent = applyTax ? (store?.tax_percent ?? 11) : 0;
-    const taxAmount = applyTax ? Math.round((taxableBase * taxPercent) / 100) : 0;
-    const grandTotal = taxableBase + taxAmount;
+    const taxAmount = applyTax ? Math.round((afterCartDisc * taxPercent) / 100) : 0;
+    const grandTotal = afterCartDisc + taxAmount;
 
     return {
       computedLines,
       subtotal,
       itemDiscountTotal,
       cartDiscountAmount,
+      afterCartDisc,
       taxPercent,
       taxAmount,
       grandTotal,
@@ -592,7 +611,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       });
       if (source) {
         setScanFlash(`${detail.name}${matchedUnit ? ` (${matchedUnit.unit_name})` : ''}`);
-        setTimeout(() => setScanFlash((cur) => (cur ? null : cur)), 2400);
+        if (scanFlashTimerRef.current) clearTimeout(scanFlashTimerRef.current);
+        scanFlashTimerRef.current = setTimeout(() => setScanFlash(null), 2400);
         addToast({
           title: `Discan dari ${source}`,
           description: `${detail.name}${matchedUnit ? ` (${matchedUnit.unit_name})` : ''} masuk keranjang.`,
@@ -601,7 +621,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         });
       }
     },
-    [addToast],
+    [addToast, setCart],
   );
 
   // Add product card click (loads full detail for multi-unit & price tiers)
@@ -614,8 +634,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       }
       playBeep('click');
       const cached = detailCacheRef.current.get(p.id);
-      if (cached) {
-        addDetailToCart(cached);
+      if (cached && cached.updated_at === p.updated_at) {
+        addDetailToCart({ ...cached, stock_qty: p.stock_qty, sell_price: p.sell_price });
         return;
       }
       try {
@@ -652,6 +672,10 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   // Live WiFi Phone Barcode Scanner listener
   const handleRealtime = useCallback(
     (ev: RealtimeEvent) => {
+      if (ev.event === 'stock_updated' || ev.event === 'sale_created') {
+        detailCacheRef.current.clear();
+        return;
+      }
       if (ev.event === 'held_sales_updated') {
         void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
         return;
@@ -685,7 +709,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         const html = await api.printer.receiptHtml(saleId, receiptPaper);
         setReceiptHtml(html);
       } catch (err) {
-        const msg = err instanceof ApiError ? err.message : 'Gagal memuat preview struk.';
+        const msg = err instanceof ApiError ? err.message : 'Gagal memuat pratinjau struk.';
         addToast({ title: 'Gagal memuat struk', description: msg, tone: 'error' });
         setReceiptHtml('');
       } finally {
@@ -781,16 +805,12 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   // Global keyboard shortcuts + USB/BT Barcode HID burst listener
   useEffect(() => {
     let buffer = '';
+    let firstKeyTime = 0;
     let lastKeyTime = 0;
     let maxGap = 0;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      // Function keys
-      if (e.key === 'F1') {
-        e.preventDefault();
-        setShortcutsOpen(true);
-        return;
-      }
+      // F1 is handled globally by AppShell toggle so pressing F1 opens AND closes cleanly
       if (e.key === 'F2') {
         e.preventDefault();
         setMobilePane('catalog');
@@ -823,6 +843,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       // Skip HID burst detection while a modal is open (e.g., PIN pad, checkout inputs)
       if (anyModalOpen) return;
       if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.key === 'Shift' || e.key === 'CapsLock') return;
 
       const activeEl = document.activeElement as HTMLElement | null;
       const isSearchFocused = activeEl === searchInputRef.current;
@@ -839,7 +860,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
       const now = performance.now();
       if (e.key === 'Enter') {
-        if (buffer.length >= 4 && maxGap <= 80 && !isSearchFocused) {
+        const avgGap = buffer.length > 1 ? (lastKeyTime - firstKeyTime) / (buffer.length - 1) : 999;
+        if (buffer.length >= 4 && maxGap <= 130 && avgGap <= 80 && !isSearchFocused) {
           e.preventDefault();
           const code = buffer;
           buffer = '';
@@ -854,8 +876,9 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
       if (e.key.length === 1) {
         const gap = lastKeyTime > 0 ? now - lastKeyTime : 0;
-        if (gap > 110) {
+        if (gap > 140 || buffer.length === 0) {
           buffer = e.key;
+          firstKeyTime = now;
           maxGap = 0;
         } else {
           buffer += e.key;
@@ -867,7 +890,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [anyModalOpen, cart.length, addToast, lookupAndAddBarcode, openCheckoutDialog, handleReprintLast, setShortcutsOpen]);
+  }, [anyModalOpen, cart.length, addToast, lookupAndAddBarcode, openCheckoutDialog, handleReprintLast]);
 
   // Cart manipulation helpers
   const updateLineQty = (key: string, nextQty: number) => {
@@ -926,7 +949,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     resetPosDraft(Boolean(store?.tax_enabled));
   };
 
-  // Search Enter triggers barcode lookup or adds single match
+  // Search Enter triggers barcode lookup or adds exact single match (avoids stale debounced list race)
   const handleSearchSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const q = search.trim();
@@ -936,16 +959,41 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       playBeep('scan');
       addDetailToCart(res.product, res.matched_unit);
       setSearch('');
+      setDebouncedSearch('');
       return;
     } catch {
-      const list = productsQuery.data?.items ?? [];
+      const isListSynced = debouncedSearch.toLowerCase() === q.toLowerCase();
+      let list = isListSynced ? (productsQuery.data?.items ?? []) : [];
+      if (!isListSynced) {
+        try {
+          const fresh = await api.products.list({
+            search: q,
+            category_id: categoryId || undefined,
+            include_inactive: false,
+            page: 1,
+            page_size: 2,
+          });
+          list = fresh.items;
+        } catch {
+          list = [];
+        }
+      }
       if (list.length === 1 && list[0]) {
         await handleAddProductCard(list[0]);
         setSearch('');
+        setDebouncedSearch('');
+      } else if (list.length === 0) {
+        playBeep('error');
+        addToast({
+          title: 'Barang tidak ditemukan',
+          description: `Tidak ada produk atau barcode yang cocok dengan "${q}".`,
+          tone: 'warning',
+          durationMs: 2400,
+        });
       } else {
         addToast({
-          title: 'Pilih produk dari daftar',
-          description: `Ditemukan ${list.length} produk untuk "${q}".`,
+          title: 'Pilih barang dari daftar',
+          description: `Ditemukan beberapa produk untuk "${q}".`,
           tone: 'info',
           durationMs: 2200,
         });
@@ -953,18 +1001,22 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     }
   };
 
-  // Loyalty point redemption calculation
+  // Loyalty point redemption calculation (matches backend sales.rs: points applied before tax)
   const loyaltyCalc = useMemo(() => {
     const cfg = loyaltyQuery.data;
     const enabled = Boolean(cfg?.enabled && cfg.point_value_rp > 0);
     const available = selectedCustomer?.points ?? 0;
     const maxRedeem =
       enabled && selectedCustomer
-        ? Math.min(available, Math.floor(cartSummary.grandTotal / (cfg?.point_value_rp ?? 1)))
+        ? Math.min(available, Math.floor(cartSummary.afterCartDisc / (cfg?.point_value_rp ?? 1)))
         : 0;
     const appliedPoints = Math.min(Math.max(0, Math.floor(redeemPoints)), maxRedeem);
-    const discountAmount = enabled ? appliedPoints * (cfg?.point_value_rp ?? 0) : 0;
-    const netPayable = Math.max(0, cartSummary.grandTotal - discountAmount);
+    const discountAmount = enabled
+      ? Math.min(cartSummary.afterCartDisc, appliedPoints * (cfg?.point_value_rp ?? 0))
+      : 0;
+    const taxableBase = Math.max(0, cartSummary.afterCartDisc - discountAmount);
+    const taxAmount = applyTax ? Math.round((taxableBase * cartSummary.taxPercent) / 100) : 0;
+    const netPayable = taxableBase + taxAmount;
     const estEarned =
       enabled && (cfg?.earn_per_rp ?? 0) > 0 ? Math.floor(netPayable / (cfg?.earn_per_rp ?? 1)) : 0;
     return {
@@ -973,12 +1025,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       maxRedeem,
       appliedPoints,
       discountAmount,
+      taxAmount,
       netPayable,
       estEarned,
       pointValueRp: cfg?.point_value_rp ?? 0,
       earnPerRp: cfg?.earn_per_rp ?? 0,
     };
-  }, [loyaltyQuery.data, selectedCustomer, cartSummary.grandTotal, redeemPoints]);
+  }, [loyaltyQuery.data, selectedCustomer, cartSummary.afterCartDisc, cartSummary.taxPercent, applyTax, redeemPoints]);
 
   // Checkout payment calculations
   const checkoutCalc = useMemo(() => {
@@ -994,12 +1047,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       : [
           {
             method: singleMethod,
-            amount:
-              singleMethod === 'CASH'
-                ? parseCurrencyInput(singleAmountInput)
-                : singleMethod === 'DEBT'
-                  ? parseCurrencyInput(singleAmountInput) || total
-                  : total,
+            amount: singleMethod === 'CASH' ? parseCurrencyInput(singleAmountInput) : total,
             reference: singleRef.trim() || undefined,
           },
         ];
@@ -1138,6 +1186,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       setCheckoutOpen(false);
       setRedeemPoints(0);
       resetCart();
+      detailCacheRef.current.clear();
       setLastSaleId(detail.sale.id);
       setMobilePane('catalog');
 
@@ -1170,7 +1219,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
     } catch (err) {
       playBeep('error');
       const msg = err instanceof ApiError ? err.message : 'Transaksi gagal diproses.';
-      addToast({ title: 'Checkout gagal', description: msg, tone: 'error' });
+      addToast({ title: 'Pembayaran gagal', description: msg, tone: 'error' });
     } finally {
       setCheckingOut(false);
     }
@@ -1234,6 +1283,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
   const handleHoldSale = async (e: React.FormEvent) => {
     e.preventDefault();
     if (cart.length === 0) return;
+    const previousHoldId = activeHoldId;
     setHolding(true);
     try {
       await api.sales.hold({
@@ -1250,12 +1300,15 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         cart_discount_value: cartDiscountValue > 0 ? cartDiscountValue : undefined,
         notes: holdNotes.trim() || undefined,
       });
+      if (previousHoldId) {
+        await api.sales.deleteHold(previousHoldId).catch(() => undefined);
+      }
       resetCart();
       setHoldLabel('');
       setHoldNotes('');
       setHoldModalOpen(false);
       playBeep('success');
-      addToast({ title: 'Transaksi diparkir', description: 'Bisa dipanggil kembali kapan saja via F6.', tone: 'info' });
+      addToast({ title: 'Transaksi diparkir', description: 'Bisa dipanggil kembali kapan saja lewat tombol Parkir (F6).', tone: 'info' });
       void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Gagal menahan transaksi.';
@@ -1300,12 +1353,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
           discountAmount: item.discount_amount,
           notes: item.notes,
           showNote: Boolean(item.notes),
+          isBundle: Boolean(prodDetail?.is_bundle),
         });
       }
       setCart(nextCart);
       setSelectedCustomerId(detail.sale.customer_id ?? '');
       setCartDiscountType(detail.sale.cart_discount_type === 'PERCENT' ? 'PERCENT' : 'AMOUNT');
       setCartDiscountValue(detail.sale.cart_discount_value);
+      if (detail.sale.tax_percent > 0) setApplyTax(true);
       setCartNotes(detail.sale.notes);
       setActiveHoldId(detail.sale.id);
       setHeldListOpen(false);
@@ -1313,7 +1368,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       addToast({ title: 'Nota dipanggil', description: sale.hold_label || sale.invoice_no, tone: 'success' });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Gagal memuat nota tertahan.';
-      addToast({ title: 'Gagal memanggil hold', description: msg, tone: 'error' });
+      addToast({ title: 'Gagal memanggil pesanan parkir', description: msg, tone: 'error' });
     }
   };
 
@@ -1326,7 +1381,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       addToast({ title: 'Nota tertahan dihapus', tone: 'info' });
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Gagal menghapus nota.';
-      addToast({ title: 'Gagal menghapus hold', description: msg, tone: 'error' });
+      addToast({ title: 'Gagal menghapus pesanan parkir', description: msg, tone: 'error' });
     }
   };
 
@@ -1351,11 +1406,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       setVoidTarget(null);
       setVoidReason('');
       setVoidPin('');
+      detailCacheRef.current.clear();
       playBeep('success');
-      addToast({ title: 'Transaksi berhasil di-void', description: 'Stok telah dikembalikan otomatis.', tone: 'success' });
+      addToast({ title: 'Transaksi berhasil dibatalkan', description: 'Stok telah dikembalikan otomatis.', tone: 'success' });
       void queryClient.invalidateQueries({ queryKey: ['today-sales'] });
       void queryClient.invalidateQueries({ queryKey: ['sale-detail'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['products'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
     } catch (err) {
       playBeep('error');
@@ -1414,11 +1472,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       });
       setReturnTarget(null);
       setReturnPin('');
+      detailCacheRef.current.clear();
       playBeep('success');
       addToast({ title: 'Retur penjualan berhasil', description: 'Saldo & stok telah diperbarui.', tone: 'success' });
       void queryClient.invalidateQueries({ queryKey: ['today-sales'] });
       void queryClient.invalidateQueries({ queryKey: ['sale-detail'] });
       void queryClient.invalidateQueries({ queryKey: ['pos-products'] });
+      void queryClient.invalidateQueries({ queryKey: ['products'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
       void queryClient.invalidateQueries({ queryKey: ['customers'] });
     } catch (err) {
@@ -1445,7 +1506,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         downloadBlob(blob, `struk-${receiptInvoiceNo || receiptSaleId}.bin`);
         addToast({
           title: 'File struk printer thermal diunduh',
-          description: 'Untuk cetak USB langsung tanpa download, jalankan lewat aplikasi desktop SakuToko.',
+          description: 'Untuk cetak USB langsung tanpa unduh file, jalankan lewat aplikasi desktop SakuToko.',
           tone: 'info',
         });
       }
@@ -1562,9 +1623,9 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             onClick={() => setHeldListOpen(true)}
             leftIcon={<Archive className="h-3.5 w-3.5" aria-hidden="true" />}
           >
-            Hold (F6)
+            Parkir (F6)
             {heldCount > 0 && (
-              <span className="ml-1 rounded-full bg-[var(--warning)] px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+              <span className="ml-1 rounded-full bg-[var(--warning)] px-1.5 py-0.2 text-[10px] font-bold text-[var(--warning-ink)] tabular-nums">
                 {heldCount}
               </span>
             )}
@@ -1729,7 +1790,22 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 </span>
               </div>
             )}
-            {productsQuery.isLoading ? (
+            {productsQuery.isError ? (
+              <EmptyState
+                icon={<AlertTriangle className="h-6 w-6" />}
+                title="Gagal memuat daftar barang"
+                description={
+                  productsQuery.error instanceof Error
+                    ? productsQuery.error.message
+                    : 'Periksa koneksi ke server lokal.'
+                }
+                action={
+                  <Button variant="secondary" size="sm" onClick={() => void productsQuery.refetch()}>
+                    Coba Lagi
+                  </Button>
+                }
+              />
+            ) : productsQuery.isLoading ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
                 {Array.from({ length: 8 }).map((_, i) => (
                   <Skeleton key={i} className="h-44 rounded-xl" />
@@ -1786,9 +1862,9 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                             className={cn(
                               'absolute top-1.5 right-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums shadow-xs',
                               outOfStock
-                                ? 'bg-[var(--danger)] text-white'
+                                ? 'bg-[var(--danger)] text-[var(--danger-ink)]'
                                 : lowStock
-                                  ? 'bg-[var(--warning)] text-white'
+                                  ? 'bg-[var(--warning)] text-[var(--warning-ink)]'
                                   : 'bg-[var(--surface)]/92 text-[var(--ink)] border border-[var(--border)]',
                             )}
                           >
@@ -1864,7 +1940,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 <h2 className="text-sm font-extrabold text-[var(--ink)] truncate">
                   Keranjang Belanja
                 </h2>
-                {activeHoldId && <Badge tone="warning">Dari Hold</Badge>}
+                {activeHoldId && <Badge tone="warning">Dari Parkir</Badge>}
               </div>
               {cart.length > 0 && (
                 <button
@@ -2050,14 +2126,14 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                       {/* Item discount */}
                       <div className="ml-auto flex items-center gap-1">
                         <Tag className="h-3 w-3 text-[var(--ink-subtle)]" aria-hidden="true" />
-                        <input
-                          type="number"
-                          min="0"
+                        <RupiahInput
+                          bare
+                          allowEmpty
                           aria-label={`Diskon item ${line.name}`}
                           placeholder="Disc Rp"
-                          value={line.discountAmount || ''}
-                          onChange={(e) => updateLineDiscount(line.key, parseFloat(e.target.value) || 0)}
-                          className="h-8 w-20 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2 text-right text-[11px] tabular-nums text-[var(--ink)] placeholder:text-[var(--ink-subtle)]"
+                          value={line.discountAmount}
+                          onValueChange={(val) => updateLineDiscount(line.key, val)}
+                          className="h-8 w-24 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2 text-right text-[11px] text-[var(--ink)] placeholder:text-[var(--ink-subtle)]"
                         />
                         <button
                           type="button"
@@ -2115,16 +2191,30 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   >
                     {cartDiscountType === 'AMOUNT' ? 'Rp' : '%'}
                   </button>
-                  <input
-                    type="number"
-                    min="0"
-                    max={cartDiscountType === 'PERCENT' ? 100 : undefined}
-                    aria-label="Diskon nota"
-                    value={cartDiscountValue || ''}
-                    onChange={(e) => setCartDiscountValue(Math.max(0, parseFloat(e.target.value) || 0))}
-                    className="h-7 w-24 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-right text-xs font-semibold tabular-nums text-[var(--ink)]"
-                    placeholder="0"
-                  />
+                  {cartDiscountType === 'AMOUNT' ? (
+                    <RupiahInput
+                      bare
+                      allowEmpty
+                      aria-label="Diskon nota dalam rupiah"
+                      value={cartDiscountValue}
+                      onValueChange={(val) => setCartDiscountValue(val)}
+                      className="h-7 w-28 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-right text-xs font-semibold text-[var(--ink)]"
+                      placeholder="0"
+                    />
+                  ) : (
+                    <input
+                      type="number"
+                      min="0"
+                      max={100}
+                      aria-label="Diskon nota dalam persen"
+                      value={cartDiscountValue || ''}
+                      onChange={(e) =>
+                        setCartDiscountValue(Math.min(100, Math.max(0, parseFloat(e.target.value) || 0)))
+                      }
+                      className="h-7 w-28 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-right text-xs font-semibold tabular-nums text-[var(--ink)]"
+                      placeholder="0"
+                    />
+                  )}
                 </div>
               </div>
 
@@ -2243,7 +2333,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 }}
               />
               <Layers className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
-              Split Payment (Gabung Metode)
+              Bayar Campuran
             </label>
           </div>
 
@@ -2274,7 +2364,10 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                       Math.max(0, parseInt(e.target.value, 10) || 0),
                     );
                     setRedeemPoints(next);
-                    const nextTotal = Math.max(0, cartSummary.grandTotal - next * loyaltyCalc.pointValueRp);
+                    const disc = Math.min(cartSummary.afterCartDisc, next * loyaltyCalc.pointValueRp);
+                    const taxable = Math.max(0, cartSummary.afterCartDisc - disc);
+                    const nextTotal =
+                      taxable + (applyTax ? Math.round((taxable * cartSummary.taxPercent) / 100) : 0);
                     if (!splitMode && (singleMethod === 'CASH' || singleMethod === 'DEBT')) {
                       setSingleAmountInput(String(nextTotal));
                     }
@@ -2287,7 +2380,10 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   onClick={() => {
                     const next = loyaltyCalc.appliedPoints === loyaltyCalc.maxRedeem ? 0 : loyaltyCalc.maxRedeem;
                     setRedeemPoints(next);
-                    const nextTotal = Math.max(0, cartSummary.grandTotal - next * loyaltyCalc.pointValueRp);
+                    const disc = Math.min(cartSummary.afterCartDisc, next * loyaltyCalc.pointValueRp);
+                    const taxable = Math.max(0, cartSummary.afterCartDisc - disc);
+                    const nextTotal =
+                      taxable + (applyTax ? Math.round((taxable * cartSummary.taxPercent) / 100) : 0);
                     if (!splitMode && (singleMethod === 'CASH' || singleMethod === 'DEBT')) {
                       setSingleAmountInput(String(nextTotal));
                     }
@@ -2338,13 +2434,18 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
 
               {singleMethod === 'CASH' && (
                 <div className="space-y-3">
-                  <Input
-                    label="Uang Diterima (Rp)"
-                    type="text"
-                    inputMode="numeric"
+                  <RupiahInput
+                    label="Uang Diterima"
+                    leftAddon="Rp"
                     value={singleAmountInput}
-                    onChange={(e) => setSingleAmountInput(e.target.value.replace(/[^\d]/g, ''))}
-                    className="text-xl font-black tabular-nums min-h-12"
+                    onValueChange={(_, digits) => setSingleAmountInput(digits)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
+                        e.preventDefault();
+                        void handleCheckoutSubmit();
+                      }
+                    }}
+                    className="text-xl font-black min-h-12"
                     autoFocus
                   />
                   <div className="flex flex-wrap gap-2">
@@ -2383,6 +2484,12 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   label={singleMethod === 'QRIS' ? 'Nomor Referensi QRIS (opsional)' : 'Bank / No. Referensi Transfer (opsional)'}
                   value={singleRef}
                   onChange={(e) => setSingleRef(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
+                      e.preventDefault();
+                      void handleCheckoutSubmit();
+                    }
+                  }}
                   placeholder="Contoh: BCA 1234 / Ref 09218"
                 />
               )}
@@ -2448,16 +2555,21 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                     </Select>
                   </div>
                   <div className="col-span-4">
-                    <Input
-                      label="Nominal (Rp)"
-                      type="number"
-                      min="0"
-                      value={row.amount || ''}
-                      onChange={(e) => {
-                        const v = Math.max(0, parseFloat(e.target.value) || 0);
+                    <RupiahInput
+                      label="Nominal"
+                      leftAddon="Rp"
+                      allowEmpty
+                      value={row.amount}
+                      onValueChange={(v) => {
                         setSplitPayments((prev) => prev.map((r) => (r.id === row.id ? { ...r, amount: v } : r)));
                       }}
-                      className="tabular-nums font-bold"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
+                          e.preventDefault();
+                          void handleCheckoutSubmit();
+                        }
+                      }}
+                      className="font-bold"
                     />
                   </div>
                   <div className="col-span-3">
@@ -2573,6 +2685,12 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             label="Catatan Transaksi (opsional)"
             value={cartNotes}
             onChange={(e) => setCartNotes(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && checkoutCalc.remaining === 0 && !checkingOut) {
+                e.preventDefault();
+                void handleCheckoutSubmit();
+              }
+            }}
             placeholder="Misal: titipan antar sore, nota terpisah..."
           />
         </div>
@@ -2597,14 +2715,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         }
       >
         <form id="form-open-shift" onSubmit={handleOpenShift} className="space-y-4">
-          <Input
-            label="Modal Awal Laci (Rp)"
-            type="text"
-            inputMode="numeric"
+          <RupiahInput
+            label="Modal Awal Laci"
+            leftAddon="Rp"
             required
             value={openingCashInput}
-            onChange={(e) => setOpeningCashInput(e.target.value.replace(/[^\d]/g, ''))}
-            className="text-lg font-black tabular-nums"
+            onValueChange={(_, digits) => setOpeningCashInput(digits)}
+            className="text-lg font-black"
             autoFocus
           />
           <div className="flex flex-wrap gap-1.5">
@@ -2636,7 +2753,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         title={lastClosedShift ? 'Shift Berhasil Ditutup' : 'Tutup Shift Kasir'}
         description={
           lastClosedShift
-            ? 'Cetak Laporan Z sebagai arsip serah terima laci kasir.'
+            ? 'Cetak laporan tutup shift sebagai arsip serah terima laci kasir.'
             : 'Hitung uang fisik di laci untuk mencocokkan dengan sistem.'
         }
         size="md"
@@ -2723,14 +2840,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               </div>
             </div>
 
-            <Input
-              label="Uang Fisik Aktual di Laci (Rp)"
-              type="text"
-              inputMode="numeric"
+            <RupiahInput
+              label="Uang Fisik Aktual di Laci"
+              leftAddon="Rp"
               required
               value={closingCashInput}
-              onChange={(e) => setClosingCashInput(e.target.value.replace(/[^\d]/g, ''))}
-              className="text-lg font-black tabular-nums"
+              onValueChange={(_, digits) => setClosingCashInput(digits)}
+              className="text-lg font-black"
               autoFocus
             />
 
@@ -2782,7 +2898,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               Batal
             </Button>
             <Button type="submit" form="form-hold" loading={holding}>
-              Simpan Hold
+              Parkir Nota
             </Button>
           </>
         }
@@ -2808,8 +2924,8 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       <Dialog
         open={heldListOpen}
         onClose={() => setHeldListOpen(false)}
-        title="Nota Tertahan (Hold)"
-        description="Pilih nota untuk dikembalikan ke keranjang kasir."
+        title="Pesanan Parkir (F6)"
+        description="Pilih pesanan parkir atau kiriman dari HP untuk dilanjutkan ke keranjang kasir."
         size="md"
       >
         {heldQuery.isLoading ? (
@@ -2879,7 +2995,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
         title="Riwayat Transaksi Hari Ini"
-        description={`Tanggal ${todayIso}: cetak ulang, void, atau retur.`}
+        description={`Tanggal ${todayIso}: cetak ulang, batal, atau retur.`}
         size="xl"
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -2941,7 +3057,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
           <div className="lg:col-span-5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3.5 space-y-3">
             {!selectedHistorySaleId ? (
               <div className="py-12 text-center text-xs text-[var(--ink-muted)]">
-                Klik salah satu transaksi di tabel untuk melihat detail, cetak struk, void, atau retur.
+                Klik salah satu transaksi di tabel untuk melihat detail, cetak struk, batal, atau retur.
               </div>
             ) : historyDetailQuery.isLoading ? (
               <div className="py-12 flex justify-center">
@@ -3039,7 +3155,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                             setVoidTarget(historyDetailQuery.data);
                           }}
                         >
-                          Void
+                          Batalkan
                         </Button>
                       </>
                     )}
@@ -3054,7 +3170,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
       <Dialog
         open={Boolean(voidTarget)}
         onClose={() => setVoidTarget(null)}
-        title="Batalkan Transaksi (Void)"
+        title="Batalkan Transaksi"
         description={`Nota ${voidTarget?.sale.invoice_no ?? ''}: butuh PIN Pemilik/Manajer.`}
         size="sm"
         footer={
@@ -3063,7 +3179,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
               Batal
             </Button>
             <Button variant="danger" loading={voiding} onClick={() => void handleVoidSubmit()}>
-              Konfirmasi Void
+              Konfirmasi Batal
             </Button>
           </>
         }
@@ -3205,7 +3321,7 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                   leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
                   onClick={() => void handleWhatsappReceipt(receiptSaleId, false)}
                 >
-                  WA
+                  Kirim WA
                 </Button>
                 <Button
                   size="sm"
@@ -3218,8 +3334,13 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
                 </Button>
               </>
             )}
-            <Button size="sm" variant="outline" onClick={() => void handleSendEscpos()}>
-              ESC/POS
+            <Button
+              size="sm"
+              variant="outline"
+              title="Cetak langsung ke printer thermal USB"
+              onClick={() => void handleSendEscpos()}
+            >
+              Thermal
             </Button>
             {receiptSaleId && (
               <Button
@@ -3302,23 +3423,23 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             </div>
           </div>
 
-          <div className="flex justify-center rounded-xl border border-[var(--border)] bg-neutral-100 p-4 min-h-[320px]">
+          <div className="flex justify-center rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-4 min-h-[320px]">
             {receiptLoading ? (
               <div className="flex items-center justify-center">
-                <Spinner label="Memuat preview struk..." />
+                <Spinner label="Memuat pratinjau struk..." />
               </div>
             ) : receiptHtml ? (
               <iframe
-                title="Preview struk thermal"
+                title="Pratinjau struk thermal"
                 srcDoc={receiptHtml}
                 sandbox=""
                 className={cn(
-                  'h-[380px] rounded-lg border border-neutral-300 bg-white shadow-sm',
+                  'h-[380px] rounded-lg border border-[var(--border-strong)] bg-white shadow-sm',
                   receiptPaper === '58mm' ? 'w-[240px]' : 'w-[320px]',
                 )}
               />
             ) : (
-              <p className="text-xs text-neutral-600 self-center">Preview struk belum tersedia.</p>
+              <p className="text-xs text-[var(--ink-muted)] self-center">Pratinjau struk belum tersedia.</p>
             )}
           </div>
         </div>
@@ -3356,13 +3477,11 @@ export default function PosPage({ onNavigate }: { onNavigate?: (route: NavRoute)
             onChange={(e) => setNewCustomerPhone(e.target.value)}
             placeholder="08xxxxxxxxxx"
           />
-          <Input
-            label="Limit Kasbon (Rp)"
-            type="text"
-            inputMode="numeric"
+          <RupiahInput
+            label="Limit Kasbon"
+            leftAddon="Rp"
             value={newCustomerLimit}
-            onChange={(e) => setNewCustomerLimit(e.target.value.replace(/[^\d]/g, ''))}
-            className="tabular-nums"
+            onValueChange={(_, digits) => setNewCustomerLimit(digits)}
           />
         </form>
       </Dialog>

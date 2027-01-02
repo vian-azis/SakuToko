@@ -1155,6 +1155,14 @@ export interface PairExchangeResponse {
   store_name?: string;
 }
 
+export interface MobileMeResponse {
+  ok: boolean;
+  device: PairedDevice;
+  staff_user?: User | null;
+  store_name?: string;
+  server_time?: string;
+}
+
 export interface LoyaltySettings {
   enabled: boolean;
   earn_per_rp: number;
@@ -1290,6 +1298,7 @@ export interface RealtimeEvent {
   barcode?: string;
   device_name?: string;
   device_id?: string;
+  device?: PairedDevice;
   user_name?: string;
   customer_name?: string;
   grand_total?: number;

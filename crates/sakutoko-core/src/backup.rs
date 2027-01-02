@@ -13,9 +13,14 @@ use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::db::{now_iso, run_migrations, today_ymd, Database};
+use crate::db::{now_iso, run_migrations, today_ymd, Database, LATEST_SCHEMA_VERSION};
 use crate::error::{AppError, AppResult};
 use crate::models::{BackupInfo, BackupManifest};
+
+const MAX_ZIP_ENTRIES: usize = 50_000;
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BACKUP_DB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_MEDIA_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
 
 const CORE_TABLES: &[&str] = &[
     "store_profile",
@@ -26,15 +31,19 @@ const CORE_TABLES: &[&str] = &[
     "products",
     "product_units",
     "price_tiers",
+    "product_bundles",
     "cashier_shifts",
     "sales",
     "sale_items",
     "sale_payments",
     "sale_returns",
+    "sale_return_items",
     "purchases",
     "purchase_items",
     "stock_movements",
     "stock_opnames",
+    "stock_opname_items",
+    "point_transactions",
     "debt_payments",
     "cash_entries",
     "audit_logs",
@@ -285,6 +294,22 @@ pub fn auto_backup_rotate(db: &Database, keep_count: usize) -> AppResult<Option<
     Ok(Some(info))
 }
 
+fn copy_bounded(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    max_bytes: u64,
+    label: &str,
+) -> AppResult<u64> {
+    let mut limited = reader.by_ref().take(max_bytes.saturating_add(1));
+    let written = std::io::copy(&mut limited, &mut writer)?;
+    if written > max_bytes {
+        return Err(AppError::Validation(format!(
+            "Ukuran '{label}' di dalam arsip backup melebihi batas aman."
+        )));
+    }
+    Ok(written)
+}
+
 /// Memverifikasi struktur arsip backup, SHA-256 setiap berkas, dan `PRAGMA integrity_check` SQLite.
 pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
     if !zip_path.exists() {
@@ -298,6 +323,12 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
         AppError::Validation(format!("Berkas backup bukan arsip ZIP yang valid: {e}"))
     })?;
 
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(AppError::Validation(
+            "Arsip backup mengandung terlalu banyak berkas.".to_string(),
+        ));
+    }
+
     // Validasi keamanan seluruh nama entry di dalam zip (anti Zip-Slip)
     for idx in 0..archive.len() {
         let entry = archive
@@ -306,17 +337,29 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
         let _ = sanitize_zip_entry_path(entry.name())?;
     }
 
-    // Baca manifest.json
+    // Baca manifest.json dengan batas ukuran aman
     let manifest: BackupManifest = {
-        let mut mf = archive.by_name("manifest.json").map_err(|_| {
+        let mf = archive.by_name("manifest.json").map_err(|_| {
             AppError::Validation("Arsip backup tidak memiliki berkas manifest.json.".to_string())
         })?;
         let mut buf = Vec::new();
-        mf.read_to_end(&mut buf)?;
+        mf.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(AppError::Validation(
+                "Ukuran manifest.json backup melebihi batas aman.".to_string(),
+            ));
+        }
         serde_json::from_slice(&buf).map_err(|e| {
             AppError::Validation(format!("Format manifest.json backup tidak valid: {e}"))
         })?
     };
+
+    if manifest.schema_version > LATEST_SCHEMA_VERSION {
+        return Err(AppError::Validation(format!(
+            "Arsip backup ini dibuat oleh versi SakuToko yang lebih baru (skema v{}). Perbarui aplikasi terlebih dahulu sebelum memulihkan.",
+            manifest.schema_version
+        )));
+    }
 
     if !manifest.files.contains_key("database.db") {
         return Err(AppError::Validation(
@@ -326,11 +369,22 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
 
     // Verifikasi SHA-256 semua file terdaftar di manifest
     for (rel_path, expected_hash) in &manifest.files {
+        let _ = sanitize_zip_entry_path(rel_path)?;
         let mut entry = archive.by_name(rel_path).map_err(|_| {
             AppError::Validation(format!(
                 "Berkas '{rel_path}' tercatat di manifest namun hilang dari arsip backup."
             ))
         })?;
+        let max_len = if rel_path == "database.db" {
+            MAX_BACKUP_DB_BYTES
+        } else {
+            MAX_MEDIA_ENTRY_BYTES
+        };
+        if entry.size() > max_len {
+            return Err(AppError::Validation(format!(
+                "Ukuran berkas '{rel_path}' di backup melebihi batas aman."
+            )));
+        }
         let actual_hash = sha256_reader(&mut entry)?;
         if !actual_hash.eq_ignore_ascii_case(expected_hash) {
             return Err(AppError::Validation(format!(
@@ -346,7 +400,7 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
             AppError::Validation("Berkas database.db tidak ditemukan di dalam backup.".to_string())
         })?;
         let mut out = File::create(&tmp_db)?;
-        std::io::copy(&mut entry, &mut out)?;
+        copy_bounded(&mut entry, &mut out, MAX_BACKUP_DB_BYTES, "database.db")?;
         drop(out);
 
         let conn = Connection::open_with_flags(&tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
@@ -373,6 +427,18 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
             return Err(AppError::Validation(
                 "Database di dalam arsip bukan database SakuToko yang valid.".to_string(),
             ));
+        }
+        let db_schema_ver: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if db_schema_ver > LATEST_SCHEMA_VERSION {
+            return Err(AppError::Validation(format!(
+                "Database di dalam arsip memakai skema v{db_schema_ver} yang lebih baru dari aplikasi saat ini (v{LATEST_SCHEMA_VERSION})."
+            )));
         }
         Ok(())
     })();
@@ -412,27 +478,28 @@ pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifes
             AppError::Validation("Berkas database.db tidak ditemukan di arsip backup.".to_string())
         })?;
         let mut out = File::create(&tmp_db)?;
-        std::io::copy(&mut db_entry, &mut out)?;
+        copy_bounded(&mut db_entry, &mut out, MAX_BACKUP_DB_BYTES, "database.db")?;
         drop(out);
         drop(db_entry);
 
+        // Hanya ekstrak berkas media yang tercantum & terverifikasi SHA-256 di manifest.files
         fs::create_dir_all(&stage_media)?;
-        for idx in 0..archive.len() {
-            let mut entry = archive
-                .by_index(idx)
-                .map_err(|e| AppError::Io(e.to_string()))?;
-            if entry.is_dir() {
-                continue;
-            }
-            let name = entry.name().replace('\\', "/");
-            if let Some(rel_str) = name.strip_prefix("media/") {
+        for rel_key in manifest.files.keys() {
+            let norm = rel_key.replace('\\', "/");
+            if let Some(rel_str) = norm.strip_prefix("media/") {
                 let rel_clean = sanitize_zip_entry_path(rel_str)?;
+                let mut entry = archive
+                    .by_name(rel_key)
+                    .map_err(|e| AppError::Io(e.to_string()))?;
+                if entry.is_dir() {
+                    continue;
+                }
                 let target = stage_media.join(rel_clean);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let mut f = File::create(&target)?;
-                std::io::copy(&mut entry, &mut f)?;
+                copy_bounded(&mut entry, &mut f, MAX_MEDIA_ENTRY_BYTES, rel_key)?;
             }
         }
         Ok(())
@@ -456,8 +523,9 @@ pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifes
                 .map_err(|e| AppError::Database(format!("Pemulihan database gagal: {e}")))?;
         }
         run_migrations(dst_conn)?;
-        let _ =
-            dst_conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = dst_conn.execute_batch(
+            "PRAGMA foreign_keys = ON; ANALYZE; PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);",
+        );
         Ok(())
     });
 
@@ -784,5 +852,65 @@ mod tests {
         let stale = backup_health(stale_dir.path()).expect("stale health");
         assert!(stale.needs_backup);
         assert!(stale.age_hours.unwrap_or(0.0) > 24.0);
+    }
+
+    #[test]
+    fn verify_rejects_future_schema_and_restore_ignores_unlisted_media() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = Database::open_at_dir(tmp.path()).expect("open db");
+
+        // 1. Future schema_version in manifest is rejected
+        let future_zip = tmp.path().join("future_schema.zip");
+        {
+            let f = File::create(&future_zip).expect("create");
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("manifest.json", opts).expect("mf");
+            let mut files = BTreeMap::new();
+            files.insert("database.db".to_string(), "deadbeef".to_string());
+            let mf = BackupManifest {
+                app_version: "9.9.9".to_string(),
+                created_at: now_iso(),
+                note: "Future".to_string(),
+                schema_version: LATEST_SCHEMA_VERSION + 5,
+                row_counts: BTreeMap::new(),
+                files,
+            };
+            zw.write_all(&serde_json::to_vec(&mf).expect("json"))
+                .expect("write");
+            zw.finish().expect("finish");
+        }
+        assert!(verify_backup(&future_zip).is_err());
+
+        // 2. Unlisted media file appended to a valid backup zip is NOT restored
+        let info = create_backup(&db, None, "Clean", false).expect("backup");
+        let orig_zip = PathBuf::from(&info.file_path);
+        let tampered_zip = tmp.path().join("with_unlisted_media.zip");
+        {
+            let src_f = File::open(&orig_zip).expect("open orig");
+            let mut src = ZipArchive::new(src_f).expect("read orig");
+            let dst_f = File::create(&tampered_zip).expect("create dst");
+            let mut dst = ZipWriter::new(dst_f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for i in 0..src.len() {
+                let mut entry = src.by_index(i).expect("entry");
+                let name = entry.name().to_string();
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf).expect("read");
+                dst.start_file(name, opts).expect("start");
+                dst.write_all(&buf).expect("write");
+            }
+            dst.start_file("media/products/sneaky_unverified.webp", opts)
+                .expect("sneaky");
+            dst.write_all(b"unverified-payload").expect("write sneaky");
+            dst.finish().expect("finish");
+        }
+
+        restore_backup(&db, &tampered_zip).expect("restore succeeds");
+        assert!(!db
+            .media_dir()
+            .join("products")
+            .join("sneaky_unverified.webp")
+            .exists());
     }
 }

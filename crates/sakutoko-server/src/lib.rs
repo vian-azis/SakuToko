@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use chrono::Utc;
 use sakutoko_core::auth;
 use sakutoko_core::db::Database;
 use sakutoko_core::error::{AppError, AppResult};
@@ -210,63 +209,8 @@ impl WifiServerManager {
         ttl_secs: Option<i64>,
         preferred_ip: Option<&str>,
     ) -> AppResult<PairingCodeResponse> {
-        let ttl = ttl_secs.unwrap_or(300).clamp(60, 900);
-        let safe_perms = state::sanitize_permissions(&permissions);
-        let expires_at = (Utc::now() + chrono::Duration::seconds(ttl))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-
-        // Buat kode 6 digit unik yang di-HMAC (plaintext tidak pernah disimpan di DB).
-        let mut last_err = None;
-        let mut chosen_code = String::new();
-        let mut chosen_id = String::new();
-        for _ in 0..8 {
-            let code = state::generate_6_digit_code();
-            let code_hmac = self.state.hmac_pairing_code(&code)?;
-            match auth::create_pairing_code_record(
-                &self.state.db,
-                &code_hmac,
-                role,
-                &safe_perms,
-                &actor.user_id,
-                &expires_at,
-            ) {
-                Ok(rec) => {
-                    chosen_code = code;
-                    chosen_id = rec.id;
-                    last_err = None;
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                }
-            }
-        }
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-
-        let lan_ips = detect_lan_ips();
-        let chosen_ip = preferred_ip
-            .filter(|ip| lan_ips.iter().any(|cand| cand == ip))
-            .map(str::to_string)
-            .or_else(|| lan_ips.first().cloned())
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        let rt = self.state.runtime_info();
-        let url = format!("http://{chosen_ip}:{}/pair?code={chosen_code}", rt.port);
-        let qr_svg = state::render_qr_svg(&url)?;
-
-        Ok(PairingCodeResponse {
-            id: chosen_id,
-            pairing_code: chosen_code,
-            url,
-            qr_svg,
-            expires_at,
-            ttl_secs: ttl,
-            role,
-            permissions: safe_perms,
-            lan_ips,
-        })
+        self.state
+            .create_pairing_code(actor, role, permissions, ttl_secs, preferred_ip)
     }
 
     pub fn list_devices(&self) -> AppResult<Vec<PairedDevice>> {

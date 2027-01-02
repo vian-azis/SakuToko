@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import React, { useEffect, useMemo, useState } from 'react';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Banknote,
@@ -26,6 +26,7 @@ import {
   formatNumber,
   formatRupiah,
   parseCurrencyInput,
+  paymentMethodLabel,
   playBeep,
   terbilang,
 } from '../lib/format';
@@ -39,6 +40,7 @@ import {
   Dialog,
   EmptyState,
   Input,
+  RupiahInput,
   Select,
   Skeleton,
   Spinner,
@@ -145,6 +147,7 @@ export default function CategoriesSuppliersPage({
 
   // Supplier state
   const [supSearch, setSupSearch] = useState('');
+  const [debouncedSupSearch, setDebouncedSupSearch] = useState('');
   const [supIncludeInactive, setSupIncludeInactive] = useState(false);
   const [supModalOpen, setSupModalOpen] = useState(false);
   const [editingSup, setEditingSup] = useState<Supplier | null>(null);
@@ -161,7 +164,18 @@ export default function CategoriesSuppliersPage({
 
   // Customer state
   const [custSearch, setCustSearch] = useState('');
+  const [debouncedCustSearch, setDebouncedCustSearch] = useState('');
   const [custDebtOnly, setCustDebtOnly] = useState(false);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSupSearch(supSearch.trim()), 220);
+    return () => clearTimeout(t);
+  }, [supSearch]);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedCustSearch(custSearch.trim()), 220);
+    return () => clearTimeout(t);
+  }, [custSearch]);
   const [custIncludeInactive, setCustIncludeInactive] = useState(false);
   const [custModalOpen, setCustModalOpen] = useState(false);
   const [editingCust, setEditingCust] = useState<Customer | null>(null);
@@ -214,13 +228,15 @@ export default function CategoriesSuppliersPage({
   });
 
   const suppliersQuery = useQuery({
-    queryKey: ['suppliers', supSearch, supIncludeInactive],
-    queryFn: () => api.suppliers.list(supSearch.trim() || undefined, supIncludeInactive),
+    queryKey: ['suppliers', debouncedSupSearch, supIncludeInactive],
+    queryFn: () => api.suppliers.list(debouncedSupSearch || undefined, supIncludeInactive),
+    placeholderData: keepPreviousData,
   });
 
   const customersQuery = useQuery({
-    queryKey: ['customers', custSearch, custIncludeInactive],
-    queryFn: () => api.customers.list(custSearch.trim() || undefined, custIncludeInactive),
+    queryKey: ['customers', debouncedCustSearch, custIncludeInactive],
+    queryFn: () => api.customers.list(debouncedCustSearch || undefined, custIncludeInactive),
+    placeholderData: keepPreviousData,
   });
 
   const historySalesQuery = useQuery({
@@ -512,6 +528,7 @@ export default function CategoriesSuppliersPage({
       });
       void queryClient.invalidateQueries({ queryKey: ['customers'] });
       void queryClient.invalidateQueries({ queryKey: ['suppliers'] });
+      void queryClient.invalidateQueries({ queryKey: ['customer-sales'] });
       void queryClient.invalidateQueries({ queryKey: ['party-payments'] });
       void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
@@ -600,7 +617,19 @@ export default function CategoriesSuppliersPage({
           </div>
 
           <Card padding="none" className="overflow-hidden">
-            {categoriesQuery.isLoading ? (
+            {categoriesQuery.isError ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<FolderTree className="h-6 w-6" />}
+                  title="Gagal memuat daftar kategori"
+                  action={
+                    <Button variant="secondary" onClick={() => void categoriesQuery.refetch()}>
+                      Coba Lagi
+                    </Button>
+                  }
+                />
+              </div>
+            ) : categoriesQuery.isLoading ? (
               <div className="p-4 space-y-2">
                 {Array.from({ length: 4 }).map((_, i) => (
                   <Skeleton key={i} className="h-11" />
@@ -731,7 +760,19 @@ export default function CategoriesSuppliersPage({
           </div>
 
           <Card padding="none" className="overflow-hidden">
-            {suppliersQuery.isLoading ? (
+            {suppliersQuery.isError ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<Truck className="h-6 w-6" />}
+                  title="Gagal memuat daftar suplier"
+                  action={
+                    <Button variant="secondary" onClick={() => void suppliersQuery.refetch()}>
+                      Coba Lagi
+                    </Button>
+                  }
+                />
+              </div>
+            ) : suppliersQuery.isLoading ? (
               <div className="p-4 space-y-2">
                 {Array.from({ length: 4 }).map((_, i) => (
                   <Skeleton key={i} className="h-12" />
@@ -750,7 +791,7 @@ export default function CategoriesSuppliersPage({
                 <thead>
                   <tr>
                     <th>Suplier</th>
-                    <th>Kontak / PIC</th>
+                    <th>Kontak / Sales</th>
                     <th>Alamat</th>
                     <th className="text-right">Sisa Hutang</th>
                     <th>Status</th>
@@ -914,7 +955,19 @@ export default function CategoriesSuppliersPage({
           </div>
 
           <Card padding="none" className="overflow-hidden">
-            {customersQuery.isLoading ? (
+            {customersQuery.isError ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<Users className="h-6 w-6" />}
+                  title="Gagal memuat daftar pelanggan"
+                  action={
+                    <Button variant="secondary" onClick={() => void customersQuery.refetch()}>
+                      Coba Lagi
+                    </Button>
+                  }
+                />
+              </div>
+            ) : customersQuery.isLoading ? (
               <div className="p-4 space-y-2">
                 {Array.from({ length: 4 }).map((_, i) => (
                   <Skeleton key={i} className="h-12" />
@@ -1169,7 +1222,7 @@ export default function CategoriesSuppliersPage({
             className="font-mono"
           />
           <Input
-            label="Nama Kontak / Sales (PIC)"
+            label="Nama Kontak / Sales"
             value={supForm.contact_person}
             onChange={(e) => setSupForm((f) => ({ ...f, contact_person: e.target.value }))}
           />
@@ -1243,13 +1296,12 @@ export default function CategoriesSuppliersPage({
             value={custForm.phone}
             onChange={(e) => setCustForm((f) => ({ ...f, phone: e.target.value }))}
           />
-          <Input
-            label="Batas Maksimal Kasbon (Rp)"
-            type="text"
-            inputMode="numeric"
+          <RupiahInput
+            label="Batas Maksimal Kasbon"
+            leftAddon="Rp"
             value={custForm.credit_limit}
-            onChange={(e) => setCustForm((f) => ({ ...f, credit_limit: e.target.value.replace(/[^\d]/g, '') }))}
-            className="tabular-nums font-bold"
+            onValueChange={(_, digits) => setCustForm((f) => ({ ...f, credit_limit: digits }))}
+            className="font-bold"
           />
           <div className="flex items-end">
             <label className="inline-flex items-center gap-2 min-h-10 text-sm font-semibold text-[var(--ink)] cursor-pointer">
@@ -1304,14 +1356,13 @@ export default function CategoriesSuppliersPage({
                 {formatRupiah(payParty.totalDebt)}
               </span>
             </div>
-            <Input
-              label="Nominal Pembayaran (Rp)"
-              type="text"
-              inputMode="numeric"
+            <RupiahInput
+              label="Nominal Pembayaran"
+              leftAddon="Rp"
               required
               value={payAmountInput}
-              onChange={(e) => setPayAmountInput(e.target.value.replace(/[^\d]/g, ''))}
-              className="text-lg font-black tabular-nums"
+              onValueChange={(_, digits) => setPayAmountInput(digits)}
+              className="text-lg font-black"
               autoFocus
             />
             <div className="flex flex-wrap gap-1.5">
@@ -1493,7 +1544,25 @@ export default function CategoriesSuppliersPage({
                           <p className="text-[11px] text-[var(--ink-muted)]">{formatDateIndo(s.created_at)}</p>
                         </td>
                         <td>
-                          <Badge tone={s.status === 'VOID' ? 'danger' : 'success'}>{s.status}</Badge>
+                          <Badge
+                            tone={
+                              s.status === 'VOID' || s.status === 'RETURNED'
+                                ? 'danger'
+                                : s.status === 'PARTIAL_RETURN'
+                                  ? 'warning'
+                                  : 'success'
+                            }
+                          >
+                            {s.status === 'COMPLETED'
+                              ? 'Selesai'
+                              : s.status === 'VOID'
+                                ? 'Dibatalkan'
+                                : s.status === 'PARTIAL_RETURN'
+                                  ? 'Retur Sebagian'
+                                  : s.status === 'RETURNED'
+                                    ? 'Diretur'
+                                    : s.status}
+                          </Badge>
                         </td>
                         <td className="text-right text-xs font-bold tabular-nums">{formatRupiah(s.grand_total)}</td>
                         <td className="text-right text-xs tabular-nums text-[var(--warning)] font-semibold">
@@ -1527,7 +1596,7 @@ export default function CategoriesSuppliersPage({
                     <tr key={p.id}>
                       <td className="font-mono text-xs font-bold">{p.receipt_no}</td>
                       <td className="text-xs text-[var(--ink-muted)]">{formatDateTimeIndo(p.created_at)}</td>
-                      <td className="text-xs">{p.method}</td>
+                      <td className="text-xs">{paymentMethodLabel(p.method)}</td>
                       <td className="text-right text-xs font-bold tabular-nums text-[var(--success)]">
                         {formatRupiah(p.amount)}
                       </td>
@@ -1572,9 +1641,18 @@ export default function CategoriesSuppliersPage({
               leftIcon={<Copy className="h-4 w-4" />}
               onClick={() => {
                 if (!waReminder) return;
-                void navigator.clipboard.writeText(waReminder.text).then(() => {
-                  addToast({ title: 'Pesan disalin!', description: 'Siap ditempel ke WhatsApp.', tone: 'success' });
-                });
+                void navigator.clipboard
+                  .writeText(waReminder.text)
+                  .then(() => {
+                    addToast({ title: 'Pesan disalin!', description: 'Siap ditempel ke WhatsApp.', tone: 'success' });
+                  })
+                  .catch(() => {
+                    addToast({
+                      title: 'Gagal menyalin otomatis',
+                      description: 'Salin teks secara manual dari kotak di bawah.',
+                      tone: 'warning',
+                    });
+                  });
               }}
             >
               Salin Teks

@@ -45,7 +45,10 @@ mod tests {
     fn test_migrations_and_wal_pragmas_file_db() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Database::open_at_dir(dir.path()).expect("open file db");
-        assert_eq!(db.schema_version().expect("schema version"), 4);
+        assert_eq!(
+            db.schema_version().expect("schema version"),
+            db::LATEST_SCHEMA_VERSION
+        );
 
         let (journal_mode, fk, temp_store): (String, i64, i64) = db
             .with_conn(|conn| {
@@ -763,9 +766,12 @@ mod tests {
                 "Unexpected expiry plan: {exp_plan}"
             );
 
-            let hold_plan = plan("SELECT id FROM sales WHERE status = 'HOLD' ORDER BY created_at DESC");
+            let hold_plan =
+                plan("SELECT id FROM sales WHERE status = 'HOLD' ORDER BY created_at DESC");
             assert!(
-                hold_plan.contains("idx_sales_held"),
+                (hold_plan.contains("idx_sales_held")
+                    || hold_plan.contains("idx_sales_status_created"))
+                    && !hold_plan.contains("TEMP B-TREE"),
                 "Unexpected hold plan: {hold_plan}"
             );
 
@@ -1300,7 +1306,7 @@ mod tests {
 
         let diag = db::optimize_database(&db).expect("optimize db");
         assert_eq!(diag.integrity_status.to_lowercase(), "ok");
-        assert_eq!(diag.schema_version, 4);
+        assert_eq!(diag.schema_version, db::LATEST_SCHEMA_VERSION);
         assert_eq!(diag.journal_mode.to_lowercase(), "wal");
         assert!(diag.index_count >= 25);
         assert!(diag.size_after_bytes > 0);
@@ -1308,5 +1314,1011 @@ mod tests {
             .table_counts
             .iter()
             .any(|t| t.table == "products" && t.rows == 24));
+    }
+
+    #[test]
+    fn test_business_logic_edge_cases_and_integrity() {
+        let (db, owner) = setup_owner_db();
+
+        store::update_loyalty_settings(
+            &db,
+            &owner,
+            &LoyaltySettings {
+                enabled: true,
+                earn_per_rp: 10_000,
+                point_value_rp: 500,
+            },
+        )
+        .expect("loyalty");
+
+        let cust1 = store::create_customer(
+            &db,
+            &owner,
+            &UpsertCustomerRequest {
+                code: Some("EDGE-C1".to_string()),
+                name: "Pelanggan Uji 1".to_string(),
+                phone: "08111".to_string(),
+                address: String::new(),
+                notes: String::new(),
+                credit_limit: 500_000,
+                is_active: true,
+            },
+        )
+        .expect("c1");
+        let cust2 = store::create_customer(
+            &db,
+            &owner,
+            &UpsertCustomerRequest {
+                code: Some("EDGE-C2".to_string()),
+                name: "Pelanggan Uji 2".to_string(),
+                phone: "08222".to_string(),
+                address: String::new(),
+                notes: String::new(),
+                credit_limit: 500_000,
+                is_active: true,
+            },
+        )
+        .expect("c2");
+
+        let prod = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("EDGE-P1".to_string()),
+                barcode: Some("8997777000011".to_string()),
+                name: "Barang Uji Edge".to_string(),
+                category_id: None,
+                base_unit: "Pcs".to_string(),
+                buy_price_avg: 6_000,
+                buy_price_last: Some(6_000),
+                sell_price: 10_000,
+                stock_qty: 100.0,
+                min_stock: 5.0,
+                rack_location: "A1".to_string(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: false,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: None,
+            },
+        )
+        .expect("prod");
+
+        let bundle = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("EDGE-BND".to_string()),
+                barcode: None,
+                name: "Paket Edge".to_string(),
+                category_id: None,
+                base_unit: "Paket".to_string(),
+                buy_price_avg: 0,
+                buy_price_last: None,
+                sell_price: 19_000,
+                stock_qty: 0.0,
+                min_stock: 0.0,
+                rack_location: String::new(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: true,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: Some(vec![UpsertBundleComponentInput {
+                    component_product_id: prod.product.id.clone(),
+                    qty: 2.0,
+                }]),
+            },
+        )
+        .expect("bundle");
+
+        // 1. Bundle cannot be directly purchased, manually adjusted, or opnamed
+        assert!(inventory::adjust_stock(
+            &db,
+            &owner,
+            &ManualStockAdjustRequest {
+                product_id: bundle.product.id.clone(),
+                qty_delta: 5.0,
+                notes: "Tes".to_string(),
+                unit_cost: None,
+            }
+        )
+        .is_err());
+        assert!(inventory::create_purchase(
+            &db,
+            &owner,
+            &CreatePurchaseRequest {
+                supplier_id: None,
+                invoice_ref: String::new(),
+                hpp_method: None,
+                payment_method: "CASH".to_string(),
+                discount_amount: 0,
+                tax_amount: 0,
+                paid_amount: None,
+                due_date: None,
+                notes: String::new(),
+                items: vec![PurchaseItemInput {
+                    product_id: bundle.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_cost: 12_000,
+                    expired_date: None,
+                }],
+            }
+        )
+        .is_err());
+        let opn = inventory::create_opname(
+            &db,
+            &owner,
+            &CreateOpnameRequest {
+                title: "Opname Edge".to_string(),
+                notes: String::new(),
+            },
+        )
+        .expect("opn");
+        assert!(inventory::upsert_opname_count(
+            &db,
+            &owner,
+            &opn.opname.id,
+            &UpsertOpnameCountRequest {
+                product_id: bundle.product.id.clone(),
+                counted_qty: 1.0,
+                notes: String::new(),
+            }
+        )
+        .is_err());
+
+        // 2. Non-cash / debt overpayment must be rejected
+        let overpay_err = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 2.0, // 20_000
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Debt,
+                    amount: 25_000,
+                    reference: String::new(),
+                }],
+                customer_id: Some(cust1.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        );
+        assert!(matches!(overpay_err, Err(AppError::Validation(_))));
+
+        // 3. Cash checkout with change (tendered 100k for 60k) -> dashboard payment_breakdown reports net 60k
+        let cash_sale = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 6.0, // 60_000 -> earns 6 points
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 100_000,
+                    reference: String::new(),
+                }],
+                customer_id: Some(cust1.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("cash sale");
+        assert_eq!(cash_sale.sale.change_amount, 40_000);
+        assert_eq!(cash_sale.sale.paid_total, 60_000);
+
+        let dash = reports::dashboard_summary(&db, &ReportFilter::default()).expect("dash");
+        let cash_row = dash
+            .payment_breakdown
+            .iter()
+            .find(|p| p.method == "CASH")
+            .expect("cash breakdown");
+        assert_eq!(cash_row.amount, 60_000);
+
+        // 4. Duplicate sale_item_id over-return rejected & DEBT_REDUCE on non-debt sale rejected
+        let dup_ret = sales::create_sale_return(
+            &db,
+            &owner,
+            &CreateSaleReturnRequest {
+                sale_id: cash_sale.sale.id.clone(),
+                items: vec![
+                    SaleReturnItemInput {
+                        sale_item_id: cash_sale.items[0].id.clone(),
+                        qty: 4.0,
+                        restock: true,
+                    },
+                    SaleReturnItemInput {
+                        sale_item_id: cash_sale.items[0].id.clone(),
+                        qty: 4.0,
+                        restock: true,
+                    },
+                ],
+                refund_method: "CASH".to_string(),
+                reason: "Duplikat item".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        );
+        assert!(matches!(dup_ret, Err(AppError::Validation(_))));
+
+        let bad_debt_ret = sales::create_sale_return(
+            &db,
+            &owner,
+            &CreateSaleReturnRequest {
+                sale_id: cash_sale.sale.id.clone(),
+                items: vec![SaleReturnItemInput {
+                    sale_item_id: cash_sale.items[0].id.clone(),
+                    qty: 1.0,
+                    restock: true,
+                }],
+                refund_method: "DEBT_REDUCE".to_string(),
+                reason: "Tidak ada kasbon".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        );
+        assert!(matches!(bad_debt_ret, Err(AppError::Validation(_))));
+
+        // 5. Loyalty over-redemption caps to useful points (doesn't burn excess points)
+        // Customer has 6 points (= Rp 3.000). Buy 1 item @ 10.000 with Rp 9.000 cart discount -> Rp 1.000 left -> only 2 points needed!
+        let pts_sale = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 1.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![],
+                customer_id: Some(cust1.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 9_000.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: Some(6),
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("pts capped");
+        assert_eq!(pts_sale.sale.points_redeemed, 2);
+        assert_eq!(pts_sale.sale.points_discount_amount, 1_000);
+        assert_eq!(pts_sale.sale.grand_total, 0);
+        assert_eq!(store::get_customer(&db, &cust1.id).unwrap().points, 4);
+
+        // 6. Debt payment ownership check & FIFO lump-sum allocation
+        let d1 = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 3.0, // 30_000
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Debt,
+                    amount: 30_000,
+                    reference: String::new(),
+                }],
+                customer_id: Some(cust1.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: Some("2027-01-05".to_string()),
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("d1");
+        let d2 = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 5.0, // 50_000
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Debt,
+                    amount: 50_000,
+                    reference: String::new(),
+                }],
+                customer_id: Some(cust1.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: Some("2027-01-10".to_string()),
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("d2");
+
+        // Wrong customer for sale_id rejected
+        assert!(inventory::create_debt_payment(
+            &db,
+            &owner,
+            &CreateDebtPaymentRequest {
+                party_type: "CUSTOMER".to_string(),
+                party_id: cust2.id.clone(),
+                sale_id: Some(d1.sale.id.clone()),
+                purchase_id: None,
+                method: "CASH".to_string(),
+                amount: 10_000,
+                notes: String::new(),
+            }
+        )
+        .is_err());
+
+        // Overpaying a single invoice rejected
+        assert!(inventory::create_debt_payment(
+            &db,
+            &owner,
+            &CreateDebtPaymentRequest {
+                party_type: "CUSTOMER".to_string(),
+                party_id: cust1.id.clone(),
+                sale_id: Some(d1.sale.id.clone()),
+                purchase_id: None,
+                method: "CASH".to_string(),
+                amount: 35_000,
+                notes: String::new(),
+            }
+        )
+        .is_err());
+
+        // Lump-sum payment of 45_000 settles d1 (30_000 -> 0) and reduces d2 (50_000 -> 35_000)
+        inventory::create_debt_payment(
+            &db,
+            &owner,
+            &CreateDebtPaymentRequest {
+                party_type: "CUSTOMER".to_string(),
+                party_id: cust1.id.clone(),
+                sale_id: None,
+                purchase_id: None,
+                method: "TRANSFER".to_string(),
+                amount: 45_000,
+                notes: "Bayar gabungan".to_string(),
+            },
+        )
+        .expect("lump sum");
+        assert_eq!(
+            store::get_customer(&db, &cust1.id).unwrap().total_debt,
+            35_000
+        );
+        assert_eq!(
+            sales::get_sale_detail(&db, &d1.sale.id)
+                .unwrap()
+                .sale
+                .debt_amount,
+            0
+        );
+        assert_eq!(
+            sales::get_sale_detail(&db, &d2.sale.id)
+                .unwrap()
+                .sale
+                .debt_amount,
+            35_000
+        );
+
+        // 7. Pairing code RFC3339 timezone/fractional-second expiry comparison
+        let future_offset = (chrono::Utc::now() + chrono::Duration::minutes(5))
+            .format("%Y-%m-%dT%H:%M:%S.500+00:00")
+            .to_string();
+        auth::create_pairing_code_record(
+            &db,
+            "hmac-tz-valid",
+            UserRole::Cashier,
+            &["mobile_pos".to_string()],
+            &owner.user_id,
+            &future_offset,
+        )
+        .expect("create tz pairing");
+        let dev = auth::consume_pairing_code_and_register_device(
+            &db,
+            "hmac-tz-valid",
+            "HP TZ",
+            "tok-tz-1",
+            "192.168.1.99",
+            "Safari",
+        )
+        .expect("consume tz pairing");
+        assert_eq!(dev.device_name, "HP TZ");
+
+        let past_ts = (chrono::Utc::now() - chrono::Duration::seconds(10))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        auth::create_pairing_code_record(
+            &db,
+            "hmac-expired",
+            UserRole::Cashier,
+            &["mobile_pos".to_string()],
+            &owner.user_id,
+            &past_ts,
+        )
+        .expect("create expired");
+        assert!(auth::consume_pairing_code_and_register_device(
+            &db,
+            "hmac-expired",
+            "HP Exp",
+            "tok-exp-1",
+            "192.168.1.100",
+            "Safari",
+        )
+        .is_err());
+
+        // 8. Partial return followed by VOID must NOT subtract returned_hpp from other valid sales
+        let to_void = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: prod.product.id.clone(),
+                    unit_name: None,
+                    qty: 5.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 50_000,
+                    reference: String::new(),
+                }],
+                customer_id: None,
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                redeem_points: None,
+                due_date: None,
+                hold_sale_id: None,
+                notes: String::new(),
+            },
+        )
+        .expect("to_void");
+        let pl_before =
+            reports::profit_loss_report(&db, &ReportFilter::default()).expect("pl before");
+        sales::create_sale_return(
+            &db,
+            &owner,
+            &CreateSaleReturnRequest {
+                sale_id: to_void.sale.id.clone(),
+                items: vec![SaleReturnItemInput {
+                    sale_item_id: to_void.items[0].id.clone(),
+                    qty: 2.0,
+                    restock: true,
+                }],
+                refund_method: "CASH".to_string(),
+                reason: "Sebagian rusak".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        )
+        .expect("partial ret");
+        sales::void_sale(
+            &db,
+            &owner,
+            &to_void.sale.id,
+            &VoidSaleRequest {
+                reason: "Batal total".to_string(),
+                supervisor_pin: "123456".to_string(),
+            },
+        )
+        .expect("void after ret");
+        let pl_after =
+            reports::profit_loss_report(&db, &ReportFilter::default()).expect("pl after");
+        // HPP of to_void was 5 * 6000 = 30_000; after voiding it completely, HPP must decrease by exactly 30_000 (not 30_000 + 12_000!)
+        assert_eq!(pl_before.hpp_total - pl_after.hpp_total, 30_000);
+    }
+
+    #[test]
+    fn test_scale_performance_and_explain_query_plans_2500_products_1200_sales() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        static TRACE_QUERY_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn count_sql(_: &str) {
+            TRACE_QUERY_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let (db, owner) = setup_owner_db();
+        let now = db::now_iso();
+
+        // Bulk-seed 10 categories, 5 suppliers, 50 customers, 2,500 products (+ units & tiers),
+        // 1,200 completed sales (+ 3,600 sale_items + payments), 40 held sales, 100 purchases.
+        db.with_tx(|tx| {
+            let mut cat_ids = Vec::new();
+            for c in 0..10 {
+                let cid = format!("cat-{c:02}");
+                tx.execute(
+                    "INSERT INTO categories (id, name, sort_order, is_active, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?4)",
+                    params![cid, format!("Kategori {c}"), c, now],
+                )?;
+                cat_ids.push(cid);
+            }
+
+            let mut sup_ids = Vec::new();
+            for s in 0..5 {
+                let sid = format!("sup-{s:02}");
+                tx.execute(
+                    "INSERT INTO suppliers (id, code, name, phone, is_active, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, '0812000', 1, ?4, ?4)",
+                    params![sid, format!("SUP-{s:03}"), format!("Suplier Utama {s}"), now],
+                )?;
+                sup_ids.push(sid);
+            }
+
+            let mut cust_ids = Vec::new();
+            for c in 0..50 {
+                let cid = format!("cust-{c:03}");
+                tx.execute(
+                    "INSERT INTO customers (id, code, name, credit_limit, total_debt, is_active, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 5000000, 0, 1, ?4, ?4)",
+                    params![cid, format!("PLG-{c:03}"), format!("Pelanggan {c}"), now],
+                )?;
+                cust_ids.push(cid);
+            }
+
+            for i in 0..2500 {
+                let pid = format!("p-{i:05}");
+                let sku = format!("SKU-{i:05}");
+                let bc = format!("8991234{:06}", i);
+                let cat = &cat_ids[i % cat_ids.len()];
+                let stock = if i < 200 { 2.0 } else { 80.0 };
+                let min_stock = 10.0;
+                let created = format!("2026-12-{:02}T{:02}:{:02}:{:02}Z", (i % 28) + 1, (i % 24), (i % 60), (i % 60));
+                tx.execute(
+                    "INSERT INTO products (
+                        id, sku, barcode, name, category_id, base_unit,
+                        buy_price_avg, buy_price_last, sell_price, stock_qty, min_stock,
+                        rack_location, description, is_bundle, is_active, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, 'Pcs', 8000, 8000, ?6, ?7, ?8, 'A1', 'Produk uji skala besar', 0, 1, ?9, ?9)",
+                    params![
+                        pid,
+                        sku,
+                        bc,
+                        format!("Beras Sembako Produk {i}"),
+                        cat,
+                        10_000 + (i as i64 % 50) * 500,
+                        stock,
+                        min_stock,
+                        created,
+                    ],
+                )?;
+                if i % 3 == 0 {
+                    tx.execute(
+                        "INSERT INTO product_units (id, product_id, unit_name, conversion_factor, barcode, sell_price, is_default)
+                         VALUES (?1, ?2, 'Dus', 12.0, ?3, 115000, 0)",
+                        params![format!("u-{i:05}"), pid, format!("8999999{:06}", i)],
+                    )?;
+                }
+                if i % 5 == 0 {
+                    tx.execute(
+                        "INSERT INTO price_tiers (id, product_id, unit_name, min_qty, price, label)
+                         VALUES (?1, ?2, NULL, 10.0, 9500, 'Grosir')",
+                        params![format!("t-{i:05}"), pid],
+                    )?;
+                }
+            }
+
+            // 100 purchases linking low-stock items to suppliers
+            for p in 0..100 {
+                let poid = format!("po-{p:04}");
+                let sup = &sup_ids[p % sup_ids.len()];
+                let created = format!("2026-12-{:02}T09:00:00Z", (p % 28) + 1);
+                tx.execute(
+                    "INSERT INTO purchases (
+                        id, purchase_no, supplier_id, supplier_name, user_id, user_name,
+                        status, hpp_method, payment_method, subtotal, grand_total, paid_amount, debt_amount, created_at
+                    ) VALUES (?1, ?2, ?3, 'Suplier', ?4, ?5, 'RECEIVED', 'AVERAGE', 'CASH', 100000, 100000, 100000, 0, ?6)",
+                    params![poid, format!("PO-PERF-{p:04}"), sup, owner.user_id, owner.full_name, created],
+                )?;
+                for j in 0..2 {
+                    let prod_idx = (p * 2 + j) % 200;
+                    tx.execute(
+                        "INSERT INTO purchase_items (
+                            id, purchase_id, product_id, product_name, unit_name, conversion_factor,
+                            qty, base_qty, unit_cost, base_unit_cost, line_total
+                        ) VALUES (?1, ?2, ?3, 'Item', 'Pcs', 1.0, 10.0, 10.0, 8000, 8000, 80000)",
+                        params![format!("pi-{p:04}-{j}"), poid, format!("p-{prod_idx:05}")],
+                    )?;
+                }
+            }
+
+            // 1,200 completed sales with 3 items each
+            for s in 0..1200 {
+                let sid = format!("sale-{s:05}");
+                let inv = format!("INV-PERF-{s:05}");
+                let created = format!(
+                    "2026-12-{:02}T{:02}:{:02}:00Z",
+                    (s % 28) + 1,
+                    8 + (s % 12),
+                    s % 60
+                );
+                let cust = if s % 5 == 0 {
+                    Some(cust_ids[s % cust_ids.len()].as_str())
+                } else {
+                    None
+                };
+                let debt = if cust.is_some() && s % 10 == 0 { 30_000 } else { 0 };
+                let paid = 30_000 - debt;
+                tx.execute(
+                    "INSERT INTO sales (
+                        id, invoice_no, user_id, user_name, customer_id, customer_name,
+                        status, subtotal, grand_total, hpp_total, paid_total, debt_amount,
+                        change_amount, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, 'Pelanggan', 'COMPLETED', 30000, 30000, 24000, ?6, ?7, 0, ?8, ?8)",
+                    params![sid, inv, owner.user_id, owner.full_name, cust, paid, debt, created],
+                )?;
+                for j in 0..3 {
+                    let pidx = (s * 3 + j) % 1000;
+                    tx.execute(
+                        "INSERT INTO sale_items (
+                            id, sale_id, product_id, product_sku, product_name, unit_name,
+                            conversion_factor, qty, base_qty, unit_price, unit_cost_snapshot,
+                            discount_amount, line_total
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, 'Pcs', 1.0, 1.0, 1.0, 10000, 8000, 0, 10000)",
+                        params![
+                            format!("si-{s:05}-{j}"),
+                            sid,
+                            format!("p-{pidx:05}"),
+                            format!("SKU-{pidx:05}"),
+                            format!("Beras Sembako Produk {pidx}"),
+                        ],
+                    )?;
+                }
+                let method = if debt > 0 { "DEBT" } else if s % 2 == 0 { "CASH" } else { "QRIS" };
+                tx.execute(
+                    "INSERT INTO sale_payments (id, sale_id, method, amount, reference, created_at)
+                     VALUES (?1, ?2, ?3, 30000, '', ?4)",
+                    params![format!("sp-{s:05}"), sid, method, created],
+                )?;
+            }
+
+            // 40 held sales with 3 items each
+            for h in 0..40 {
+                let hid = format!("hold-{h:04}");
+                tx.execute(
+                    "INSERT INTO sales (
+                        id, invoice_no, user_id, user_name, customer_name, status,
+                        subtotal, grand_total, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, 'Pelanggan Umum', 'HOLD', 30000, 30000, ?5, ?5)",
+                    params![hid, format!("HOLD-PERF-{h:04}"), owner.user_id, owner.full_name, now],
+                )?;
+                for j in 0..3 {
+                    let pidx = (h * 3 + j) % 500;
+                    tx.execute(
+                        "INSERT INTO sale_items (
+                            id, sale_id, product_id, product_sku, product_name, unit_name,
+                            conversion_factor, qty, base_qty, unit_price, unit_cost_snapshot,
+                            discount_amount, line_total
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, 'Pcs', 1.0, 1.0, 1.0, 10000, 8000, 0, 10000)",
+                        params![
+                            format!("hsi-{h:04}-{j}"),
+                            hid,
+                            format!("p-{pidx:05}"),
+                            format!("SKU-{pidx:05}"),
+                            format!("Beras Sembako Produk {pidx}"),
+                        ],
+                    )?;
+                }
+            }
+
+            // Seed stock movements, paired device & pairing code for EXPLAIN plans
+            for m in 0..200 {
+                tx.execute(
+                    "INSERT INTO stock_movements (product_id, movement_type, qty_before, qty_delta, qty_after, unit_cost, created_at)
+                     VALUES (?1, 'SALE', 80, -1, 79, 8000, ?2)",
+                    params![format!("p-{:05}", m % 20), format!("2026-12-{:02}T10:00:00Z", (m % 28) + 1)],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO paired_devices (id, device_name, token_hash, role, permissions_json, approved)
+                 VALUES ('dev-1', 'HP 1', 'hash-active-1', 'CASHIER', '[\"mobile_pos\"]', 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO pairing_codes (id, code_hmac, role, permissions_json, expires_at)
+                 VALUES ('pc-1', 'hmac-active-1', 'CASHIER', '[\"mobile_pos\"]', '2099-01-01T00:00:00Z')",
+                [],
+            )?;
+
+            tx.execute_batch("ANALYZE;")?;
+            Ok(())
+        })
+        .expect("bulk seed");
+
+        // 1. Verify EXPLAIN QUERY PLAN for every hot index (zero full scans / zero temp B-tree where indexed)
+        db.with_conn(|conn| {
+            let plan = |sql: &str| -> String {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .expect("prepare eqp");
+                stmt.query_map([], |r| r.get::<_, String>(3))
+                    .expect("map eqp")
+                    .map(|r| r.unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+
+            let p_newest = plan(
+                "SELECT p.*, c.name FROM products p LEFT JOIN categories c ON c.id = p.category_id
+                 WHERE p.is_active = 1 ORDER BY p.created_at DESC, p.id DESC LIMIT 50",
+            );
+            assert!(
+                p_newest.contains("idx_products_active_created") && !p_newest.contains("TEMP B-TREE"),
+                "Unexpected newest products plan: {p_newest}"
+            );
+
+            let p_cat = plan(
+                "SELECT p.*, c.name FROM products p LEFT JOIN categories c ON c.id = p.category_id
+                 WHERE p.is_active = 1 AND p.category_id = 'cat-01' ORDER BY p.created_at DESC, p.id DESC LIMIT 50",
+            );
+            assert!(
+                p_cat.contains("idx_products_category_active_created") && !p_cat.contains("TEMP B-TREE"),
+                "Unexpected category products plan: {p_cat}"
+            );
+
+            let p_low = plan(
+                "SELECT id FROM products INDEXED BY idx_products_low_stock_nonbundle
+                 WHERE is_active = 1 AND is_bundle = 0 AND stock_qty <= min_stock",
+            );
+            assert!(
+                p_low.contains("idx_products_low_stock_nonbundle"),
+                "Unexpected low stock nonbundle plan: {p_low}"
+            );
+
+            let p_unit_bc = plan(
+                "SELECT pu.product_id, pu.id FROM product_units pu
+                 JOIN products p ON p.id = pu.product_id
+                 WHERE p.is_active = 1 AND pu.barcode IS NOT NULL AND pu.barcode != '' AND pu.barcode = '8999999000003'",
+            );
+            assert!(
+                p_unit_bc.contains("idx_product_units_barcode"),
+                "Unexpected product_units barcode plan: {p_unit_bc}"
+            );
+
+            let p_sku_up = plan("SELECT id FROM products WHERE UPPER(sku) = UPPER('SKU-00010')");
+            assert!(
+                p_sku_up.contains("idx_products_sku_upper"),
+                "Unexpected SKU upper plan: {p_sku_up}"
+            );
+
+            let s_range = plan(
+                "SELECT COUNT(*) FROM sales
+                 WHERE status IN ('COMPLETED', 'PARTIAL_RETURN', 'RETURNED')
+                   AND created_at >= '2026-12-01' AND created_at < '2027-01-01'",
+            );
+            assert!(
+                s_range.contains("idx_sales_status_created"),
+                "Unexpected sales status+date range plan: {s_range}"
+            );
+
+            let s_debt = plan(
+                "SELECT id, debt_amount FROM sales
+                 WHERE customer_id = 'cust-000' AND status IN ('COMPLETED', 'PARTIAL_RETURN') AND debt_amount > 0",
+            );
+            assert!(
+                s_debt.contains("idx_sales_customer_debt"),
+                "Unexpected sales customer debt plan: {s_debt}"
+            );
+
+            let sri_plan = plan("SELECT * FROM sale_return_items WHERE return_id = 'ret-1'");
+            assert!(
+                sri_plan.contains("idx_sale_return_items_return"),
+                "Unexpected sale_return_items plan: {sri_plan}"
+            );
+
+            let sm_plan = plan(
+                "SELECT id FROM stock_movements WHERE product_id = 'p-00001' ORDER BY created_at DESC, id DESC LIMIT 50",
+            );
+            assert!(
+                sm_plan.contains("idx_stock_movements_product_created_id") && !sm_plan.contains("TEMP B-TREE"),
+                "Unexpected stock_movements plan: {sm_plan}"
+            );
+
+            let dev_plan = plan(
+                "SELECT * FROM paired_devices WHERE token_hash = 'hash-active-1' AND approved = 1 AND revoked_at IS NULL",
+            );
+            assert!(
+                dev_plan.contains("idx_paired_devices_token_active") || dev_plan.contains("sqlite_autoindex_paired_devices"),
+                "Unexpected paired_devices plan: {dev_plan}"
+            );
+
+            let pc_plan = plan(
+                "SELECT id FROM pairing_codes WHERE code_hmac = 'hmac-active-1' AND used_at IS NULL",
+            );
+            assert!(
+                pc_plan.contains("idx_pairing_codes_hmac_unused") || pc_plan.contains("sqlite_autoindex_pairing_codes"),
+                "Unexpected pairing_codes plan: {pc_plan}"
+            );
+
+            let audit_plan = plan(
+                "SELECT id FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 50",
+            );
+            assert!(
+                audit_plan.contains("idx_audit_logs_created_id") && !audit_plan.contains("TEMP B-TREE"),
+                "Unexpected audit_logs plan: {audit_plan}"
+            );
+
+            Ok(())
+        })
+        .expect("eqp assertions");
+
+        // 2. Verify N+1 elimination via SQL statement trace counts!
+        db.with_conn_mut(|conn| {
+            conn.trace(Some(count_sql));
+            Ok(())
+        })
+        .expect("install trace");
+
+        // list_products(page_size=100) must execute O(1) queries (COUNT + page + batch units + batch tiers <= 5), NOT 301!
+        TRACE_QUERY_COUNT.store(0, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let prod_page = products::list_products(
+            &db,
+            &ProductFilter {
+                page: Some(1),
+                page_size: Some(100),
+                ..Default::default()
+            },
+        )
+        .expect("list 100 products");
+        let list_ms = t0.elapsed().as_millis();
+        let list_queries = TRACE_QUERY_COUNT.load(Ordering::Relaxed);
+        assert_eq!(prod_page.total, 2500);
+        assert_eq!(prod_page.items.len(), 100);
+        assert!(
+            prod_page.items.iter().any(|d| !d.units.is_empty()),
+            "batched units should be hydrated"
+        );
+        assert!(
+            prod_page.items.iter().any(|d| !d.price_tiers.is_empty()),
+            "batched tiers should be hydrated"
+        );
+        assert!(
+            list_queries <= 6,
+            "list_products(100) regressed to N+1: executed {list_queries} SQL statements!"
+        );
+        assert!(list_ms < 500, "list_products(100) too slow: {list_ms}ms");
+
+        // list_held_sales(40 held sales) must execute <= 3 SQL statements (sales + batch items + batch payments), NOT 121!
+        TRACE_QUERY_COUNT.store(0, Ordering::Relaxed);
+        let t1 = Instant::now();
+        let held = sales::list_held_sales(&db).expect("list held");
+        let held_ms = t1.elapsed().as_millis();
+        let held_queries = TRACE_QUERY_COUNT.load(Ordering::Relaxed);
+        assert_eq!(held.len(), 40);
+        assert!(held.iter().all(|h| h.items.len() == 3));
+        assert!(
+            held_queries <= 3,
+            "list_held_sales(40) regressed to N+1: executed {held_queries} SQL statements!"
+        );
+        assert!(held_ms < 300, "list_held_sales(40) too slow: {held_ms}ms");
+
+        // reorder_suggestions(200 low-stock items) must execute 1 SQL statement, NOT 201!
+        TRACE_QUERY_COUNT.store(0, Ordering::Relaxed);
+        let t2 = Instant::now();
+        let reorder = reports::reorder_suggestions(&db).expect("reorder");
+        let reorder_ms = t2.elapsed().as_millis();
+        let reorder_queries = TRACE_QUERY_COUNT.load(Ordering::Relaxed);
+        let total_reorder_items: usize = reorder.iter().map(|g| g.total_items).sum();
+        assert_eq!(total_reorder_items, 200);
+        assert!(
+            reorder_queries <= 2,
+            "reorder_suggestions(200) regressed to N+1: executed {reorder_queries} SQL statements!"
+        );
+        assert!(
+            reorder_ms < 400,
+            "reorder_suggestions(200) too slow: {reorder_ms}ms"
+        );
+
+        // Remove trace hook before timing dashboard, FTS5 search, barcode lookup, P&L
+        db.with_conn_mut(|conn| {
+            conn.trace(None);
+            Ok(())
+        })
+        .expect("clear trace");
+
+        let t3 = Instant::now();
+        let fts = products::list_products(
+            &db,
+            &ProductFilter {
+                search: Some("Beras 123".to_string()),
+                page_size: Some(50),
+                ..Default::default()
+            },
+        )
+        .expect("fts 2500");
+        let fts_ms = t3.elapsed().as_millis();
+        assert!(fts.total >= 1);
+        assert!(fts_ms < 300, "FTS5 search too slow: {fts_ms}ms");
+
+        let t4 = Instant::now();
+        let bc = products::lookup_by_barcode(&db, "8999999000999").expect("unit bc 2500");
+        let bc_ms = t4.elapsed().as_millis();
+        assert_eq!(bc.product.product.sku, "SKU-00999");
+        assert!(bc_ms < 100, "Unit barcode lookup too slow: {bc_ms}ms");
+
+        let t5 = Instant::now();
+        let dash = reports::dashboard_summary(
+            &db,
+            &ReportFilter {
+                date_from: Some("2026-12-01".to_string()),
+                date_to: Some("2026-12-31".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("dashboard 1200 sales");
+        let dash_ms = t5.elapsed().as_millis();
+        assert_eq!(dash.active_products, 2500);
+        assert_eq!(dash.transactions_count, 1200);
+        assert_eq!(dash.low_stock_count, 200);
+        assert_eq!(dash.held_orders_count, 40);
+        assert!(dash_ms < 800, "dashboard_summary too slow: {dash_ms}ms");
+
+        let t6 = Instant::now();
+        let pl = reports::profit_loss_report(
+            &db,
+            &ReportFilter {
+                date_from: Some("2026-12-01".to_string()),
+                date_to: Some("2026-12-31".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("pl 1200 sales");
+        let pl_ms = t6.elapsed().as_millis();
+        assert_eq!(pl.transactions_count, 1200);
+        assert!(pl_ms < 500, "profit_loss_report too slow: {pl_ms}ms");
+        eprintln!(
+            "[scale-perf 2500p/1200s] list_products(100)={list_ms}ms ({list_queries} SQL), list_held(40)={held_ms}ms ({held_queries} SQL), reorder(200)={reorder_ms}ms ({reorder_queries} SQL), fts={fts_ms}ms, barcode={bc_ms}ms, dashboard={dash_ms}ms, pl={pl_ms}ms"
+        );
     }
 }

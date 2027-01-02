@@ -201,18 +201,18 @@ pub fn list_categories(db: &Database, include_inactive: bool) -> AppResult<Vec<C
     db.with_conn(|conn| {
         let sql = if include_inactive {
             "SELECT c.id, c.name, c.description, c.sort_order, c.is_active,
-                    COUNT(CASE WHEN p.is_active = 1 THEN 1 END) AS product_count,
+                    COUNT(p.id) AS product_count,
                     c.created_at, c.updated_at
              FROM categories c
-             LEFT JOIN products p ON p.category_id = c.id
+             LEFT JOIN products p ON p.category_id = c.id AND p.is_active = 1
              GROUP BY c.id
              ORDER BY c.sort_order ASC, c.created_at DESC, c.name ASC"
         } else {
             "SELECT c.id, c.name, c.description, c.sort_order, c.is_active,
-                    COUNT(CASE WHEN p.is_active = 1 THEN 1 END) AS product_count,
+                    COUNT(p.id) AS product_count,
                     c.created_at, c.updated_at
              FROM categories c
-             LEFT JOIN products p ON p.category_id = c.id
+             LEFT JOIN products p ON p.category_id = c.id AND p.is_active = 1
              WHERE c.is_active = 1
              GROUP BY c.id
              ORDER BY c.sort_order ASC, c.created_at DESC, c.name ASC"
@@ -422,9 +422,7 @@ pub fn list_suppliers(
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let sql = format!(
-            "SELECT * FROM suppliers {where_sql} ORDER BY created_at DESC, rowid DESC, name ASC"
-        );
+        let sql = format!("SELECT * FROM suppliers {where_sql} ORDER BY created_at DESC, id DESC");
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(refs.as_slice(), map_supplier)?;
@@ -602,9 +600,7 @@ pub fn list_customers(
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let sql = format!(
-            "SELECT * FROM customers {where_sql} ORDER BY created_at DESC, rowid DESC, name ASC"
-        );
+        let sql = format!("SELECT * FROM customers {where_sql} ORDER BY created_at DESC, id DESC");
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(refs.as_slice(), map_customer)?;

@@ -58,16 +58,22 @@
 
   --success-light: #15803d;
   --success-dark: #4ade80;
+  --success-ink-light: #ffffff;
+  --success-ink-dark: #052e16;
   --success-soft-light: #e8f8ee;
   --success-soft-dark: #112d1d;
 
   --warning-light: #b45309;
   --warning-dark: #fbbf24;
+  --warning-ink-light: #ffffff;
+  --warning-ink-dark: #2e1603;
   --warning-soft-light: #fef5e7;
   --warning-soft-dark: #31230c;
 
   --danger-light: #be123c;
   --danger-dark: #fb7185;
+  --danger-ink-light: #ffffff;
+  --danger-ink-dark: #3b0712;
   --danger-soft-light: #fdecef;
   --danger-soft-dark: #35151e;
 
@@ -96,10 +102,13 @@
   --brand-soft: var(--brand-soft-light);
   --brand-ink: var(--brand-ink-light);
   --success: var(--success-light);
+  --success-ink: var(--success-ink-light);
   --success-soft: var(--success-soft-light);
   --warning: var(--warning-light);
+  --warning-ink: var(--warning-ink-light);
   --warning-soft: var(--warning-soft-light);
   --danger: var(--danger-light);
+  --danger-ink: var(--danger-ink-light);
   --danger-soft: var(--danger-soft-light);
   --info: var(--info-light);
   --info-soft: var(--info-soft-light);
@@ -274,10 +283,13 @@
   --brand-soft: var(--brand-soft-dark);
   --brand-ink: var(--brand-ink-dark);
   --success: var(--success-dark);
+  --success-ink: var(--success-ink-dark);
   --success-soft: var(--success-soft-dark);
   --warning: var(--warning-dark);
+  --warning-ink: var(--warning-ink-dark);
   --warning-soft: var(--warning-soft-dark);
   --danger: var(--danger-dark);
+  --danger-ink: var(--danger-ink-dark);
   --danger-soft: var(--danger-soft-dark);
   --info: var(--info-dark);
   --info-soft: var(--info-soft-dark);
@@ -301,10 +313,13 @@
     --brand-soft: var(--brand-soft-dark);
     --brand-ink: var(--brand-ink-dark);
     --success: var(--success-dark);
+    --success-ink: var(--success-ink-dark);
     --success-soft: var(--success-soft-dark);
     --warning: var(--warning-dark);
+    --warning-ink: var(--warning-ink-dark);
     --warning-soft: var(--warning-soft-dark);
     --danger: var(--danger-dark);
+    --danger-ink: var(--danger-ink-dark);
     --danger-soft: var(--danger-soft-dark);
     --info: var(--info-dark);
     --info-soft: var(--info-soft-dark);
@@ -329,10 +344,13 @@
     --brand-soft: light-dark(var(--brand-soft-light), var(--brand-soft-dark));
     --brand-ink: light-dark(var(--brand-ink-light), var(--brand-ink-dark));
     --success: light-dark(var(--success-light), var(--success-dark));
+    --success-ink: light-dark(var(--success-ink-light), var(--success-ink-dark));
     --success-soft: light-dark(var(--success-soft-light), var(--success-soft-dark));
     --warning: light-dark(var(--warning-light), var(--warning-dark));
+    --warning-ink: light-dark(var(--warning-ink-light), var(--warning-ink-dark));
     --warning-soft: light-dark(var(--warning-soft-light), var(--warning-soft-dark));
     --danger: light-dark(var(--danger-light), var(--danger-dark));
+    --danger-ink: light-dark(var(--danger-ink-light), var(--danger-ink-dark));
     --danger-soft: light-dark(var(--danger-soft-light), var(--danger-soft-dark));
     --info: light-dark(var(--info-light), var(--info-dark));
     --info-soft: light-dark(var(--info-soft-light), var(--info-soft-dark));
@@ -370,6 +388,7 @@ body {
   margin: 0;
   background-color: var(--bg);
   color: var(--ink);
+  overflow-x: clip;
 }
 
 /* Always crisp keyboard focus indicator */

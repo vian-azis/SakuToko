@@ -124,7 +124,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
   const urgentCount =
     (data?.held_orders_count ? 1 : 0) +
     (data?.low_stock_count ? 1 : 0) +
-    ((data?.due_debts?.length ?? 0) > 0 ? 1 : 0) +
+    ((data?.due_debts?.length ?? 0) > 0 || (data?.customer_debt_total ?? 0) > 0 ? 1 : 0) +
     (data?.expiring_count ? 1 : 0);
 
   return (
@@ -169,7 +169,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
             onClick={() => onNavigate('pos')}
             leftIcon={<ShoppingCart className="h-4 w-4" aria-hidden="true" />}
           >
-            Buka Kasir POS
+            Buka Kasir
           </Button>
         </div>
       </div>
@@ -193,7 +193,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
           },
           {
             label: 'Import Excel',
-            desc: 'Upload .xlsx / .csv',
+            desc: 'Unggah .xlsx / .csv',
             icon: FileSpreadsheet,
             route: 'excel' as NavRoute,
             show: canSeeProfit,
@@ -339,7 +339,7 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                     description="Mulai transaksi di Kasir POS agar grafik penjualan terisi otomatis."
                     action={
                       <Button size="sm" onClick={() => onNavigate('pos')}>
-                        Buka Kasir POS
+                        Buka Kasir
                       </Button>
                     }
                     className="py-8"
@@ -384,6 +384,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                             fontSize: 12,
                             color: 'var(--ink)',
                           }}
+                          labelStyle={{ color: 'var(--ink)', fontWeight: 700 }}
+                          itemStyle={{ color: 'var(--ink-muted)' }}
                         />
                         <Area
                           type="monotone"
@@ -682,6 +684,8 @@ export function DashboardPage({ onNavigate }: { onNavigate: (route: NavRoute) =>
                           fontSize: 12,
                           color: 'var(--ink)',
                         }}
+                        labelStyle={{ color: 'var(--ink)', fontWeight: 700 }}
+                        itemStyle={{ color: 'var(--ink-muted)' }}
                       />
                       <Bar dataKey="transactions" fill="var(--brand)" radius={[6, 6, 0, 0]} />
                     </BarChart>

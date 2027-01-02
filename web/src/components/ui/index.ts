@@ -4,6 +4,9 @@ export type { ButtonProps, ButtonSize, ButtonVariant } from './Button';
 export { Input, Select, Textarea } from './FormControls';
 export type { InputProps, SelectOption, SelectProps, TextareaProps } from './FormControls';
 
+export { RupiahInput, formatRupiahDigits } from './Input';
+export type { RupiahInputProps } from './Input';
+
 export { Badge, Card, CardHeader, StatCard } from './DataDisplay';
 export type { BadgeProps, BadgeTone, CardHeaderProps, CardProps, StatCardProps } from './DataDisplay';
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   Database,
@@ -59,6 +60,7 @@ import {
   EmptyState,
   Input,
   Pagination,
+  RupiahInput,
   Select,
   Skeleton,
   StatCard,
@@ -71,8 +73,8 @@ import {
 type SettingsTab = 'profile' | 'printer' | 'users' | 'audit' | 'backup';
 
 const RBAC_MATRIX = [
-  { feature: 'Transaksi Kasir POS & Hold Nota', owner: true, manager: true, cashier: true },
-  { feature: 'Diskon Nota & Void / Retur (PIN Supervisor)', owner: true, manager: true, cashier: false },
+  { feature: 'Transaksi Kasir & Parkir Nota', owner: true, manager: true, cashier: true },
+  { feature: 'Diskon Nota & Batal / Retur (PIN Manajer/Pemilik)', owner: true, manager: true, cashier: false },
   { feature: 'Lihat Harga Beli (HPP), Margin & Laba Bersih', owner: true, manager: true, cashier: false },
   { feature: 'Kelola Produk, Harga Grosir & Multi-Satuan', owner: true, manager: true, cashier: false },
   { feature: 'Pembelian Restock, Stock Opname & Mutasi Kas', owner: true, manager: true, cashier: false },
@@ -80,9 +82,34 @@ const RBAC_MATRIX = [
   { feature: 'Kelola Pengguna, Riwayat Aktivitas & Backup', owner: true, manager: false, cashier: false },
 ];
 
+const TABLE_LABELS: Record<string, string> = {
+  products: 'Produk',
+  sales: 'Transaksi Penjualan',
+  sale_items: 'Item Penjualan',
+  purchases: 'Pembelian / Restock',
+  customers: 'Pelanggan',
+  suppliers: 'Suplier',
+  categories: 'Kategori',
+  stock_movements: 'Kartu Stok',
+  stock_opnames: 'Stock Opname',
+  cash_entries: 'Buku Kas',
+  cashier_shifts: 'Shift Kasir',
+  users: 'Pengguna',
+  audit_logs: 'Riwayat Aktivitas',
+  paired_devices: 'HP Terhubung',
+};
+
+function friendlyTableName(raw: string): string {
+  return TABLE_LABELS[raw] ?? raw;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+  const queryClient = useQueryClient();
   const currentUser = useAppStore((s) => s.user);
-  const storeFromGlobal = useAppStore((s) => s.store);
   const setStoreGlobal = useAppStore((s) => s.setStore);
   const addToast = useAppStore((s) => s.addToast);
 
@@ -121,9 +148,18 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   const [auditTotal, setAuditTotal] = useState(0);
   const [auditPage, setAuditPage] = useState(1);
   const [auditSearch, setAuditSearch] = useState('');
+  const [debouncedAuditSearch, setDebouncedAuditSearch] = useState('');
   const [auditAction, setAuditAction] = useState('');
   const [auditLoading, setAuditLoading] = useState(false);
   const [selectedAudit, setSelectedAudit] = useState<AuditLog | null>(null);
+  const auditReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedAuditSearch(auditSearch.trim());
+    }, 250);
+    return () => clearTimeout(t);
+  }, [auditSearch]);
 
   // Backup State
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
@@ -163,7 +199,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       setStoreGlobal(data);
       if (loyaltyData) setLoyalty(loyaltyData);
     } catch (err) {
-      if (storeFromGlobal) setForm(storeFromGlobal);
+      const fallback = useAppStore.getState().store;
+      if (fallback) setForm(fallback);
       addToast({
         title: 'Gagal memuat profil toko',
         description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
@@ -172,12 +209,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     } finally {
       setProfileLoading(false);
     }
-  }, [addToast, setStoreGlobal, storeFromGlobal]);
+  }, [addToast, setStoreGlobal]);
 
   useEffect(() => {
     void loadStore();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadStore]);
 
   const loadUsers = useCallback(async () => {
     if (!isOwner) return;
@@ -193,22 +229,25 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
   const loadAudit = useCallback(async () => {
     if (isCashier) return;
+    const reqId = ++auditReqSeqRef.current;
     setAuditLoading(true);
     try {
       const res = await api.audit.list({
-        search: auditSearch || undefined,
+        search: debouncedAuditSearch || undefined,
         action: auditAction || undefined,
         page: auditPage,
         page_size: 20,
       });
+      if (auditReqSeqRef.current !== reqId) return;
       setAuditLogs(res.items);
       setAuditTotal(res.total);
     } catch (err) {
+      if (auditReqSeqRef.current !== reqId) return;
       addToast({ title: 'Gagal memuat riwayat aktivitas', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
     } finally {
-      setAuditLoading(false);
+      if (auditReqSeqRef.current === reqId) setAuditLoading(false);
     }
-  }, [isCashier, auditSearch, auditAction, auditPage, addToast]);
+  }, [isCashier, debouncedAuditSearch, auditAction, auditPage, addToast]);
 
   const loadBackups = useCallback(async () => {
     if (!isOwner) return;
@@ -240,6 +279,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         point_value_rp: pointVal,
       });
       setLoyalty(updated);
+      void queryClient.invalidateQueries({ queryKey: ['loyalty-settings'] });
       addToast({ title: 'Pengaturan Poin Member disimpan', tone: 'success' });
     } catch (err) {
       addToast({
@@ -267,7 +307,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       } else {
         addToast({
           title: 'Halaman tes thermal terkirim!',
-          description: res.message || `Printer: ${res.printer_name || 'Default'} (${res.bytes_len ?? 0} byte).`,
+          description: res.message || `Printer: ${res.printer_name || 'Utama'} (${res.bytes_len ?? 0} byte).`,
           tone: 'success',
         });
       }
@@ -296,7 +336,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       } else {
         addToast({
           title: 'Sinyal buka laci kas terkirim!',
-          description: res.message || `Printer: ${res.printer_name || 'Default'}.`,
+          description: res.message || `Printer: ${res.printer_name || 'Utama'}.`,
           tone: 'success',
         });
       }
@@ -341,17 +381,21 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   }, [tab, loadUsers, loadAudit, loadBackups]);
 
   const handleSaveStore = async (subsetLabel = 'Pengaturan toko') => {
+    if (!form.name?.trim()) {
+      addToast({ title: 'Nama toko wajib diisi', tone: 'warning' });
+      return;
+    }
     setSavingStore(true);
     try {
       const updated = await api.store.update({
-        name: form.name,
+        name: form.name.trim(),
         tagline: form.tagline,
         address: form.address,
         phone: form.phone,
         npwp: form.npwp,
         logo_path: form.logo_path,
         tax_enabled: form.tax_enabled,
-        tax_percent: Number(form.tax_percent ?? 0),
+        tax_percent: Math.min(100, Math.max(0, Number(form.tax_percent ?? 0) || 0)),
         receipt_header: form.receipt_header,
         receipt_footer: form.receipt_footer,
         receipt_paper_width: form.receipt_paper_width,
@@ -364,7 +408,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         printer_name: form.printer_name,
         open_cash_drawer: form.open_cash_drawer,
         auto_backup_enabled: form.auto_backup_enabled,
-        auto_backup_keep: Number(form.auto_backup_keep ?? 14),
+        auto_backup_keep: Math.min(90, Math.max(3, Number(form.auto_backup_keep ?? 14) || 14)),
         hpp_method: (form.hpp_method as HppMethod) || 'AVERAGE',
         invoice_prefix: form.invoice_prefix,
         purchase_prefix: form.purchase_prefix,
@@ -373,6 +417,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       });
       setForm(updated);
       setStoreGlobal(updated);
+      void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
       addToast({ title: `${subsetLabel} disimpan`, tone: 'success' });
     } catch (err) {
       addToast({
@@ -411,16 +456,16 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
   const handleTestPrint = () => {
     const width = form.receipt_paper_width === '58mm' ? '58mm' : '80mm';
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Test Struk</title>
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Tes Struk</title>
       <style>
         body { font-family: ui-monospace, monospace; font-size: ${width === '58mm' ? '10px' : '11.5px'}; width: ${width === '58mm' ? '54mm' : '74mm'}; margin: 0 auto; color: #000; }
         .center { text-align: center; } .line { border-top: 1px dashed #333; margin: 6px 0; } .row { display: flex; justify-content: space-between; }
       </style></head><body>
-      <div class="center"><strong>${(form.name || 'SakuToko').replace(/</g, '&lt;')}</strong><br>${(form.address || '').replace(/</g, '&lt;')}<br>${(form.phone || '').replace(/</g, '&lt;')}</div>
-      ${form.receipt_header ? `<div class="center" style="margin-top:4px">${form.receipt_header.replace(/</g, '&lt;')}</div>` : ''}
+      <div class="center"><strong>${escapeHtml(form.name || 'SakuToko')}</strong><br>${escapeHtml(form.address || '')}<br>${escapeHtml(form.phone || '')}</div>
+      ${form.receipt_header ? `<div class="center" style="margin-top:4px">${escapeHtml(form.receipt_header)}</div>` : ''}
       <div class="line"></div>
-      <div class="row"><span>TEST PRINT</span><span>${width}</span></div>
-      ${form.receipt_show_cashier ? `<div class="row"><span>Kasir</span><span>${(currentUser?.full_name || 'Admin').replace(/</g, '&lt;')}</span></div>` : ''}
+      <div class="row"><span>TES CETAK</span><span>${width}</span></div>
+      ${form.receipt_show_cashier ? `<div class="row"><span>Kasir</span><span>${escapeHtml(currentUser?.full_name || 'Admin')}</span></div>` : ''}
       <div class="line"></div>
       <div class="row"><span>Beras Premium 5kg x1</span><span>Rp 72.000</span></div>
       <div class="row"><span>Minyak Goreng 2L x2</span><span>Rp 70.000</span></div>
@@ -429,10 +474,10 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       <div class="row"><span>Tunai</span><span>Rp 150.000</span></div>
       <div class="row"><span>Kembalian</span><span>Rp 8.000</span></div>
       <div class="line"></div>
-      <div class="center">${(form.receipt_footer || 'Terima kasih sudah berbelanja!').replace(/</g, '&lt;')}</div>
+      <div class="center">${escapeHtml(form.receipt_footer || 'Terima kasih sudah berbelanja!')}</div>
       </body></html>`;
     printHtmlDocument(html, width);
-    addToast({ title: `Mengirim test cetak (${width})`, tone: 'info' });
+    addToast({ title: `Mengirim tes cetak (${width})`, tone: 'info' });
   };
 
   // Users CRUD
@@ -471,8 +516,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       addToast({ title: 'Nama lengkap wajib diisi', tone: 'warning' });
       return;
     }
-    if (userForm.pin && !/^\d{6}$/.test(userForm.pin)) {
-      addToast({ title: 'PIN harus 6 digit angka', tone: 'warning' });
+    if (userForm.pin && !/^\d{4,6}$/.test(userForm.pin)) {
+      addToast({ title: 'PIN harus 4 sampai 6 digit angka', tone: 'warning' });
       return;
     }
     setSavingUser(true);
@@ -578,6 +623,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         tone: 'success',
       });
       setRestoreTarget(null);
+      void queryClient.invalidateQueries();
       void loadBackups();
       void loadStore();
     } catch (err) {
@@ -633,7 +679,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           { id: 'printer', label: 'Struk & Printer', icon: <Printer className="h-4 w-4" aria-hidden="true" /> },
           { id: 'users', label: 'Pengguna & Hak Akses', icon: <Users className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
           { id: 'audit', label: 'Riwayat Aktivitas', icon: <History className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
-          { id: 'backup', label: 'Backup & Restore', icon: <Database className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
+          { id: 'backup', label: 'Backup & Pulihkan', icon: <Database className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
         ]}
       />
 
@@ -644,6 +690,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           <Card>
             <CardHeader
               title="Tampilan &amp; Tema"
+              subtitle="Pilih warna tema dan mode terang atau gelap"
               action={<ThemeToggle variant="segmented" />}
             />
             <ColorThemePicker variant="cards" />
@@ -685,7 +732,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                     leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
                     onClick={() => logoInputRef.current?.click()}
                   >
-                    Upload Logo Baru
+                    Unggah Logo Baru
                   </Button>
                   {logoUploadStats && (
                     <Badge tone="success">
@@ -736,7 +783,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   />
                 </div>
                 <Select
-                  label="Metode Hitung HPP Default"
+                  label="Metode Hitung HPP"
                   disabled={isCashier}
                   value={form.hpp_method ?? 'AVERAGE'}
                   onChange={(e) => setForm({ ...form, hpp_method: e.target.value as HppMethod })}
@@ -747,13 +794,13 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 />
                 <div className="grid grid-cols-2 gap-2.5">
                   <Input
-                    label="Prefix Nota"
+                    label="Awalan Nomor Nota"
                     disabled={isCashier}
                     value={form.invoice_prefix ?? 'INV'}
                     onChange={(e) => setForm({ ...form, invoice_prefix: e.target.value })}
                   />
                   <Input
-                    label="Prefix Beli"
+                    label="Awalan Nomor Beli"
                     disabled={isCashier}
                     value={form.purchase_prefix ?? 'PO'}
                     onChange={(e) => setForm({ ...form, purchase_prefix: e.target.value })}
@@ -807,27 +854,23 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </label>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Input
-                  label="Belanja per 1 Poin (Rp)"
-                  type="number"
-                  min={100}
-                  step={500}
+                <RupiahInput
+                  label="Belanja per 1 Poin"
+                  leftAddon="Rp"
                   disabled={isCashier || !loyalty.enabled}
                   value={loyalty.earn_per_rp}
-                  onChange={(e) =>
-                    setLoyalty((prev) => ({ ...prev, earn_per_rp: Number(e.target.value) || 0 }))
+                  onValueChange={(val) =>
+                    setLoyalty((prev) => ({ ...prev, earn_per_rp: val }))
                   }
                   hint="Misal 10.000 = belanja Rp 50.000 dapat 5 poin"
                 />
-                <Input
-                  label="Nilai Tukar 1 Poin (Rp)"
-                  type="number"
-                  min={1}
-                  step={50}
+                <RupiahInput
+                  label="Nilai Tukar 1 Poin"
+                  leftAddon="Rp"
                   disabled={isCashier || !loyalty.enabled}
                   value={loyalty.point_value_rp}
-                  onChange={(e) =>
-                    setLoyalty((prev) => ({ ...prev, point_value_rp: Number(e.target.value) || 0 }))
+                  onValueChange={(val) =>
+                    setLoyalty((prev) => ({ ...prev, point_value_rp: val }))
                   }
                   hint="Misal 100 = 10 poin memotong tagihan Rp 1.000"
                 />
@@ -886,7 +929,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 value={form.printer_mode ?? 'browser'}
                 onChange={(e) => setForm({ ...form, printer_mode: e.target.value })}
                 options={[
-                  { value: 'browser', label: 'Browser Print / PDF' },
+                  { value: 'browser', label: 'Cetak Lewat Browser / PDF' },
                   { value: 'escpos', label: 'Cetak Langsung Thermal (USB)' },
                 ]}
               />
@@ -985,7 +1028,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   onChange={(e) => setForm({ ...form, open_cash_drawer: e.target.checked })}
                   className="h-4 w-4"
                 />
-                Otomatis kirim sinyal buka laci kasir (RJ11 Cash Drawer Kick) saat bayar tunai
+                Otomatis buka laci kasir saat bayar tunai (kabel RJ11)
               </label>
             </div>
 
@@ -997,7 +1040,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
                   onClick={handleTestPrint}
                 >
-                  Test Cetak Struk (Browser)
+                  Tes Cetak Struk (Browser)
                 </Button>
                 <Button
                   variant="outline"
@@ -1044,7 +1087,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             >
               <div className="text-center space-y-0.5">
                 {form.receipt_show_logo && logoUrl && (
-                  <img src={logoUrl} alt="Preview logo" className="mx-auto mb-1 h-11 w-11 object-contain grayscale" />
+                  <img src={logoUrl} alt="Pratinjau logo" className="mx-auto mb-1 h-11 w-11 object-contain grayscale" />
                 )}
                 <p className="font-bold text-sm">{form.name || 'Nama Toko Anda'}</p>
                 {form.tagline && <p className="text-[10px] text-slate-500">{form.tagline}</p>}
@@ -1258,14 +1301,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               options={[
                 { value: '', label: 'Semua Jenis Aksi' },
                 { value: 'LOGIN', label: 'Login' },
-                { value: 'SALE_VOID', label: 'Void Transaksi' },
+                { value: 'SALE_VOID', label: 'Pembatalan Transaksi' },
                 { value: 'SALE_RETURN', label: 'Retur Penjualan' },
                 { value: 'STOCK_ADJUST', label: 'Penyesuaian Stok' },
                 { value: 'OPNAME_FINALIZE', label: 'Finalisasi Opname' },
                 { value: 'PRODUCT_UPDATE', label: 'Ubah Produk / Harga' },
                 { value: 'EXCEL_IMPORT', label: 'Import Excel' },
                 { value: 'BACKUP_CREATE', label: 'Buat Backup' },
-                { value: 'BACKUP_RESTORE', label: 'Restore Backup' },
+                { value: 'BACKUP_RESTORE', label: 'Pemulihan Backup' },
                 { value: 'USER_CREATE', label: 'Tambah Pengguna' },
               ]}
             />
@@ -1320,7 +1363,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                             leftIcon={<Eye className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => setSelectedAudit(log)}
                           >
-                            JSON
+                            Detail
                           </Button>
                         )}
                       </td>
@@ -1558,7 +1601,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                           key={tc.table}
                           className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 px-3 py-2"
                         >
-                          <span className="font-mono text-[var(--ink-muted)] truncate">{tc.table}</span>
+                          <span className="text-[var(--ink-muted)] truncate">{friendlyTableName(tc.table)}</span>
                           <strong className="tabular-nums text-[var(--ink)] ml-2">{formatNumber(tc.rows)}</strong>
                         </div>
                       ))}
@@ -1654,7 +1697,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                             leftIcon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => setRestoreTarget(b)}
                           >
-                            Restore
+                            Pulihkan
                           </Button>
                         </div>
                       </td>
@@ -1722,7 +1765,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
           />
           <Input
-            label={editingUser ? 'Reset PIN 6 Digit (opsional)' : 'PIN 6 Digit (opsional)'}
+            label={editingUser ? 'Reset PIN 4-6 Digit (opsional)' : 'PIN 4-6 Digit (opsional)'}
             inputMode="numeric"
             maxLength={6}
             value={userForm.pin}
@@ -1802,7 +1845,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs">
                 {Object.entries(verifyResult.manifest.row_counts).map(([tbl, count]) => (
                   <div key={tbl} className="flex items-center justify-between rounded-lg bg-[var(--surface-muted)] px-3 py-2">
-                    <span className="font-mono text-[var(--ink-muted)]">{tbl}</span>
+                    <span className="text-[var(--ink-muted)] truncate">{friendlyTableName(tbl)}</span>
                     <strong className="tabular-nums text-[var(--ink)]">{formatNumber(count)}</strong>
                   </div>
                 ))}
@@ -1820,9 +1863,9 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         open={Boolean(restoreTarget)}
         onClose={() => setRestoreTarget(null)}
         onConfirm={() => void handleRestore()}
-        title="Restore Database dari Backup?"
-        description={`Anda akan memulihkan seluruh database dan media ke file "${restoreTarget?.file_name ?? ''}".`}
-        confirmLabel="Ya, Restore Aman Sekarang"
+        title="Pulihkan Data dari Backup?"
+        description={`Anda akan memulihkan seluruh data dan foto toko ke file "${restoreTarget?.file_name ?? ''}".`}
+        confirmLabel="Ya, Pulihkan Sekarang"
         tone="danger"
         loading={restoring}
       >

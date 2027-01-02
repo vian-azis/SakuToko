@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -21,6 +21,7 @@ import {
   Printer,
   Receipt,
   RefreshCw,
+  Search,
   ShoppingBag,
   TrendingUp,
   Users,
@@ -33,6 +34,7 @@ import {
   formatNumber,
   formatRupiah,
   formatRupiahCompact,
+  paymentMethodLabel,
   toIsoDateInput,
 } from '../lib/format';
 import { useAppStore } from '../lib/store';
@@ -109,7 +111,7 @@ const TAB_TITLES: Record<ReportTab, string> = {
   sales: 'Laporan Penjualan',
   purchases: 'Laporan Pembelian & Restock',
   inventory: 'Nilai Stok & Barang Kurang Laku',
-  shifts: 'Audit Shift Kasir',
+  shifts: 'Rekap Shift Kasir',
   debts: 'Laporan Hutang & Piutang',
 };
 
@@ -125,7 +127,17 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
   const [dateFrom, setDateFrom] = useState(initialRange.from);
   const [dateTo, setDateTo] = useState(initialRange.to);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [salesSearch, setSalesSearch] = useState('');
+  const [debouncedSalesSearch, setDebouncedSalesSearch] = useState('');
+  const loadSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSalesSearch(salesSearch.trim().toLowerCase()), 200);
+    return () => clearTimeout(t);
+  }, [salesSearch]);
 
   // Report Data
   const [profitLoss, setProfitLoss] = useState<ProfitLossReport | null>(null);
@@ -144,7 +156,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
   // Detail Modals
   const [saleDetail, setSaleDetail] = useState<SaleDetail | null>(null);
   const [purchaseDetail, setPurchaseDetail] = useState<PurchaseDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [loadingDetailId, setLoadingDetailId] = useState<string | null>(null);
 
   const applyPreset = (p: DatePreset) => {
     setPreset(p);
@@ -157,33 +169,48 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
   };
 
   const loadTabData = useCallback(async () => {
+    const reqId = ++loadSeqRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const filter = { date_from: dateFrom || undefined, date_to: dateTo || undefined };
       if (tab === 'profit_loss') {
         if (isCashier) return;
-        setProfitLoss(await api.reports.profitLoss(filter));
+        const data = await api.reports.profitLoss(filter);
+        if (loadSeqRef.current !== reqId) return;
+        setProfitLoss(data);
       } else if (tab === 'sales') {
-        setSalesSummary(await api.reports.salesSummary(filter));
+        const data = await api.reports.salesSummary(filter);
+        if (loadSeqRef.current !== reqId) return;
+        setSalesSummary(data);
       } else if (tab === 'purchases') {
         const res = await api.purchases.list({ ...filter, page: purchasePage, page_size: 20 });
+        if (loadSeqRef.current !== reqId) return;
         setPurchases({ items: res.items, total: res.total, page: res.page });
       } else if (tab === 'inventory') {
-        setInventory(await api.reports.inventoryValuation());
+        const data = await api.reports.inventoryValuation();
+        if (loadSeqRef.current !== reqId) return;
+        setInventory(data);
       } else if (tab === 'shifts') {
         const res = await api.shifts.list({ page: shiftPage, page_size: 20 });
+        if (loadSeqRef.current !== reqId) return;
         setShifts({ items: res.items, total: res.total });
       } else if (tab === 'debts') {
-        setDebts(await api.reports.debtSummary());
+        const data = await api.reports.debtSummary();
+        if (loadSeqRef.current !== reqId) return;
+        setDebts(data);
       }
     } catch (err) {
+      if (loadSeqRef.current !== reqId) return;
+      const msg = err instanceof ApiError ? err.message : 'Terjadi kesalahan saat mengambil data.';
+      setLoadError(msg);
       addToast({
         title: 'Gagal memuat laporan',
-        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan saat mengambil data.',
+        description: msg,
         tone: 'error',
       });
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === reqId) setLoading(false);
     }
   }, [tab, dateFrom, dateTo, purchasePage, shiftPage, isCashier, addToast]);
 
@@ -191,7 +218,17 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
     void loadTabData();
   }, [loadTabData]);
 
+  const tabUsesDateFilter = tab === 'profit_loss' || tab === 'sales' || tab === 'purchases';
+
   const handleExportExcel = async () => {
+    if (tabUsesDateFilter && dateFrom && dateTo && dateFrom > dateTo) {
+      addToast({
+        title: 'Rentang tanggal tidak valid',
+        description: 'Tanggal awal tidak boleh lebih besar dari tanggal akhir.',
+        tone: 'warning',
+      });
+      return;
+    }
     setExporting(true);
     try {
       const kind = TAB_EXPORT_MAP[tab];
@@ -200,7 +237,11 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           ? undefined
           : { date_from: dateFrom || undefined, date_to: dateTo || undefined };
       const blob = await api.excel.exportExcel(kind, filter);
-      downloadBlob(blob, `Laporan_${kind}_${dateFrom}_sd_${dateTo}.xlsx`);
+      const stamp =
+        tab === 'inventory' || tab === 'debts'
+          ? toIsoDateInput()
+          : `${dateFrom || 'awal'}_sd_${dateTo || 'sekarang'}`;
+      downloadBlob(blob, `Laporan_${kind}_${stamp}.xlsx`);
       addToast({ title: 'Laporan Excel diunduh', description: TAB_TITLES[tab], tone: 'success' });
     } catch (err) {
       addToast({
@@ -222,34 +263,51 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
   };
 
   const openSaleDetail = async (id: string) => {
-    setDetailLoading(true);
+    const reqId = ++detailSeqRef.current;
+    setLoadingDetailId(id);
     try {
-      setSaleDetail(await api.sales.get(id));
+      const data = await api.sales.get(id);
+      if (detailSeqRef.current === reqId) setSaleDetail(data);
     } catch (err) {
+      if (detailSeqRef.current !== reqId) return;
       addToast({
         title: 'Gagal membuka nota',
         description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
         tone: 'error',
       });
     } finally {
-      setDetailLoading(false);
+      if (detailSeqRef.current === reqId) setLoadingDetailId(null);
     }
   };
 
   const openPurchaseDetail = async (id: string) => {
-    setDetailLoading(true);
+    const reqId = ++detailSeqRef.current;
+    setLoadingDetailId(id);
     try {
-      setPurchaseDetail(await api.purchases.get(id));
+      const data = await api.purchases.get(id);
+      if (detailSeqRef.current === reqId) setPurchaseDetail(data);
     } catch (err) {
+      if (detailSeqRef.current !== reqId) return;
       addToast({
         title: 'Gagal membuka faktur pembelian',
         description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
         tone: 'error',
       });
     } finally {
-      setDetailLoading(false);
+      if (detailSeqRef.current === reqId) setLoadingDetailId(null);
     }
   };
+
+  const filteredSalesItems = useMemo(() => {
+    const items = salesSummary?.items ?? [];
+    if (!debouncedSalesSearch) return items;
+    return items.filter(
+      (s) =>
+        s.invoice_no.toLowerCase().includes(debouncedSalesSearch) ||
+        (s.customer_name || 'umum').toLowerCase().includes(debouncedSalesSearch) ||
+        s.user_name.toLowerCase().includes(debouncedSalesSearch),
+    );
+  }, [salesSummary?.items, debouncedSalesSearch]);
 
   const handlePrintSaleReceipt = async (saleId: string, mode: '58mm' | '80mm' | 'a4') => {
     try {
@@ -309,7 +367,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
       case 'COMPLETED':
         return <Badge tone="success">Selesai</Badge>;
       case 'VOID':
-        return <Badge tone="danger">Void</Badge>;
+        return <Badge tone="danger">Dibatalkan</Badge>;
       case 'RETURNED':
         return <Badge tone="danger">Retur Penuh</Badge>;
       case 'PARTIAL_RETURN':
@@ -369,53 +427,60 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
         </div>
       </div>
 
-      {/* Date Preset Bar */}
-      <Card padding="sm" className="no-print">
-        <div className="flex flex-wrap items-end justify-between gap-3">
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Preset periode laporan">
-            {[
-              { id: 'today', label: 'Hari Ini' },
-              { id: 'yesterday', label: 'Kemarin' },
-              { id: '7d', label: '7 Hari' },
-              { id: 'month', label: 'Bulan Ini' },
-              { id: 'last_month', label: 'Bulan Lalu' },
-              { id: 'year', label: 'Tahun Ini' },
-              { id: 'custom', label: 'Kustom' },
-            ].map((p) => (
-              <Button
-                key={p.id}
-                size="sm"
-                variant={preset === p.id ? 'primary' : 'secondary'}
-                onClick={() => applyPreset(p.id as DatePreset)}
-              >
-                {p.label}
-              </Button>
-            ))}
+      {/* Date Preset Bar (shown for date-filtered reports) */}
+      {tabUsesDateFilter ? (
+        <Card padding="sm" className="no-print">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Preset periode laporan">
+              {[
+                { id: 'today', label: 'Hari Ini' },
+                { id: 'yesterday', label: 'Kemarin' },
+                { id: '7d', label: '7 Hari' },
+                { id: 'month', label: 'Bulan Ini' },
+                { id: 'last_month', label: 'Bulan Lalu' },
+                { id: 'year', label: 'Tahun Ini' },
+                { id: 'custom', label: 'Kustom' },
+              ].map((p) => (
+                <Button
+                  key={p.id}
+                  size="sm"
+                  variant={preset === p.id ? 'primary' : 'secondary'}
+                  onClick={() => applyPreset(p.id as DatePreset)}
+                >
+                  {p.label}
+                </Button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-end gap-2">
+              <Input
+                type="date"
+                label="Dari"
+                value={dateFrom}
+                onChange={(e) => {
+                  setPreset('custom');
+                  setDateFrom(e.target.value);
+                  setPurchasePage(1);
+                }}
+              />
+              <Input
+                type="date"
+                label="Sampai"
+                value={dateTo}
+                onChange={(e) => {
+                  setPreset('custom');
+                  setDateTo(e.target.value);
+                  setPurchasePage(1);
+                }}
+              />
+            </div>
           </div>
-          <div className="flex flex-wrap items-end gap-2">
-            <Input
-              type="date"
-              label="Dari"
-              value={dateFrom}
-              onChange={(e) => {
-                setPreset('custom');
-                setDateFrom(e.target.value);
-                setPurchasePage(1);
-              }}
-            />
-            <Input
-              type="date"
-              label="Sampai"
-              value={dateTo}
-              onChange={(e) => {
-                setPreset('custom');
-                setDateTo(e.target.value);
-                setPurchasePage(1);
-              }}
-            />
-          </div>
+        </Card>
+      ) : (
+        <div className="no-print flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 px-3.5 py-2 text-xs text-[var(--ink-muted)]">
+          <Clock className="h-3.5 w-3.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
+          <span>Menampilkan posisi data terkini per hari ini.</span>
         </div>
-      </Card>
+      )}
 
       {/* Tabs */}
       <div className="no-print">
@@ -438,6 +503,21 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           ]}
         />
       </div>
+
+      {/* Error banner */}
+      {!loading && loadError && (
+        <Card className="border-[var(--danger)]/40 bg-[var(--danger-soft)] no-print">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-bold text-[var(--danger)]">Gagal memuat laporan</p>
+              <p className="text-xs text-[var(--ink-muted)] mt-0.5">{loadError}</p>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => void loadTabData()}>
+              Coba Lagi
+            </Button>
+          </div>
+        </Card>
+      )}
 
       {/* Loading skeleton */}
       {loading && (
@@ -579,6 +659,8 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                             borderRadius: '10px',
                             color: 'var(--ink)',
                           }}
+                          labelStyle={{ color: 'var(--ink)', fontWeight: 700 }}
+                          itemStyle={{ color: 'var(--ink-muted)' }}
                         />
                         <Bar dataKey="nilai" name="Nominal (Rp)" fill="var(--brand)" radius={[6, 6, 0, 0]} />
                       </BarChart>
@@ -614,6 +696,8 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                               borderRadius: '10px',
                               color: 'var(--ink)',
                             }}
+                            labelStyle={{ color: 'var(--ink)', fontWeight: 700 }}
+                            itemStyle={{ color: 'var(--ink-muted)' }}
                           />
                           <Legend />
                           <Bar dataKey="revenue" name="Omzet" fill="var(--brand)" radius={[4, 4, 0, 0]} />
@@ -703,13 +787,28 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           <Card>
             <CardHeader
               title="Daftar Transaksi Penjualan"
-              subtitle={`Total ${salesSummary.items.length} nota pada periode terpilih`}
+              subtitle={`Menampilkan ${filteredSalesItems.length} dari ${salesSummary.items.length} nota pada periode terpilih`}
+              action={
+                <Input
+                  type="search"
+                  value={salesSearch}
+                  onChange={(e) => setSalesSearch(e.target.value)}
+                  placeholder="Cari no. nota, pelanggan, kasir..."
+                  leftAddon={<Search className="h-3.5 w-3.5" aria-hidden="true" />}
+                  wrapperClassName="w-60 no-print"
+                  className="min-h-9 text-xs"
+                />
+              }
             />
-            {salesSummary.items.length === 0 ? (
+            {filteredSalesItems.length === 0 ? (
               <EmptyState
                 icon={<Receipt className="h-6 w-6" />}
-                title="Belum ada transaksi"
-                description="Tidak ada penjualan pada rentang tanggal yang dipilih."
+                title={salesSummary.items.length === 0 ? 'Belum ada transaksi' : 'Tidak ada nota yang cocok'}
+                description={
+                  salesSummary.items.length === 0
+                    ? 'Tidak ada penjualan pada rentang tanggal yang dipilih.'
+                    : 'Coba kata kunci pencarian lain.'
+                }
               />
             ) : (
               <TableContainer caption="Tabel transaksi penjualan" maxHeightClass="max-h-[480px]">
@@ -726,7 +825,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                   </tr>
                 </thead>
                 <tbody>
-                  {salesSummary.items.map((sale) => (
+                  {filteredSalesItems.map((sale) => (
                     <tr key={sale.id}>
                       <th className="font-mono text-xs">{sale.invoice_no}</th>
                       <td className="whitespace-nowrap text-xs text-[var(--ink-muted)]">
@@ -744,6 +843,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                           <Button
                             variant="ghost"
                             size="sm"
+                            loading={loadingDetailId === sale.id}
                             leftIcon={<Eye className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => void openSaleDetail(sale.id)}
                           >
@@ -773,8 +873,8 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
         <div className="space-y-5">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <StatCard label="Total Faktur (Halaman Ini)" value={formatNumber(purchases.items.length)} sublabel={`Total semua: ${purchases.total}`} tone="info" />
-            <StatCard label="Nilai Pembelian" value={formatRupiah(purchaseSummary.grandTotal)} tone="brand" />
-            <StatCard label="Sisa Hutang Suplier" value={formatRupiah(purchaseSummary.debtTotal)} sublabel={`Terbayar: ${formatRupiah(purchaseSummary.paidTotal)}`} tone={purchaseSummary.debtTotal > 0 ? 'warning' : 'success'} />
+            <StatCard label="Nilai Pembelian (Halaman Ini)" value={formatRupiah(purchaseSummary.grandTotal)} tone="brand" />
+            <StatCard label="Sisa Hutang (Halaman Ini)" value={formatRupiah(purchaseSummary.debtTotal)} sublabel={`Terbayar: ${formatRupiah(purchaseSummary.paidTotal)}`} tone={purchaseSummary.debtTotal > 0 ? 'warning' : 'success'} />
           </div>
 
           <Card>
@@ -818,7 +918,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                         <td className="text-xs font-mono">{p.invoice_ref || '-'}</td>
                         <td>
                           <Badge tone={p.payment_method === 'DEBT' ? 'warning' : 'success'}>
-                            {p.payment_method}
+                            {p.payment_method === 'DEBT' ? 'Tempo' : paymentMethodLabel(p.payment_method)}
                           </Badge>
                         </td>
                         <td className="text-right font-semibold tabular-nums">{formatRupiah(p.grand_total)}</td>
@@ -829,6 +929,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                           <Button
                             variant="ghost"
                             size="sm"
+                            loading={loadingDetailId === p.id}
                             leftIcon={<Eye className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => void openPurchaseDetail(p.id)}
                           >
@@ -944,7 +1045,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           </div>
 
           <Card>
-            <CardHeader title="Audit Shift Kasir & Selisih Kas" />
+            <CardHeader title="Rekap Shift Kasir & Selisih Kas" />
             {shifts.items.length === 0 ? (
               <EmptyState icon={<Clock className="h-6 w-6" />} title="Belum ada riwayat shift" />
             ) : (
@@ -1151,7 +1252,6 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
           )
         }
       >
-        {detailLoading && <Skeleton className="h-32" />}
         {saleDetail && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
@@ -1187,7 +1287,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                 <p className="font-bold text-[var(--ink)] mb-1">Pembayaran</p>
                 {saleDetail.payments.map((p) => (
                   <div key={p.id} className="flex justify-between">
-                    <span>{p.method}</span>
+                    <span>{paymentMethodLabel(p.method)}</span>
                     <span className="tabular-nums font-semibold">{formatRupiah(p.amount)}</span>
                   </div>
                 ))}
@@ -1199,7 +1299,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
                   <div className="flex justify-between"><span>PPN ({saleDetail.sale.tax_percent}%)</span><span className="tabular-nums">{formatRupiah(saleDetail.sale.tax_amount)}</span></div>
                 )}
                 <div className="flex justify-between border-t border-[var(--border)] pt-1.5 text-sm font-extrabold text-[var(--ink)]">
-                  <span>Grand Total</span>
+                  <span>Total Akhir</span>
                   <span className="tabular-nums">{formatRupiah(saleDetail.sale.grand_total)}</span>
                 </div>
                 <div className="flex justify-between"><span>Kembalian</span><span className="tabular-nums">{formatRupiah(saleDetail.sale.change_amount)}</span></div>
@@ -1241,7 +1341,7 @@ export default function ReportsPage({ onNavigate }: { onNavigate?: (route: NavRo
             </TableContainer>
             <div className="flex justify-end">
               <div className="w-full max-w-xs rounded-xl bg-[var(--surface-muted)] p-3 text-sm space-y-1">
-                <div className="flex justify-between"><span>Grand Total</span><strong className="tabular-nums">{formatRupiah(purchaseDetail.purchase.grand_total)}</strong></div>
+                <div className="flex justify-between"><span>Total Akhir</span><strong className="tabular-nums">{formatRupiah(purchaseDetail.purchase.grand_total)}</strong></div>
                 <div className="flex justify-between text-xs"><span>Dibayar</span><span className="tabular-nums">{formatRupiah(purchaseDetail.purchase.paid_amount)}</span></div>
                 <div className="flex justify-between text-xs text-[var(--warning)]"><span>Hutang</span><span className="tabular-nums">{formatRupiah(purchaseDetail.purchase.debt_amount)}</span></div>
               </div>

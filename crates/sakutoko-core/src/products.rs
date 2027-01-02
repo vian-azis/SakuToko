@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::json;
 
@@ -108,6 +110,171 @@ pub fn load_bundle_items(conn: &Connection, product_id: &str) -> AppResult<Vec<P
     Ok(out)
 }
 
+const BATCH_CHUNK_SIZE: usize = 500;
+
+fn placeholders(n: usize) -> String {
+    let mut s = String::with_capacity(n * 2);
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+fn load_units_batch(
+    conn: &Connection,
+    product_ids: &[&str],
+) -> AppResult<HashMap<String, Vec<ProductUnit>>> {
+    let mut map: HashMap<String, Vec<ProductUnit>> = HashMap::new();
+    if product_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in product_ids.chunks(BATCH_CHUNK_SIZE) {
+        let sql = format!(
+            "SELECT id, product_id, unit_name, conversion_factor, barcode, sell_price, is_default
+             FROM product_units
+             WHERE product_id IN ({})
+             ORDER BY product_id ASC, conversion_factor ASC, unit_name ASC",
+            placeholders(chunk.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params_iter = rusqlite::params_from_iter(chunk.iter().copied());
+        let rows = stmt.query_map(params_iter, |row| {
+            Ok(ProductUnit {
+                id: row.get(0)?,
+                product_id: row.get(1)?,
+                unit_name: row.get(2)?,
+                conversion_factor: row.get(3)?,
+                barcode: row.get(4)?,
+                sell_price: row.get(5)?,
+                is_default: row.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        for r in rows {
+            let u = r?;
+            map.entry(u.product_id.clone()).or_default().push(u);
+        }
+    }
+    Ok(map)
+}
+
+fn load_tiers_batch(
+    conn: &Connection,
+    product_ids: &[&str],
+) -> AppResult<HashMap<String, Vec<PriceTier>>> {
+    let mut map: HashMap<String, Vec<PriceTier>> = HashMap::new();
+    if product_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in product_ids.chunks(BATCH_CHUNK_SIZE) {
+        let sql = format!(
+            "SELECT id, product_id, unit_name, min_qty, price, label
+             FROM price_tiers
+             WHERE product_id IN ({})
+             ORDER BY product_id ASC, min_qty ASC",
+            placeholders(chunk.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params_iter = rusqlite::params_from_iter(chunk.iter().copied());
+        let rows = stmt.query_map(params_iter, |row| {
+            Ok(PriceTier {
+                id: row.get(0)?,
+                product_id: row.get(1)?,
+                unit_name: row.get(2)?,
+                min_qty: row.get(3)?,
+                price: row.get(4)?,
+                label: row.get(5)?,
+            })
+        })?;
+        for r in rows {
+            let t = r?;
+            map.entry(t.product_id.clone()).or_default().push(t);
+        }
+    }
+    Ok(map)
+}
+
+fn load_bundle_items_batch(
+    conn: &Connection,
+    bundle_ids: &[&str],
+) -> AppResult<HashMap<String, Vec<ProductBundleItem>>> {
+    let mut map: HashMap<String, Vec<ProductBundleItem>> = HashMap::new();
+    if bundle_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in bundle_ids.chunks(BATCH_CHUNK_SIZE) {
+        let sql = format!(
+            "SELECT pb.bundle_product_id, pb.component_product_id, p.sku, p.name, p.base_unit,
+                    p.stock_qty, p.buy_price_avg, pb.qty
+             FROM product_bundles pb
+             JOIN products p ON p.id = pb.component_product_id
+             WHERE pb.bundle_product_id IN ({})
+             ORDER BY pb.bundle_product_id ASC, p.name ASC",
+            placeholders(chunk.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params_iter = rusqlite::params_from_iter(chunk.iter().copied());
+        let rows = stmt.query_map(params_iter, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ProductBundleItem {
+                    component_product_id: row.get(1)?,
+                    component_sku: row.get(2)?,
+                    component_name: row.get(3)?,
+                    component_base_unit: row.get(4)?,
+                    component_stock_qty: row.get(5)?,
+                    component_buy_price_avg: row.get(6)?,
+                    qty: row.get(7)?,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (bid, item) = r?;
+            map.entry(bid).or_default().push(item);
+        }
+    }
+    Ok(map)
+}
+
+fn hydrate_product_details(
+    conn: &Connection,
+    products: Vec<Product>,
+) -> AppResult<Vec<ProductDetail>> {
+    if products.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all_ids: Vec<&str> = products.iter().map(|p| p.id.as_str()).collect();
+    let bundle_ids: Vec<&str> = products
+        .iter()
+        .filter(|p| p.is_bundle)
+        .map(|p| p.id.as_str())
+        .collect();
+
+    let mut units_map = load_units_batch(conn, &all_ids)?;
+    let mut tiers_map = load_tiers_batch(conn, &all_ids)?;
+    let mut bundles_map = load_bundle_items_batch(conn, &bundle_ids)?;
+
+    let mut out = Vec::with_capacity(products.len());
+    for p in products {
+        let units = units_map.remove(&p.id).unwrap_or_default();
+        let price_tiers = tiers_map.remove(&p.id).unwrap_or_default();
+        let bundle_items = if p.is_bundle {
+            bundles_map.remove(&p.id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        out.push(ProductDetail {
+            product: p,
+            units,
+            price_tiers,
+            bundle_items,
+        });
+    }
+    Ok(out)
+}
+
 pub fn get_product_detail_conn(conn: &Connection, id: &str) -> AppResult<ProductDetail> {
     let product = conn
         .query_row(
@@ -147,7 +314,7 @@ pub fn build_fts_query(raw: &str) -> Option<String> {
             .chars()
             .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
             .collect();
-        if !cleaned.is_empty() {
+        if cleaned.chars().any(char::is_alphanumeric) {
             // Quote token agar karakter '-' tidak ditafsirkan sebagai operator NOT di FTS5.
             terms.push(format!("\"{cleaned}\"*"));
         }
@@ -311,6 +478,11 @@ pub fn list_products(
             args.push(Box::new(cutoff));
         }
 
+        let count_from_sql = if join_fts {
+            "FROM products_fts JOIN products p ON p.rowid = products_fts.rowid"
+        } else {
+            "FROM products p"
+        };
         let from_sql = if join_fts {
             "FROM products_fts JOIN products p ON p.rowid = products_fts.rowid LEFT JOIN categories c ON c.id = p.category_id"
         } else {
@@ -325,21 +497,21 @@ pub fn list_products(
 
         let order_sql = match filter.sort_by.as_deref().unwrap_or("") {
             "name" | "name_asc" => "ORDER BY p.name ASC",
-            "newest" | "created_desc" => "ORDER BY p.created_at DESC, p.rowid DESC",
-            "oldest" | "created_asc" => "ORDER BY p.created_at ASC, p.rowid ASC",
+            "newest" | "created_desc" => "ORDER BY p.created_at DESC, p.id DESC",
+            "oldest" | "created_asc" => "ORDER BY p.created_at ASC, p.id ASC",
             "stock_asc" => "ORDER BY p.stock_qty ASC, p.name ASC",
             "stock_desc" => "ORDER BY p.stock_qty DESC, p.name ASC",
             "price_asc" => "ORDER BY p.sell_price ASC, p.name ASC",
             "price_desc" => "ORDER BY p.sell_price DESC, p.name ASC",
-            "updated_desc" => "ORDER BY p.updated_at DESC, p.rowid DESC",
+            "updated_desc" => "ORDER BY p.updated_at DESC, p.id DESC",
             "expiry_asc" => {
                 "ORDER BY (p.expired_date IS NULL OR p.expired_date = '') ASC, p.expired_date ASC"
             }
             _ if join_fts => "ORDER BY bm25(products_fts), p.created_at DESC, p.name ASC",
-            _ => "ORDER BY p.created_at DESC, p.rowid DESC",
+            _ => "ORDER BY p.created_at DESC, p.id DESC",
         };
 
-        let count_sql = format!("SELECT COUNT(*) {from_sql} {where_sql}");
+        let count_sql = format!("SELECT COUNT(*) {count_from_sql} {where_sql}");
         let count_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let total: i64 = conn.query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))?;
 
@@ -356,6 +528,13 @@ pub fn list_products(
                 }
                 if filter.low_stock_only.unwrap_or(false) {
                     f_clauses.push("is_active = 1 AND stock_qty <= min_stock".to_string());
+                }
+                if let Some(days) = filter.expiring_within_days {
+                    let cutoff = (chrono::Local::now() + chrono::Duration::days(days.max(0)))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    f_clauses.push("is_active = 1 AND expired_date IS NOT NULL AND expired_date != '' AND expired_date <= ?".to_string());
+                    f_args.push(Box::new(cutoff));
                 }
                 let f_where = if f_clauses.is_empty() {
                     String::new()
@@ -384,10 +563,37 @@ pub fn list_products(
                         .take(page_size as usize)
                         .map(|(_, _, id)| id)
                         .collect();
-                    let mut items = Vec::with_capacity(page_ids.len());
-                    for id in page_ids {
-                        items.push(get_product_detail_conn(conn, &id)?);
-                    }
+
+                    let items = if page_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        let sql = format!(
+                            "SELECT p.*, c.name AS category_name
+                             FROM products p
+                             LEFT JOIN categories c ON c.id = p.category_id
+                             WHERE p.id IN ({})",
+                            placeholders(page_ids.len())
+                        );
+                        let mut p_stmt = conn.prepare(&sql)?;
+                        let p_rows = p_stmt.query_map(
+                            rusqlite::params_from_iter(page_ids.iter().map(String::as_str)),
+                            map_product,
+                        )?;
+                        let mut by_id: HashMap<String, Product> =
+                            HashMap::with_capacity(page_ids.len());
+                        for r in p_rows {
+                            let p = r?;
+                            by_id.insert(p.id.clone(), p);
+                        }
+                        let mut ordered_products = Vec::with_capacity(page_ids.len());
+                        for id in &page_ids {
+                            if let Some(p) = by_id.remove(id) {
+                                ordered_products.push(p);
+                            }
+                        }
+                        hydrate_product_details(conn, ordered_products)?
+                    };
+
                     let mut res = PagedResult::new(items, fuzzy_total, page, page_size);
                     res.fuzzy_matched = true;
                     return Ok(res);
@@ -403,24 +609,10 @@ pub fn list_products(
         let data_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
 
         let mut stmt = conn.prepare(&data_sql)?;
-        let rows = stmt.query_map(data_refs.as_slice(), map_product)?;
-        let mut items = Vec::new();
-        for r in rows {
-            let p = r?;
-            let units = load_units(conn, &p.id)?;
-            let price_tiers = load_tiers(conn, &p.id)?;
-            let bundle_items = if p.is_bundle {
-                load_bundle_items(conn, &p.id)?
-            } else {
-                Vec::new()
-            };
-            items.push(ProductDetail {
-                product: p,
-                units,
-                price_tiers,
-                bundle_items,
-            });
-        }
+        let products = stmt
+            .query_map(data_refs.as_slice(), map_product)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let items = hydrate_product_details(conn, products)?;
         Ok(PagedResult::new(items, total, page, page_size))
     })
 }
@@ -510,7 +702,7 @@ fn save_units_and_tiers(
                     "Nama satuan tambahan wajib diisi.".to_string(),
                 ));
             }
-            if u.conversion_factor <= 0.0 {
+            if !u.conversion_factor.is_finite() || u.conversion_factor <= 0.0 {
                 return Err(AppError::Validation(format!(
                     "Faktor konversi satuan \"{name}\" harus lebih dari 0."
                 )));
@@ -547,7 +739,7 @@ fn save_units_and_tiers(
             params![product_id],
         )?;
         for t in tier_list {
-            if t.min_qty <= 0.0 {
+            if !t.min_qty.is_finite() || t.min_qty <= 0.0 {
                 return Err(AppError::Validation(
                     "Jumlah minimum harga grosir harus lebih dari 0.".to_string(),
                 ));
@@ -688,9 +880,15 @@ pub fn create_product(
     if name.is_empty() {
         return Err(AppError::Validation("Nama produk wajib diisi.".to_string()));
     }
-    if req.buy_price_avg < 0 || req.sell_price < 0 || req.min_stock < 0.0 {
+    if req.buy_price_avg < 0
+        || req.sell_price < 0
+        || !req.min_stock.is_finite()
+        || req.min_stock < 0.0
+        || !req.stock_qty.is_finite()
+    {
         return Err(AppError::Validation(
-            "Harga beli, harga jual, dan stok minimum tidak boleh negatif.".to_string(),
+            "Harga beli, harga jual, stok, dan stok minimum harus berupa angka valid dan tidak boleh negatif."
+                .to_string(),
         ));
     }
 
@@ -823,9 +1021,14 @@ pub fn update_product(
     if name.is_empty() {
         return Err(AppError::Validation("Nama produk wajib diisi.".to_string()));
     }
-    if req.buy_price_avg < 0 || req.sell_price < 0 || req.min_stock < 0.0 {
+    if req.buy_price_avg < 0
+        || req.sell_price < 0
+        || !req.min_stock.is_finite()
+        || req.min_stock < 0.0
+    {
         return Err(AppError::Validation(
-            "Harga beli, harga jual, dan stok minimum tidak boleh negatif.".to_string(),
+            "Harga beli, harga jual, dan stok minimum harus berupa angka valid dan tidak boleh negatif."
+                .to_string(),
         ));
     }
 
@@ -992,20 +1195,56 @@ pub fn generate_sku(db: &Database, prefix: Option<&str>) -> AppResult<String> {
         .to_uppercase();
     db.with_conn(|conn| {
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0))?;
-        Ok(format!("{pfx}-{:05}", count + 1))
+        let mut seq = count + 1;
+        for _ in 0..1000 {
+            let candidate = format!("{pfx}-{seq:05}");
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM products WHERE UPPER(sku) = UPPER(?1) LIMIT 1",
+                    params![candidate],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Ok(candidate);
+            }
+            seq += 1;
+        }
+        Ok(format!("{pfx}-{:05}", seq))
     })
 }
 
 /// Menghasilkan barcode EAN-13 internal dengan prefix 899 (Indonesia) & check digit valid.
 pub fn generate_ean13(db: &Database) -> AppResult<String> {
-    let seq: i64 = db.with_conn(|conn| {
+    db.with_conn(|conn| {
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0))?;
-        let rand_part: u32 = rand::random::<u32>() % 1000;
-        Ok(count * 1000 + rand_part as i64 + 100_000_000)
-    })?;
-    let body = format!("899{:09}", seq % 1_000_000_000);
-    let check = ean13_check_digit(&body);
-    Ok(format!("{body}{check}"))
+        for attempt in 0..64i64 {
+            let rand_part: u32 = rand::random::<u32>() % 1000;
+            let seq = (count + attempt) * 1000 + rand_part as i64 + 100_000_000;
+            let body = format!("899{:09}", seq % 1_000_000_000);
+            let check = ean13_check_digit(&body);
+            let code = format!("{body}{check}");
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM products
+                     WHERE is_active = 1 AND barcode IS NOT NULL AND barcode != '' AND barcode = ?1
+                     UNION ALL
+                     SELECT 1 FROM product_units
+                     WHERE barcode IS NOT NULL AND barcode != '' AND barcode = ?1
+                     LIMIT 1",
+                    params![code],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Ok(code);
+            }
+        }
+        let rand_part: u32 = rand::random::<u32>() % 1_000_000_000;
+        let body = format!("899{rand_part:09}");
+        let check = ean13_check_digit(&body);
+        Ok(format!("{body}{check}"))
+    })
 }
 
 pub fn ean13_check_digit(first_12: &str) -> u32 {

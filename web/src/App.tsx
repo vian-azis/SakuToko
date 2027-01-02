@@ -36,11 +36,19 @@ const VALID_ROUTES: NavRoute[] = [
 
 function detectDisplayMode(): boolean {
   if (typeof window === 'undefined') return false;
-  const path = window.location.pathname;
-  const hash = window.location.hash;
+  const path = window.location.pathname.toLowerCase();
+  const hash = window.location.hash.toLowerCase();
   const params = new URLSearchParams(window.location.search);
-  if (path.startsWith('/display')) return true;
-  if (hash.startsWith('#/display')) return true;
+  if (path === '/display' || path.startsWith('/display/')) return true;
+  if (
+    hash === '#/display' ||
+    hash.startsWith('#/display?') ||
+    hash.startsWith('#/display/') ||
+    hash === '#display' ||
+    hash.startsWith('#display?')
+  ) {
+    return true;
+  }
   if (params.get('mode') === 'display') return true;
   return false;
 }
@@ -48,12 +56,37 @@ function detectDisplayMode(): boolean {
 function detectMobileMode(): boolean {
   if (typeof window === 'undefined') return false;
   if (detectDisplayMode()) return false;
-  const path = window.location.pathname;
-  const hash = window.location.hash;
+  const path = window.location.pathname.toLowerCase();
+  const hash = window.location.hash.toLowerCase();
   const params = new URLSearchParams(window.location.search);
-  if (path.startsWith('/pair') || path.startsWith('/mobile')) return true;
-  if (hash.startsWith('#/pair') || hash.startsWith('#/mobile')) return true;
+  // Explicit mobile/pairing URLs ALWAYS enter MobileCompanionPage even if a stale desktop token exists in storage
+  if (
+    path === '/pair' ||
+    path.startsWith('/pair/') ||
+    path === '/mobile' ||
+    path.startsWith('/mobile/')
+  ) {
+    return true;
+  }
+  if (
+    hash === '#/pair' ||
+    hash.startsWith('#/pair?') ||
+    hash.startsWith('#/pair/') ||
+    hash === '#pair' ||
+    hash.startsWith('#pair?') ||
+    hash === '#/mobile' ||
+    hash.startsWith('#/mobile?') ||
+    hash.startsWith('#/mobile/') ||
+    hash === '#mobile' ||
+    hash.startsWith('#mobile?')
+  ) {
+    return true;
+  }
   if (params.has('code') || params.get('mode') === 'mobile') return true;
+  if (hash.includes('?')) {
+    const hashParams = new URLSearchParams(hash.slice(hash.indexOf('?') + 1));
+    if (hashParams.has('code') || hashParams.get('mode') === 'mobile') return true;
+  }
   const state = useAppStore.getState();
   if (state.deviceToken && !state.token) return true;
   return false;
@@ -84,11 +117,12 @@ export function App() {
   const addToast = useAppStore((s) => s.addToast);
 
   const [displayMode, setDisplayMode] = useState<boolean>(() => detectDisplayMode());
-  const [mobileMode] = useState<boolean>(() => detectMobileMode());
+  const [mobileMode, setMobileMode] = useState<boolean>(() => detectMobileMode());
   const [route, setRoute] = useState<NavRoute>(() => readHashRoute());
 
   const navigate = useCallback((next: NavRoute) => {
     setDisplayMode(false);
+    setMobileMode(false);
     setRoute(next);
     if (typeof window !== 'undefined') {
       const targetHash = `#/${next}`;
@@ -102,6 +136,7 @@ export function App() {
   useEffect(() => {
     const onHash = () => {
       setDisplayMode(detectDisplayMode());
+      setMobileMode(detectMobileMode());
       setRoute(readHashRoute());
     };
     window.addEventListener('hashchange', onHash);
@@ -307,15 +342,17 @@ export function App() {
           queryClient.invalidateQueries({ queryKey: ['opnames'] });
           queryClient.invalidateQueries({ queryKey: ['opname'] });
           break;
-        case 'device_paired':
+        case 'device_paired': {
+          const pairedName = ev.device_name || ev.device?.device_name;
           queryClient.invalidateQueries({ queryKey: ['wifi-devices'] });
           queryClient.invalidateQueries({ queryKey: ['wifi-status'] });
           addToast({
             title: 'HP pendamping terhubung',
-            description: ev.device_name ? `Perangkat "${ev.device_name}" siap digunakan.` : undefined,
+            description: pairedName ? `Perangkat "${pairedName}" siap digunakan.` : undefined,
             tone: 'success',
           });
           break;
+        }
         case 'device_revoked':
           queryClient.invalidateQueries({ queryKey: ['wifi-devices'] });
           queryClient.invalidateQueries({ queryKey: ['wifi-status'] });

@@ -130,9 +130,9 @@ export function Dialog({
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-[var(--border)] shrink-0">
           <div className="min-w-0">
             {title && (
-              <h1 id={titleId} className="text-lg font-bold text-[var(--ink)] leading-tight">
+              <h2 id={titleId} className="text-lg font-bold text-[var(--ink)] leading-tight">
                 {title}
-              </h1>
+              </h2>
             )}
             {description && (
               <p id={descId} className="mt-0.5 text-xs text-[var(--ink-muted)]">

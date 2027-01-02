@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::json;
 
 use crate::auth::verify_supervisor_pin_conn;
 use crate::db::{
-    new_id, next_doc_no, now_iso, record_stock_movement, round_qty, write_audit, Database,
+    date_range_upper_exclusive, new_id, next_doc_no, now_iso, record_stock_movement, round_qty,
+    write_audit, Database,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -285,12 +288,12 @@ pub fn list_shifts(
         let mut clauses = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(df) = date_from.map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("substr(opened_at, 1, 10) >= ?".to_string());
+            clauses.push("opened_at >= ?".to_string());
             args.push(Box::new(df.to_string()));
         }
         if let Some(dt) = date_to.map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("substr(opened_at, 1, 10) <= ?".to_string());
-            args.push(Box::new(dt.to_string()));
+            clauses.push("opened_at < ?".to_string());
+            args.push(Box::new(date_range_upper_exclusive(dt)));
         }
         let where_sql = if clauses.is_empty() {
             String::new()
@@ -641,13 +644,13 @@ pub fn checkout(
         let after_cart_disc = (after_item_disc - cart_discount_amount).max(0);
 
         // Validate & apply loyalty point redemption
-        let points_redeemed = req.redeem_points.unwrap_or(0);
-        if points_redeemed < 0 {
+        let points_redeemed_req = req.redeem_points.unwrap_or(0);
+        if points_redeemed_req < 0 {
             return Err(AppError::Validation(
                 "Jumlah poin yang ditukar tidak boleh negatif.".to_string(),
             ));
         }
-        let points_discount_amount = if points_redeemed > 0 {
+        let (points_redeemed, points_discount_amount) = if points_redeemed_req > 0 {
             if !loyalty.enabled {
                 return Err(AppError::Validation(
                     "Fitur poin member sedang dinonaktifkan di pengaturan toko.".to_string(),
@@ -658,21 +661,43 @@ pub fn checkout(
                     "Pilih pelanggan member terlebih dahulu untuk menukar poin.".to_string(),
                 ));
             }
-            if points_redeemed > customer_points {
+            if loyalty.point_value_rp <= 0 {
+                return Err(AppError::Validation(
+                    "Nilai tukar poin member belum diatur (harus lebih dari Rp 0).".to_string(),
+                ));
+            }
+            if points_redeemed_req > customer_points {
                 return Err(AppError::Validation(format!(
                     "Saldo poin \"{customer_name}\" tidak mencukupi (tersedia {customer_points} poin)."
                 )));
             }
-            (points_redeemed * loyalty.point_value_rp).min(after_cart_disc)
+            if after_cart_disc <= 0 {
+                (0, 0)
+            } else {
+                // Batasi poin yang dipotong agar pelanggan tidak kehilangan poin melebihi tagihan
+                let max_useful_points =
+                    (after_cart_disc + loyalty.point_value_rp - 1) / loyalty.point_value_rp;
+                let actual_points = points_redeemed_req.min(max_useful_points);
+                let discount = actual_points
+                    .saturating_mul(loyalty.point_value_rp)
+                    .min(after_cart_disc);
+                (actual_points, discount)
+            }
         } else {
-            0
+            (0, 0)
         };
 
         let taxable = (after_cart_disc - points_discount_amount).max(0);
 
         let use_tax = req.apply_tax.unwrap_or(store_tax_enabled != 0);
         let tax_percent = if use_tax {
-            req.tax_percent.unwrap_or(store_tax_percent).clamp(0.0, 100.0)
+            let raw_tax = req.tax_percent.unwrap_or(store_tax_percent);
+            if !raw_tax.is_finite() || !(0.0..=100.0).contains(&raw_tax) {
+                return Err(AppError::Validation(
+                    "Persentase pajak harus antara 0% sampai 100%.".to_string(),
+                ));
+            }
+            raw_tax
         } else {
             0.0
         };
@@ -695,14 +720,25 @@ pub fn checkout(
                 continue;
             }
             match p.method {
-                PaymentMethod::Cash => cash_amount += p.amount,
-                PaymentMethod::Transfer | PaymentMethod::Qris => non_cash_amount += p.amount,
-                PaymentMethod::Debt => debt_amount += p.amount,
+                PaymentMethod::Cash => cash_amount = cash_amount.saturating_add(p.amount),
+                PaymentMethod::Transfer | PaymentMethod::Qris => {
+                    non_cash_amount = non_cash_amount.saturating_add(p.amount);
+                }
+                PaymentMethod::Debt => debt_amount = debt_amount.saturating_add(p.amount),
             }
             valid_payments.push(p);
         }
 
-        let total_tendered = cash_amount + non_cash_amount + debt_amount;
+        if non_cash_amount.saturating_add(debt_amount) > grand_total {
+            return Err(AppError::Validation(format!(
+                "Total pembayaran non-tunai/kasbon (Rp {}) tidak boleh melebihi total tagihan (Rp {grand_total}).",
+                non_cash_amount.saturating_add(debt_amount)
+            )));
+        }
+
+        let total_tendered = cash_amount
+            .saturating_add(non_cash_amount)
+            .saturating_add(debt_amount);
         if grand_total > 0 && total_tendered < grand_total {
             return Err(AppError::Validation(format!(
                 "Pembayaran kurang Rp {} dari total tagihan Rp {}.",
@@ -1105,14 +1141,59 @@ pub fn hold_sale(
 pub fn list_held_sales(db: &Database) -> AppResult<Vec<SaleDetail>> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id FROM sales WHERE status = 'HOLD' ORDER BY created_at DESC LIMIT 100",
+            "SELECT * FROM sales WHERE status = 'HOLD' ORDER BY created_at DESC LIMIT 100",
         )?;
-        let ids: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
+        let sales_list = stmt
+            .query_map([], map_sale)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(get_sale_detail_conn(conn, &id)?);
+        if sales_list.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let placeholders: String = (0..sales_list.len())
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sale_ids: Vec<&str> = sales_list.iter().map(|s| s.id.as_str()).collect();
+
+        let items_sql = format!(
+            "SELECT * FROM sale_items WHERE sale_id IN ({placeholders}) ORDER BY rowid ASC"
+        );
+        let mut items_stmt = conn.prepare(&items_sql)?;
+        let mut items_map: HashMap<String, Vec<SaleItem>> = HashMap::new();
+        for row in items_stmt.query_map(
+            rusqlite::params_from_iter(sale_ids.iter().copied()),
+            map_sale_item,
+        )? {
+            let item = row?;
+            items_map
+                .entry(item.sale_id.clone())
+                .or_default()
+                .push(item);
+        }
+
+        let pay_sql = format!(
+            "SELECT * FROM sale_payments WHERE sale_id IN ({placeholders}) ORDER BY created_at ASC"
+        );
+        let mut pay_stmt = conn.prepare(&pay_sql)?;
+        let mut pay_map: HashMap<String, Vec<SalePayment>> = HashMap::new();
+        for row in pay_stmt.query_map(
+            rusqlite::params_from_iter(sale_ids.iter().copied()),
+            map_sale_payment,
+        )? {
+            let pay = row?;
+            pay_map.entry(pay.sale_id.clone()).or_default().push(pay);
+        }
+
+        let mut out = Vec::with_capacity(sales_list.len());
+        for sale in sales_list {
+            let items = items_map.remove(&sale.id).unwrap_or_default();
+            let payments = pay_map.remove(&sale.id).unwrap_or_default();
+            out.push(SaleDetail {
+                sale,
+                items,
+                payments,
+            });
         }
         Ok(out)
     })
@@ -1227,7 +1308,7 @@ pub fn list_sales(db: &Database, filter: &SaleFilter) -> AppResult<PagedResult<S
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push("substr(created_at, 1, 10) >= ?".to_string());
+            clauses.push("created_at >= ?".to_string());
             args.push(Box::new(df.to_string()));
         }
         if let Some(dt) = filter
@@ -1236,8 +1317,8 @@ pub fn list_sales(db: &Database, filter: &SaleFilter) -> AppResult<PagedResult<S
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push("substr(created_at, 1, 10) <= ?".to_string());
-            args.push(Box::new(dt.to_string()));
+            clauses.push("created_at < ?".to_string());
+            args.push(Box::new(date_range_upper_exclusive(dt)));
         }
         if filter.debt_only.unwrap_or(false) {
             clauses
@@ -1515,6 +1596,19 @@ pub fn create_sale_return(
         let shift_id = get_active_shift_conn(tx, &actor.user_id)?.map(|s| s.id);
         let mut total_refund = 0i64;
         let mut ret_items = Vec::new();
+        let mut requested_by_item: HashMap<String, f64> = HashMap::new();
+
+        // Proporsikan diskon nota & poin jika ada agar retur tidak melebihi nominal bayar riil
+        let after_item_disc = (detail.sale.subtotal - detail.sale.item_discount_total).max(0);
+        let extra_disc = detail
+            .sale
+            .cart_discount_amount
+            .saturating_add(detail.sale.points_discount_amount);
+        let net_ratio = if after_item_disc > 0 && extra_disc > 0 {
+            ((after_item_disc - extra_disc).max(0) as f64) / (after_item_disc as f64)
+        } else {
+            1.0
+        };
 
         for input in &req.items {
             if input.qty <= 0.0 || !input.qty.is_finite() {
@@ -1529,20 +1623,25 @@ pub fn create_sale_return(
                 .ok_or_else(|| {
                     AppError::NotFound("Item transaksi tidak ditemukan untuk diretur.".to_string())
                 })?;
-            let max_ret = round_qty(sale_item.qty - sale_item.returned_qty);
+            let prev_requested = requested_by_item
+                .get(&sale_item.id)
+                .copied()
+                .unwrap_or(0.0);
+            let max_ret = round_qty(sale_item.qty - sale_item.returned_qty - prev_requested);
             if input.qty > max_ret + 0.0001 {
                 return Err(AppError::Validation(format!(
                     "Jumlah retur \"{}\" melebihi sisa yang dapat diretur ({max_ret} {}).",
                     sale_item.product_name, sale_item.unit_name
                 )));
             }
+            requested_by_item.insert(sale_item.id.clone(), round_qty(prev_requested + input.qty));
 
             let effective_unit_price = if sale_item.qty > 0.0 {
-                (sale_item.line_total as f64 / sale_item.qty).round() as i64
+                (sale_item.line_total as f64 / sale_item.qty) * net_ratio
             } else {
-                sale_item.unit_price
+                sale_item.unit_price as f64 * net_ratio
             };
-            let refund_amount = (input.qty * effective_unit_price as f64).round() as i64;
+            let refund_amount = (input.qty * effective_unit_price).round() as i64;
             let base_qty = round_qty(input.qty * sale_item.conversion_factor);
             total_refund += refund_amount;
 
@@ -1554,6 +1653,35 @@ pub fn create_sale_return(
                 refund_amount,
                 input.restock,
             ));
+        }
+
+        // Batasi total pengembalian agar akumulasi retur tidak melebihi grand_total transaksi
+        let max_refundable = (detail.sale.grand_total - detail.sale.returned_amount).max(0);
+        if total_refund > max_refundable {
+            let mut excess = total_refund - max_refundable;
+            for entry in ret_items.iter_mut().rev() {
+                if excess <= 0 {
+                    break;
+                }
+                let cut = entry.4.min(excess);
+                entry.4 -= cut;
+                excess -= cut;
+            }
+            total_refund = max_refundable;
+        }
+
+        if refund_method == "DEBT_REDUCE" {
+            if detail.sale.debt_amount <= 0 {
+                return Err(AppError::Validation(
+                    "Transaksi ini tidak memiliki sisa kasbon untuk dipotong.".to_string(),
+                ));
+            }
+            if total_refund > detail.sale.debt_amount {
+                return Err(AppError::Validation(format!(
+                    "Nominal retur (Rp {total_refund}) melebihi sisa kasbon transaksi ini (Rp {}).",
+                    detail.sale.debt_amount
+                )));
+            }
         }
 
         tx.execute(
@@ -1812,27 +1940,45 @@ pub fn list_sale_returns(db: &Database, sale_id: Option<&str>) -> AppResult<Vec<
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
+        if ids.is_empty() {
+            return Ok(out);
+        }
+
+        let placeholders: String = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
+        let ret_ids: Vec<&str> = ids.iter().map(|sr| sr.id.as_str()).collect();
+        let items_sql = format!(
+            "SELECT * FROM sale_return_items WHERE return_id IN ({placeholders}) ORDER BY rowid ASC"
+        );
+        let mut items_stmt = conn.prepare(&items_sql)?;
+        let mut items_map: HashMap<String, Vec<SaleReturnItem>> = HashMap::new();
+        for row in
+            items_stmt.query_map(rusqlite::params_from_iter(ret_ids.iter().copied()), |row| {
+                Ok(SaleReturnItem {
+                    id: row.get("id")?,
+                    return_id: row.get("return_id")?,
+                    sale_item_id: row.get("sale_item_id")?,
+                    product_id: row.get("product_id")?,
+                    product_name: row.get("product_name")?,
+                    unit_name: row.get("unit_name")?,
+                    conversion_factor: row.get("conversion_factor")?,
+                    qty: row.get("qty")?,
+                    base_qty: row.get("base_qty")?,
+                    unit_price: row.get("unit_price")?,
+                    unit_cost_snapshot: row.get("unit_cost_snapshot")?,
+                    refund_amount: row.get("refund_amount")?,
+                    restock: row.get::<_, i64>("restock")? != 0,
+                })
+            })?
+        {
+            let item = row?;
+            items_map
+                .entry(item.return_id.clone())
+                .or_default()
+                .push(item);
+        }
+
         for sr in ids {
-            let mut stmt = conn.prepare("SELECT * FROM sale_return_items WHERE return_id = ?1")?;
-            let items = stmt
-                .query_map(params![sr.id], |row| {
-                    Ok(SaleReturnItem {
-                        id: row.get("id")?,
-                        return_id: row.get("return_id")?,
-                        sale_item_id: row.get("sale_item_id")?,
-                        product_id: row.get("product_id")?,
-                        product_name: row.get("product_name")?,
-                        unit_name: row.get("unit_name")?,
-                        conversion_factor: row.get("conversion_factor")?,
-                        qty: row.get("qty")?,
-                        base_qty: row.get("base_qty")?,
-                        unit_price: row.get("unit_price")?,
-                        unit_cost_snapshot: row.get("unit_cost_snapshot")?,
-                        refund_amount: row.get("refund_amount")?,
-                        restock: row.get::<_, i64>("restock")? != 0,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let items = items_map.remove(&sr.id).unwrap_or_default();
             out.push(SaleReturnDetail {
                 sale_return: sr,
                 items,
