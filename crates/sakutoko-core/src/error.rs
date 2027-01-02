@@ -94,22 +94,25 @@ impl From<rusqlite::Error> for AppError {
                 match sqlite_err.code {
                     rusqlite::ErrorCode::ConstraintViolation => {
                         if detail.contains("UNIQUE") || detail.contains("unique") {
-                            AppError::Conflict(format!(
-                                "Data duplikat terdeteksi. Pastikan kode, barcode, atau nama belum digunakan. ({detail})"
-                            ))
+                            AppError::Conflict(
+                                "Data sudah terdaftar. Pastikan kode barang, barcode, atau nama belum digunakan."
+                                    .to_string(),
+                            )
                         } else if detail.contains("FOREIGN KEY") {
                             AppError::Validation(
-                                "Data tidak dapat diproses karena masih terkait dengan data lain.".to_string(),
+                                "Data tidak dapat diproses karena masih terkait dengan data lain."
+                                    .to_string(),
                             )
-                        } else if !detail.is_empty() {
-                            AppError::Validation(format!("Validasi data gagal: {detail}"))
                         } else {
-                            AppError::Validation("Validasi aturan database gagal.".to_string())
+                            AppError::Validation(
+                                "Data tidak memenuhi aturan yang berlaku. Periksa kembali isian Anda."
+                                    .to_string(),
+                            )
                         }
                     }
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
                         AppError::Conflict(
-                            "Database sedang sibuk digunakan proses lain. Silakan coba beberapa saat lagi."
+                            "Penyimpanan data sedang sibuk. Silakan coba beberapa saat lagi."
                                 .to_string(),
                         )
                     }

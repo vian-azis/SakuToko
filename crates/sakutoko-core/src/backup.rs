@@ -91,15 +91,15 @@ fn sanitize_zip_entry_path(raw: &str) -> AppResult<PathBuf> {
         match comp {
             Component::Normal(p) => out.push(p),
             _ => {
-                return Err(AppError::Validation(format!(
-                    "Arsip backup mengandung path tidak aman: {raw}"
-                )));
+                return Err(AppError::Validation(
+                    "Arsip backup mengandung struktur folder yang tidak aman.".to_string(),
+                ));
             }
         }
     }
     if out.as_os_str().is_empty() {
         return Err(AppError::Validation(
-            "Entry arsip backup kosong.".to_string(),
+            "Isi arsip backup tidak valid.".to_string(),
         ));
     }
     Ok(out)
@@ -135,7 +135,9 @@ fn write_backup_with_prefix(
     let (schema_version, row_counts) = db.with_conn(|conn| {
         let tmp_db_str = tmp_db.to_string_lossy().to_string();
         conn.execute("VACUUM INTO ?1", params![tmp_db_str])
-            .map_err(|e| AppError::Database(format!("Gagal membuat snapshot database: {e}")))?;
+            .map_err(|_| {
+                AppError::Database("Gagal menyiapkan salinan data untuk backup.".to_string())
+            })?;
 
         let ver: i64 = conn
             .query_row(
@@ -154,7 +156,7 @@ fn write_backup_with_prefix(
         Ok((ver, counts))
     })?;
 
-    // 2. Tulis arsip .zip berisi database.db, media/*, dan manifest.json
+    // 2. Tulis arsip .zip berisi data toko, folder media, dan ringkasan isi backup
     let write_res = (|| -> AppResult<()> {
         let zip_file = File::create(&tmp_zip)?;
         let mut zip = ZipWriter::new(zip_file);
@@ -162,10 +164,11 @@ fn write_backup_with_prefix(
 
         let mut files_manifest = BTreeMap::new();
 
-        // Tambahkan database.db
+        // Tambahkan data toko
         let db_hash = sha256_file(&tmp_db)?;
-        zip.start_file("database.db", opts)
-            .map_err(|e| AppError::Io(format!("Gagal menulis database.db ke zip: {e}")))?;
+        zip.start_file("database.db", opts).map_err(|_| {
+            AppError::Io("Gagal menyimpan data toko ke dalam berkas backup.".to_string())
+        })?;
         let mut fdb = File::open(&tmp_db)?;
         std::io::copy(&mut fdb, &mut zip)?;
         files_manifest.insert("database.db".to_string(), db_hash);
@@ -188,8 +191,9 @@ fn write_backup_with_prefix(
                 }
                 let zip_name = format!("media/{rel_slash}");
                 let hash = sha256_file(path)?;
-                zip.start_file(&zip_name, opts)
-                    .map_err(|e| AppError::Io(format!("Gagal menulis {zip_name} ke zip: {e}")))?;
+                zip.start_file(&zip_name, opts).map_err(|_| {
+                    AppError::Io("Gagal menyimpan lampiran gambar ke berkas backup.".to_string())
+                })?;
                 let mut fm = File::open(path)?;
                 std::io::copy(&mut fm, &mut zip)?;
                 files_manifest.insert(zip_name, hash);
@@ -207,11 +211,12 @@ fn write_backup_with_prefix(
         };
         let manifest_json = serde_json::to_vec_pretty(&manifest)?;
         zip.start_file("manifest.json", opts)
-            .map_err(|e| AppError::Io(format!("Gagal menulis manifest.json: {e}")))?;
+            .map_err(|_| AppError::Io("Gagal menyimpan ringkasan isi backup.".to_string()))?;
         zip.write_all(&manifest_json)?;
 
-        zip.finish()
-            .map_err(|e| AppError::Io(format!("Gagal menyelesaikan berkas zip backup: {e}")))?;
+        zip.finish().map_err(|_| {
+            AppError::Io("Gagal menyelesaikan pembuatan berkas backup.".to_string())
+        })?;
         Ok(())
     })();
 
@@ -321,8 +326,10 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
     }
 
     let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(file).map_err(|e| {
-        AppError::Validation(format!("Berkas backup bukan arsip ZIP yang valid: {e}"))
+    let mut archive = ZipArchive::new(file).map_err(|_| {
+        AppError::Validation(
+            "Berkas yang dipilih bukan arsip backup (.zip) yang valid.".to_string(),
+        )
     })?;
 
     if archive.len() > MAX_ZIP_ENTRIES {
@@ -333,49 +340,50 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
 
     // Validasi keamanan seluruh nama entry di dalam zip (anti Zip-Slip)
     for idx in 0..archive.len() {
-        let entry = archive
-            .by_index(idx)
-            .map_err(|e| AppError::Validation(format!("Arsip backup rusak: {e}")))?;
+        let entry = archive.by_index(idx).map_err(|_| {
+            AppError::Validation("Arsip backup rusak atau tidak dapat dibaca.".to_string())
+        })?;
         let _ = sanitize_zip_entry_path(entry.name())?;
     }
 
-    // Baca manifest.json dengan batas ukuran aman
+    // Baca ringkasan isi backup dengan batas ukuran aman
     let manifest: BackupManifest = {
         let mf = archive.by_name("manifest.json").map_err(|_| {
-            AppError::Validation("Arsip backup tidak memiliki berkas manifest.json.".to_string())
+            AppError::Validation(
+                "Berkas ini bukan arsip backup resmi SakuToko (ringkasan isi backup tidak ditemukan)."
+                    .to_string(),
+            )
         })?;
         let mut buf = Vec::new();
         mf.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
         if buf.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(AppError::Validation(
-                "Ukuran manifest.json backup melebihi batas aman.".to_string(),
+                "Ringkasan isi backup terlalu besar atau rusak.".to_string(),
             ));
         }
-        serde_json::from_slice(&buf).map_err(|e| {
-            AppError::Validation(format!("Format manifest.json backup tidak valid: {e}"))
+        serde_json::from_slice(&buf).map_err(|_| {
+            AppError::Validation("Ringkasan isi backup rusak atau tidak dapat dibaca.".to_string())
         })?
     };
 
     if manifest.schema_version > LATEST_SCHEMA_VERSION {
-        return Err(AppError::Validation(format!(
-            "Arsip backup ini dibuat oleh versi SakuToko yang lebih baru (skema v{}). Perbarui aplikasi terlebih dahulu sebelum memulihkan.",
-            manifest.schema_version
-        )));
+        return Err(AppError::Validation(
+            "Arsip backup ini dibuat oleh versi SakuToko yang lebih baru. Perbarui aplikasi terlebih dahulu sebelum memulihkan."
+                .to_string(),
+        ));
     }
 
     if !manifest.files.contains_key("database.db") {
         return Err(AppError::Validation(
-            "Manifest backup tidak mencantumkan berkas database.db.".to_string(),
+            "Arsip backup tidak lengkap karena data utama toko tidak tercantum.".to_string(),
         ));
     }
 
-    // Verifikasi SHA-256 semua file terdaftar di manifest
+    // Verifikasi keutuhan seluruh berkas terdaftar
     for (rel_path, expected_hash) in &manifest.files {
         let _ = sanitize_zip_entry_path(rel_path)?;
         let mut entry = archive.by_name(rel_path).map_err(|_| {
-            AppError::Validation(format!(
-                "Berkas '{rel_path}' tercatat di manifest namun hilang dari arsip backup."
-            ))
+            AppError::Validation("Sebagian isi arsip backup hilang atau tidak lengkap.".to_string())
         })?;
         let max_len = if rel_path == "database.db" {
             MAX_BACKUP_DB_BYTES
@@ -383,40 +391,47 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
             MAX_MEDIA_ENTRY_BYTES
         };
         if entry.size() > max_len {
-            return Err(AppError::Validation(format!(
-                "Ukuran berkas '{rel_path}' di backup melebihi batas aman."
-            )));
+            return Err(AppError::Validation(
+                "Ukuran salah satu berkas di dalam arsip backup melebihi batas aman.".to_string(),
+            ));
         }
         let actual_hash = sha256_reader(&mut entry)?;
         if !actual_hash.eq_ignore_ascii_case(expected_hash) {
-            return Err(AppError::Validation(format!(
-                "Checksum SHA-256 tidak cocok untuk '{rel_path}'. Berkas backup mungkin rusak atau diubah."
-            )));
+            return Err(AppError::Validation(
+                "Isi arsip backup tidak utuh. Berkas mungkin rusak saat disalin atau sudah diubah."
+                    .to_string(),
+            ));
         }
     }
 
-    // Ekstrak database.db sementara dan jalankan PRAGMA integrity_check
+    // Ekstrak data utama sementara dan jalankan pemeriksaan keutuhan data
     let tmp_db = make_temp_file_path("sakutoko_verify", "db");
     let check_res = (|| -> AppResult<()> {
         let mut entry = archive.by_name("database.db").map_err(|_| {
-            AppError::Validation("Berkas database.db tidak ditemukan di dalam backup.".to_string())
+            AppError::Validation(
+                "Data utama toko tidak ditemukan di dalam arsip backup.".to_string(),
+            )
         })?;
         let mut out = File::create(&tmp_db)?;
-        copy_bounded(&mut entry, &mut out, MAX_BACKUP_DB_BYTES, "database.db")?;
+        copy_bounded(&mut entry, &mut out, MAX_BACKUP_DB_BYTES, "data toko")?;
         drop(out);
 
         let conn = Connection::open_with_flags(&tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
-            |e| AppError::Validation(format!("Database backup tidak dapat dibuka: {e}")),
+            |_| {
+                AppError::Validation(
+                    "Data toko di dalam backup rusak atau tidak dapat dibuka.".to_string(),
+                )
+            },
         )?;
         let result: String = conn
             .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
-            .map_err(|e| {
-                AppError::Validation(format!("Pemeriksaan integritas SQLite gagal: {e}"))
+            .map_err(|_| {
+                AppError::Validation("Pemeriksaan keutuhan data backup gagal.".to_string())
             })?;
         if !result.eq_ignore_ascii_case("ok") {
-            return Err(AppError::Validation(format!(
-                "Integritas database backup rusak: {result}"
-            )));
+            return Err(AppError::Validation(
+                "Data di dalam arsip backup rusak dan tidak dapat dipulihkan.".to_string(),
+            ));
         }
         let has_migrations: i64 = conn
             .query_row(
@@ -427,7 +442,7 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
             .unwrap_or(0);
         if has_migrations == 0 {
             return Err(AppError::Validation(
-                "Database di dalam arsip bukan database SakuToko yang valid.".to_string(),
+                "Arsip ini bukan backup data SakuToko yang valid.".to_string(),
             ));
         }
         let db_schema_ver: i64 = conn
@@ -438,9 +453,10 @@ pub fn verify_backup(zip_path: &Path) -> AppResult<BackupManifest> {
             )
             .unwrap_or(0);
         if db_schema_ver > LATEST_SCHEMA_VERSION {
-            return Err(AppError::Validation(format!(
-                "Database di dalam arsip memakai skema v{db_schema_ver} yang lebih baru dari aplikasi saat ini (v{LATEST_SCHEMA_VERSION})."
-            )));
+            return Err(AppError::Validation(
+                "Arsip backup ini dibuat oleh versi SakuToko yang lebih baru. Perbarui aplikasi terlebih dahulu sebelum memulihkan."
+                    .to_string(),
+            ));
         }
         Ok(())
     })();
@@ -474,13 +490,15 @@ pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifes
     let extract_res = (|| -> AppResult<()> {
         let file = File::open(zip_path)?;
         let mut archive = ZipArchive::new(file)
-            .map_err(|e| AppError::Validation(format!("Gagal membuka arsip backup: {e}")))?;
+            .map_err(|_| AppError::Validation("Gagal membuka arsip backup.".to_string()))?;
 
         let mut db_entry = archive.by_name("database.db").map_err(|_| {
-            AppError::Validation("Berkas database.db tidak ditemukan di arsip backup.".to_string())
+            AppError::Validation(
+                "Data utama toko tidak ditemukan di dalam arsip backup.".to_string(),
+            )
         })?;
         let mut out = File::create(&tmp_db)?;
-        copy_bounded(&mut db_entry, &mut out, MAX_BACKUP_DB_BYTES, "database.db")?;
+        copy_bounded(&mut db_entry, &mut out, MAX_BACKUP_DB_BYTES, "data toko")?;
         drop(out);
         drop(db_entry);
 
@@ -513,16 +531,20 @@ pub fn restore_backup(db: &Database, zip_path: &Path) -> AppResult<BackupManifes
         return Err(err);
     }
 
-    // 4. Restore ke koneksi aktif memakai SQLite Online Backup API (aman untuk WAL & Windows lock)
+    // 4. Restore ke koneksi aktif memakai Online Backup API (aman untuk WAL & Windows lock)
     let restore_db_res = db.with_conn_mut(|dst_conn| {
         let src_conn = Connection::open_with_flags(&tmp_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         {
-            let backup = Backup::new(&src_conn, dst_conn).map_err(|e| {
-                AppError::Database(format!("Gagal memulai pemulihan database: {e}"))
+            let backup = Backup::new(&src_conn, dst_conn).map_err(|_| {
+                AppError::Database("Gagal memulai pemulihan data toko.".to_string())
             })?;
             backup
                 .run_to_completion(100, Duration::from_millis(10), None)
-                .map_err(|e| AppError::Database(format!("Pemulihan database gagal: {e}")))?;
+                .map_err(|_| {
+                    AppError::Database(
+                        "Pemulihan data toko gagal. Data sebelumnya tetap aman.".to_string(),
+                    )
+                })?;
         }
         run_migrations(dst_conn)?;
         let _ = dst_conn.execute_batch(

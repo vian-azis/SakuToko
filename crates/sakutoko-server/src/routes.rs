@@ -69,6 +69,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/onboarding/status", get(onboarding_status_handler))
         .route("/onboarding/complete", post(onboarding_complete_handler))
+        .route(
+            "/onboarding/restore-backup",
+            post(onboarding_restore_backup_handler)
+                .layer(DefaultBodyLimit::max(backup::MAX_UPLOAD_BACKUP_BYTES)),
+        )
         .route("/auth/login", post(login_password_handler))
         .route("/auth/pin", post(login_pin_handler))
         .route("/auth/logout", post(logout_handler))
@@ -93,6 +98,7 @@ pub fn build_router(state: AppState) -> Router {
             put(update_bank_account_handler).delete(delete_bank_account_handler),
         )
         .route("/store/seed-demo", post(seed_demo_handler))
+        .route("/store/clear-demo", post(clear_demo_handler))
         .route(
             "/store/loyalty",
             get(get_loyalty_settings_handler).put(update_loyalty_settings_handler),
@@ -378,7 +384,7 @@ async fn static_or_spa_handler(State(state): State<AppState>, req: Request<Body>
             StatusCode::NOT_FOUND,
             Json(json!({
                 "code": "NOT_FOUND",
-                "message": "Endpoint API tidak ditemukan."
+                "message": "Layanan yang diminta tidak ditemukan."
             })),
         )
             .into_response();
@@ -481,6 +487,21 @@ async fn onboarding_complete_handler(
     let token = state.create_session(resp.context.clone());
     resp.token = Some(token);
     Ok(Json(resp))
+}
+
+async fn onboarding_restore_backup_handler(
+    State(state): State<AppState>,
+    multipart: Multipart,
+) -> ApiResult<Json<BackupManifest>> {
+    if auth::onboarding_status(&state.db)?.onboarding_completed {
+        return Err(ApiError::forbidden(
+            "Toko sudah selesai disiapkan. Gunakan menu Pengaturan untuk memulihkan backup.",
+        ));
+    }
+    let bytes = extract_backup_zip_multipart(multipart).await?;
+    let manifest = backup::save_and_restore_uploaded_backup(&state.db, &bytes)?;
+    state.on_database_restored();
+    Ok(Json(manifest))
 }
 
 async fn login_password_handler(
@@ -779,6 +800,16 @@ async fn seed_demo_handler(
     let count = auth::seed_demo_data(&state.db, &caller)?;
     state.broadcast_event("stock_updated", json!({ "reason": "seed_demo" }));
     Ok(Json(json!({ "ok": true, "seeded_products": count })))
+}
+
+async fn clear_demo_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+) -> ApiResult<Json<Value>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    auth::clear_demo_data(&state.db, &caller)?;
+    state.broadcast_event("stock_updated", json!({ "reason": "clear_demo" }));
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn list_users_handler(
@@ -1748,22 +1779,22 @@ async fn excel_preview_handler(
     let mut kind_raw = None;
     let mut file_bytes = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("Gagal membaca form upload: {e}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        tracing::warn!("Gagal membaca multipart import Excel: {e}");
+        ApiError::bad_request("Gagal membaca berkas Excel yang diunggah. Coba unggah ulang.")
+    })? {
         match field.name() {
             Some("kind") => {
                 kind_raw = Some(field.text().await.map_err(|e| {
-                    ApiError::bad_request(format!("Gagal membaca jenis import: {e}"))
+                    tracing::warn!("Gagal membaca jenis import Excel: {e}");
+                    ApiError::bad_request("Gagal membaca jenis import yang dipilih.")
                 })?);
             }
             Some("file") => {
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::bad_request(format!("Gagal membaca file Excel: {e}")))?;
+                let data = field.bytes().await.map_err(|e| {
+                    tracing::warn!("Gagal membaca isi berkas Excel: {e}");
+                    ApiError::bad_request("Gagal membaca isi berkas Excel.")
+                })?;
                 if data.is_empty() {
                     return Err(ApiError::bad_request("File Excel yang diunggah kosong."));
                 }
@@ -2015,7 +2046,7 @@ async fn create_backup_handler(
                 .is_some_and(|(a, b)| a == b);
             if !same_dir {
                 return Err(ApiError::bad_request(
-                    "Direktori tujuan backup kustom tidak diizinkan melalui HTTP.",
+                    "Folder tujuan backup khusus tidak tersedia pada akses jaringan ini.",
                 ));
             }
         }
@@ -2084,19 +2115,13 @@ async fn restore_backup_handler(
     Ok(Json(manifest))
 }
 
-async fn upload_restore_backup_handler(
-    State(state): State<AppState>,
-    Caller(caller): Caller,
-    mut multipart: Multipart,
-) -> ApiResult<Json<BackupManifest>> {
-    require_role(&caller, &[UserRole::Owner])?;
+async fn extract_backup_zip_multipart(mut multipart: Multipart) -> Result<Vec<u8>, ApiError> {
     let mut uploaded: Option<Vec<u8>> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("Gagal membaca data unggahan backup: {e}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        tracing::warn!("Gagal membaca multipart unggahan backup: {e}");
+        ApiError::bad_request("Gagal membaca berkas backup yang diunggah. Coba unggah ulang.")
+    })? {
         if field.name() == Some("file") {
             if let Some(fname) = field.file_name() {
                 if !fname.to_ascii_lowercase().ends_with(".zip") {
@@ -2105,10 +2130,10 @@ async fn upload_restore_backup_handler(
                     ));
                 }
             }
-            let bytes = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::bad_request(format!("Gagal membaca berkas backup: {e}")))?;
+            let bytes = field.bytes().await.map_err(|e| {
+                tracing::warn!("Gagal membaca isi berkas backup: {e}");
+                ApiError::bad_request("Gagal membaca isi berkas backup.")
+            })?;
             if bytes.is_empty() {
                 return Err(ApiError::bad_request("Berkas backup yang diunggah kosong."));
             }
@@ -2117,14 +2142,28 @@ async fn upload_restore_backup_handler(
                     "Ukuran berkas backup melebihi batas maksimal 100 MB.",
                 ));
             }
+            if bytes.len() < 4 || &bytes[0..4] != b"PK\x03\x04" {
+                return Err(ApiError::bad_request(
+                    "Format berkas tidak valid. Unggah arsip backup SakuToko berekstensi .zip.",
+                ));
+            }
             uploaded = Some(bytes.to_vec());
             break;
         }
     }
 
-    let bytes = uploaded.ok_or_else(|| {
+    uploaded.ok_or_else(|| {
         ApiError::bad_request("Berkas backup (.zip) pada kolom \"file\" wajib disertakan.")
-    })?;
+    })
+}
+
+async fn upload_restore_backup_handler(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    multipart: Multipart,
+) -> ApiResult<Json<BackupManifest>> {
+    require_role(&caller, &[UserRole::Owner])?;
+    let bytes = extract_backup_zip_multipart(multipart).await?;
     let manifest = backup::save_and_restore_uploaded_backup(&state.db, &bytes)?;
     state.on_database_restored();
     Ok(Json(manifest))
@@ -2694,7 +2733,7 @@ async fn wifi_staff_pin_handler(
 ) -> ApiResult<Json<Value>> {
     let device_id = caller.device_id.clone().ok_or_else(|| {
         ApiError::bad_request(
-            "Endpoint ini hanya digunakan oleh perangkat HP yang sudah terhubung.",
+            "Fitur ini hanya dapat digunakan dari HP petugas yang sudah terhubung.",
         )
     })?;
     let device = auth::list_paired_devices(&state.db)?
@@ -2966,16 +3005,15 @@ async fn extract_multipart_file(
     field_name: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ApiError> {
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("Gagal membaca data unggahan: {e}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        tracing::warn!("Gagal membaca data unggahan multipart: {e}");
+        ApiError::bad_request("Gagal membaca data unggahan. Coba unggah ulang.")
+    })? {
         if field.name() == Some(field_name) {
-            let bytes = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::bad_request(format!("Gagal membaca isi berkas: {e}")))?;
+            let bytes = field.bytes().await.map_err(|e| {
+                tracing::warn!("Gagal membaca isi berkas unggahan: {e}");
+                ApiError::bad_request("Gagal membaca isi berkas yang diunggah.")
+            })?;
             if bytes.is_empty() {
                 return Err(ApiError::bad_request("Berkas yang diunggah kosong."));
             }

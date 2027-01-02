@@ -132,12 +132,14 @@ impl WifiServerManager {
         }
 
         let bind_addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
-            AppError::Validation(format!("Alamat bind tidak valid ({host}:{port}): {e}"))
+            tracing::error!("Alamat bind jaringan tidak valid ({host}:{port}): {e}");
+            AppError::Validation(format!("Alamat jaringan tidak valid ({host}:{port})."))
         })?;
 
         let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
+            tracing::warn!("Gagal membuka TCP listener pada {host}:{port}: {e}");
             AppError::Io(format!(
-                "Tidak dapat membuka port {port} di {host} (mungkin sudah dipakai aplikasi lain): {e}"
+                "Port {port} tidak dapat digunakan karena sedang dipakai aplikasi lain."
             ))
         })?;
         let actual_port = listener.local_addr()?.port();

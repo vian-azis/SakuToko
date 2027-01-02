@@ -243,7 +243,9 @@ pub fn save_qris_image(data_dir: &Path, bytes: &[u8]) -> AppResult<MediaSaveResu
 
 fn normalize_rel_media_path(raw: &str) -> AppResult<PathBuf> {
     if raw.contains('\0') {
-        return Err(AppError::BadRequest("Path media tidak valid.".to_string()));
+        return Err(AppError::BadRequest(
+            "Lokasi berkas gambar tidak valid.".to_string(),
+        ));
     }
     let slash_norm = raw.trim().replace('\\', "/");
     let stripped = slash_norm
@@ -251,7 +253,9 @@ fn normalize_rel_media_path(raw: &str) -> AppResult<PathBuf> {
         .unwrap_or(&slash_norm)
         .trim_start_matches('/');
     if stripped.is_empty() {
-        return Err(AppError::BadRequest("Path media kosong.".to_string()));
+        return Err(AppError::BadRequest(
+            "Lokasi berkas gambar kosong.".to_string(),
+        ));
     }
 
     let mut clean = PathBuf::new();
@@ -260,7 +264,7 @@ fn normalize_rel_media_path(raw: &str) -> AppResult<PathBuf> {
             Component::Normal(part) => clean.push(part),
             _ => {
                 return Err(AppError::BadRequest(
-                    "Path media mengandung karakter navigasi yang tidak diizinkan.".to_string(),
+                    "Lokasi berkas gambar tidak valid.".to_string(),
                 ));
             }
         }

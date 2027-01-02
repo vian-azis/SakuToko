@@ -92,13 +92,14 @@ pub fn update_store_profile(
             .unwrap_or(&cur.receipt_paper_width);
         if paper_width != "58mm" && paper_width != "80mm" {
             return Err(AppError::Validation(
-                "Lebar kertas struk harus '58mm' atau '80mm'.".to_string(),
+                "Lebar kertas struk harus 58mm atau 80mm.".to_string(),
             ));
         }
         let printer_mode = req.printer_mode.as_deref().unwrap_or(&cur.printer_mode);
         if printer_mode != "browser" && printer_mode != "escpos" {
             return Err(AppError::Validation(
-                "Mode printer harus 'browser' atau 'escpos'.".to_string(),
+                "Mode printer harus cetak lewat browser atau cetak langsung printer struk."
+                    .to_string(),
             ));
         }
         let keep = req
@@ -226,7 +227,7 @@ pub fn set_store_qris_image(
     let clean = rel_path.trim();
     if clean.is_empty() {
         return Err(AppError::Validation(
-            "Path gambar QRIS tidak boleh kosong.".to_string(),
+            "Lokasi gambar QRIS tidak boleh kosong.".to_string(),
         ));
     }
     let now = now_iso();

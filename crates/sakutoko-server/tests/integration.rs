@@ -2812,3 +2812,302 @@ async fn wave1_upload_restore_printers_qris_rbac_and_kasbon_parity() {
 
     let _ = mgr.stop().await;
 }
+
+#[tokio::test]
+async fn wave2_clear_demo_data_and_onboarding_restore_backup() {
+    // 1. Server A (PC lama): onboarding + demo data + bank account + create backup .zip
+    let (mgr_a, base_a, ws_base_a, client) = spawn_test_server().await;
+
+    let ob_a: Value = client
+        .post(format!("{base_a}/api/onboarding/complete"))
+        .json(&json!({
+            "store_name": "Toko Lama Sejahtera",
+            "tagline": "Sejak 2018",
+            "address": "Jl. Pahlawan No. 99",
+            "phone": "081299990000",
+            "owner_name": "Pak Hendra",
+            "owner_username": "hendra",
+            "owner_password": "Password123!",
+            "owner_pin": "123456",
+            "seed_demo": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let owner_token_a = ob_a["token"].as_str().unwrap().to_string();
+
+    // Tambah rekening toko & akun kasir/manajer untuk uji RBAC clear-demo
+    assert_eq!(
+        client
+            .post(format!("{base_a}/api/bank-accounts"))
+            .bearer_auth(&owner_token_a)
+            .json(&json!({
+                "bank_name": "BRI",
+                "account_number": "0011223344",
+                "account_holder": "Pak Hendra",
+                "is_default": true,
+                "is_active": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base_a}/api/users"))
+            .bearer_auth(&owner_token_a)
+            .json(&json!({
+                "username": "manajer_w2",
+                "full_name": "Manajer Wave 2",
+                "role": "MANAGER",
+                "password": "Password123!",
+                "pin": "222222"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let mgr_login: Value = client
+        .post(format!("{base_a}/api/auth/login"))
+        .json(&json!({ "username": "manajer_w2", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mgr_token_a = mgr_login["token"].as_str().unwrap().to_string();
+
+    // Buat backup PC lama sebelum clear-demo
+    let bak: Value = client
+        .post(format!("{base_a}/api/backups"))
+        .bearer_auth(&owner_token_a)
+        .json(&json!({ "note": "Pindah ke PC Kasir Baru" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bak_name = bak["file_name"].as_str().unwrap().to_string();
+    let bak_bytes = client
+        .get(format!("{base_a}/api/backups/download/{bak_name}"))
+        .bearer_auth(&owner_token_a)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+
+    // 2. Uji POST /api/store/clear-demo: Manajer -> 403, Pemilik -> 200 + WS stock_updated
+    assert_eq!(
+        client
+            .post(format!("{base_a}/api/store/clear-demo"))
+            .bearer_auth(&mgr_token_a)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let (mut ws_a, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base_a}/ws?token={owner_token_a}"))
+            .await
+            .expect("connect desktop ws");
+    let _ = tokio::time::timeout(Duration::from_secs(3), ws_a.next()).await;
+
+    let clear_resp = client
+        .post(format!("{base_a}/api/store/clear-demo"))
+        .bearer_auth(&owner_token_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let clear_json: Value = clear_resp.json().await.unwrap();
+    assert_eq!(clear_json["ok"], true);
+
+    // Pastikan event WS stock_updated (reason: clear_demo) terkirim
+    let ws_frame = tokio::time::timeout(Duration::from_secs(3), ws_a.next())
+        .await
+        .expect("ws event timeout")
+        .expect("ws stream")
+        .expect("ws frame");
+    let WsMsg::Text(txt) = ws_frame else {
+        panic!("expected text frame");
+    };
+    let ev: Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(ev["event"], "stock_updated");
+    assert_eq!(ev["reason"], "clear_demo");
+
+    // Produk/kategori/pelanggan/transaksi kosong, tapi profil toko, rekening, users, audit_logs tetap utuh!
+    let prods_after: Value = client
+        .get(format!("{base_a}/api/products"))
+        .bearer_auth(&owner_token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prods_after["total"], 0);
+
+    let store_after: Value = client
+        .get(format!("{base_a}/api/store"))
+        .bearer_auth(&owner_token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(store_after["name"], "Toko Lama Sejahtera");
+
+    let banks_after: Vec<Value> = client
+        .get(format!("{base_a}/api/bank-accounts"))
+        .bearer_auth(&owner_token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(banks_after.len(), 1);
+
+    let audit_after: Value = client
+        .get(format!("{base_a}/api/audit?action=CLEAR_DEMO_DATA"))
+        .bearer_auth(&owner_token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit_after["total"], 1);
+
+    // Server A sudah onboarded -> POST /api/onboarding/restore-backup WAJIB ditolak 403 Forbidden!
+    let blocked_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(bak_bytes.clone()).file_name("lama.zip"),
+    );
+    assert_eq!(
+        client
+            .post(format!("{base_a}/api/onboarding/restore-backup"))
+            .multipart(blocked_form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let _ = mgr_a.stop().await;
+
+    // 3. Server B (PC kasir baru, belum onboarding): pulihkan backup lewat POST /api/onboarding/restore-backup tanpa login!
+    let (mgr_b, base_b, _ws_base_b, client_b) = spawn_test_server().await;
+
+    let ob_status_b: Value = client_b
+        .get(format!("{base_b}/api/onboarding/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ob_status_b["onboarding_completed"], false);
+
+    // Non-ZIP magic ditolak 400 Bad Request
+    let bad_zip_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"BUKAN_ZIP".to_vec()).file_name("rusak.zip"),
+    );
+    assert_eq!(
+        client_b
+            .post(format!("{base_b}/api/onboarding/restore-backup"))
+            .multipart(bad_zip_form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Valid ZIP dari PC lama dipulihkan tanpa header Authorization
+    let restore_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(bak_bytes.clone()).file_name("pc_lama.zip"),
+    );
+    let restore_resp = client_b
+        .post(format!("{base_b}/api/onboarding/restore-backup"))
+        .multipart(restore_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::OK);
+    let manifest_b: Value = restore_resp.json().await.unwrap();
+    assert_eq!(manifest_b["note"], "Pindah ke PC Kasir Baru");
+
+    // Status onboarding sekarang selesai, dan panggilan ulang ke /api/onboarding/restore-backup WAJIB 403!
+    let ob_status_b_after: Value = client_b
+        .get(format!("{base_b}/api/onboarding/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ob_status_b_after["onboarding_completed"], true);
+    assert_eq!(ob_status_b_after["store_name"], "Toko Lama Sejahtera");
+
+    let second_try_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(bak_bytes).file_name("pc_lama_lagi.zip"),
+    );
+    assert_eq!(
+        client_b
+            .post(format!("{base_b}/api/onboarding/restore-backup"))
+            .multipart(second_try_form)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Pengguna dari PC lama bisa langsung login dan melihat seluruh 24 barang demo + rekening BRI
+    let login_b: Value = client_b
+        .post(format!("{base_b}/api/auth/login"))
+        .json(&json!({ "username": "hendra", "password": "Password123!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_b = login_b["token"]
+        .as_str()
+        .expect("token restored")
+        .to_string();
+
+    let prods_b: Value = client_b
+        .get(format!("{base_b}/api/products"))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prods_b["total"], 24);
+
+    let _ = mgr_b.stop().await;
+}

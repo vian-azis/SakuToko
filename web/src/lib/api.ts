@@ -378,6 +378,15 @@ export const api = {
         method: 'POST',
         tauriCmd: 'seed_demo_data',
       }),
+    restoreBackup: (file: File) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      return request<BackupManifest>('/api/onboarding/restore-backup', {
+        method: 'POST',
+        body: fd,
+        skipAuth: true,
+      });
+    },
   },
 
   // Auth
@@ -455,6 +464,11 @@ export const api = {
       request<Record<string, unknown>>('/api/store/seed-demo', {
         method: 'POST',
         tauriCmd: 'seed_demo_data',
+      }),
+    clearDemo: () =>
+      request<{ ok: boolean }>('/api/store/clear-demo', {
+        method: 'POST',
+        tauriCmd: 'clear_demo_data',
       }),
     getLoyaltySettings: (preferDeviceToken = false) =>
       request<LoyaltySettings>('/api/store/loyalty', {

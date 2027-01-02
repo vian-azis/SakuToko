@@ -3,6 +3,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Cell,
   Legend,
   ResponsiveContainer,
   Tooltip,
@@ -10,12 +11,9 @@ import {
   YAxis,
 } from 'recharts';
 import {
-  AlertTriangle,
-  BarChart3,
   Clock,
   Download,
   Eye,
-  FileText,
   Layers,
   Lock,
   Printer,
@@ -26,6 +24,7 @@ import {
   ShoppingBag,
   TrendingUp,
   Users,
+  Wallet,
   XCircle,
 } from 'lucide-react';
 import { api, ApiError, downloadBlob, printHtmlDocument } from '../lib/api';
@@ -60,11 +59,11 @@ import {
   Dialog,
   EmptyState,
   Input,
+  MetricStrip,
   Pagination,
   PinPad,
   Select,
   Skeleton,
-  StatCard,
   TableContainer,
   Tabs,
 } from '../components/ui';
@@ -111,12 +110,12 @@ const TAB_EXPORT_MAP: Record<ReportTab, ExportKind> = {
 };
 
 const TAB_TITLES: Record<ReportTab, string> = {
-  profit_loss: 'Laporan Laba Rugi Bersih',
+  profit_loss: 'Laporan Laba Rugi',
   sales: 'Laporan Penjualan',
-  purchases: 'Laporan Pembelian & Restock',
-  inventory: 'Nilai Stok & Barang Kurang Laku',
+  purchases: 'Laporan Kulakan / Pembelian',
+  inventory: 'Nilai Stok & Barang Jarang Laku',
   shifts: 'Rekap Shift Kasir',
-  debts: 'Laporan Hutang & Piutang',
+  debts: 'Laporan Kasbon & Utang Suplier',
 };
 
 function readReportHashTab(isCashier: boolean): ReportTab {
@@ -171,6 +170,7 @@ export default function ReportsPage({
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, [isCashier]);
+
   const [preset, setPreset] = useState<DatePreset>('month');
   const initialRange = useMemo(() => getPresetRange('month'), []);
   const [dateFrom, setDateFrom] = useState(initialRange.from);
@@ -198,7 +198,10 @@ export default function ReportsPage({
   });
   const [purchasePage, setPurchasePage] = useState(1);
   const [inventory, setInventory] = useState<InventoryValuationReport | null>(null);
-  const [shifts, setShifts] = useState<{ items: CashierShift[]; total: number }>({ items: [], total: 0 });
+  const [shifts, setShifts] = useState<{ items: CashierShift[]; total: number }>({
+    items: [],
+    total: 0,
+  });
   const [shiftPage, setShiftPage] = useState(1);
   const [debts, setDebts] = useState<DebtSummaryReport | null>(null);
 
@@ -309,7 +312,7 @@ export default function ReportsPage({
       addToast({ title: 'Laporan Excel diunduh', description: TAB_TITLES[tab], tone: 'success' });
     } catch (err) {
       addToast({
-        title: 'Gagal export Excel',
+        title: 'Gagal mengunduh Excel',
         description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
         tone: 'error',
       });
@@ -353,7 +356,7 @@ export default function ReportsPage({
     } catch (err) {
       if (detailSeqRef.current !== reqId) return;
       addToast({
-        title: 'Gagal membuka faktur pembelian',
+        title: 'Gagal membuka faktur kulakan',
         description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
         tone: 'error',
       });
@@ -368,7 +371,7 @@ export default function ReportsPage({
     return items.filter(
       (s) =>
         s.invoice_no.toLowerCase().includes(debouncedSalesSearch) ||
-        (s.customer_name || 'umum').toLowerCase().includes(debouncedSalesSearch) ||
+        (s.customer_name || 'pelanggan umum').toLowerCase().includes(debouncedSalesSearch) ||
         s.user_name.toLowerCase().includes(debouncedSalesSearch),
     );
   }, [salesSummary?.items, debouncedSalesSearch]);
@@ -392,8 +395,12 @@ export default function ReportsPage({
   const shiftAuditSummary = useMemo(() => {
     const closed = shifts.items.filter((s) => s.status === 'CLOSED');
     const matched = closed.filter((s) => (s.discrepancy ?? 0) === 0).length;
-    const shortage = closed.filter((s) => (s.discrepancy ?? 0) < 0).reduce((acc, s) => acc + (s.discrepancy ?? 0), 0);
-    const overage = closed.filter((s) => (s.discrepancy ?? 0) > 0).reduce((acc, s) => acc + (s.discrepancy ?? 0), 0);
+    const shortage = closed
+      .filter((s) => (s.discrepancy ?? 0) < 0)
+      .reduce((acc, s) => acc + (s.discrepancy ?? 0), 0);
+    const overage = closed
+      .filter((s) => (s.discrepancy ?? 0) > 0)
+      .reduce((acc, s) => acc + (s.discrepancy ?? 0), 0);
     return { closedCount: closed.length, matched, shortage, overage };
   }, [shifts.items]);
 
@@ -404,15 +411,18 @@ export default function ReportsPage({
     return { grandTotal, paidTotal, debtTotal };
   }, [purchases.items]);
 
-  const waterfallChartData = useMemo(() => {
+  // Distinct semantic colors for Laba Rugi chart bars (Omzet, Harga Modal, Biaya, Laba Bersih)
+  const profitChartData = useMemo(() => {
     if (!profitLoss) return [];
     return [
-      { label: 'Kotor', nilai: profitLoss.gross_sales },
-      { label: 'Bersih', nilai: profitLoss.net_sales },
-      { label: 'HPP', nilai: profitLoss.hpp_total },
-      { label: 'Laba Kotor', nilai: profitLoss.gross_profit },
-      { label: 'Biaya', nilai: profitLoss.operating_expenses },
-      { label: 'Laba Bersih', nilai: profitLoss.net_profit },
+      { label: 'Omzet', nilai: profitLoss.net_sales, color: 'var(--brand)' },
+      { label: 'Harga Modal', nilai: profitLoss.hpp_total, color: 'var(--info)' },
+      { label: 'Biaya', nilai: profitLoss.operating_expenses, color: 'var(--warning)' },
+      {
+        label: 'Laba Bersih',
+        nilai: profitLoss.net_profit,
+        color: profitLoss.net_profit >= 0 ? 'var(--success)' : 'var(--danger)',
+      },
     ];
   }, [profitLoss]);
 
@@ -545,60 +555,97 @@ export default function ReportsPage({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Print-only Letterhead */}
       <div className="print-only mb-4 border-b border-slate-300 pb-3">
-        <h1 className="text-xl font-bold text-black">{store?.name || 'SakuToko'}</h1>
+        <div className="text-xl font-bold text-black">{store?.name || 'SakuToko'}</div>
         {store?.address && <p className="text-xs text-slate-700">{store.address}</p>}
         <p className="mt-1 text-sm font-semibold text-black">{TAB_TITLES[tab]}</p>
         <p className="text-xs text-slate-600">
-          Periode: {dateFrom ? formatDateIndo(dateFrom) : 'Awal'} s/d {dateTo ? formatDateIndo(dateTo) : 'Sekarang'}
+          Periode: {dateFrom ? formatDateIndo(dateFrom) : 'Awal'} s/d{' '}
+          {dateTo ? formatDateIndo(dateTo) : 'Sekarang'}
         </p>
       </div>
 
-      {/* Header */}
-      <div className="no-print flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-[var(--ink)] flex items-center gap-2.5">
-            <BarChart3 className="h-7 w-7 text-[var(--brand)]" aria-hidden="true" />
-            Laporan &amp; Analitik
-          </h1>
-          <p className="mt-1 text-sm text-[var(--ink-muted)]">
-            Laba rugi, penjualan, nilai stok, shift kasir, dan kasbon.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            leftIcon={<RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />}
-            onClick={() => void loadTabData()}
-          >
-            Muat Ulang
-          </Button>
-          <Button
-            variant="outline"
-            leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
-            onClick={handlePrintPage}
-          >
-            Cetak / PDF
-          </Button>
-          <Button
-            variant="primary"
-            loading={exporting}
-            leftIcon={<Download className="h-4 w-4" aria-hidden="true" />}
-            onClick={() => void handleExportExcel()}
-          >
-            Export Excel (.xlsx)
-          </Button>
-        </div>
-      </div>
+      {/* Combined Compact Header: Report Tabs + Period Filter + Actions (no double h1) */}
+      <div className="no-print space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <Tabs<ReportTab>
+            ariaLabel="Jenis laporan"
+            value={tab}
+            onChange={setTab}
+            tabs={[
+              {
+                id: 'profit_loss',
+                label: 'Laba Rugi',
+                icon: <TrendingUp className="h-4 w-4" aria-hidden="true" />,
+                disabled: isCashier,
+              },
+              {
+                id: 'sales',
+                label: 'Penjualan',
+                icon: <Receipt className="h-4 w-4" aria-hidden="true" />,
+              },
+              {
+                id: 'purchases',
+                label: 'Kulakan',
+                icon: <ShoppingBag className="h-4 w-4" aria-hidden="true" />,
+              },
+              {
+                id: 'inventory',
+                label: 'Nilai Stok',
+                icon: <Layers className="h-4 w-4" aria-hidden="true" />,
+              },
+              {
+                id: 'shifts',
+                label: 'Shift Kasir',
+                icon: <Clock className="h-4 w-4" aria-hidden="true" />,
+              },
+              {
+                id: 'debts',
+                label: 'Kasbon & Utang',
+                icon: <Users className="h-4 w-4" aria-hidden="true" />,
+              },
+            ]}
+          />
 
-      {/* Date Preset Bar (shown for date-filtered reports) */}
-      {tabUsesDateFilter ? (
-        <Card padding="sm" className="no-print">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Preset periode laporan">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="icon"
+              title="Muat ulang laporan"
+              aria-label="Muat ulang laporan"
+              onClick={() => void loadTabData()}
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
+              onClick={handlePrintPage}
+            >
+              Cetak
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={exporting}
+              leftIcon={<Download className="h-4 w-4" aria-hidden="true" />}
+              onClick={() => void handleExportExcel()}
+            >
+              Unduh .xlsx
+            </Button>
+          </div>
+        </div>
+
+        {/* Compact inline period filter strip */}
+        {tabUsesDateFilter ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+            <div className="flex flex-wrap gap-1" role="group" aria-label="Preset periode laporan">
               {[
                 { id: 'today', label: 'Hari Ini' },
                 { id: 'yesterday', label: 'Kemarin' },
@@ -606,69 +653,53 @@ export default function ReportsPage({
                 { id: 'month', label: 'Bulan Ini' },
                 { id: 'last_month', label: 'Bulan Lalu' },
                 { id: 'year', label: 'Tahun Ini' },
-                { id: 'custom', label: 'Kustom' },
               ].map((p) => (
-                <Button
+                <button
                   key={p.id}
-                  size="sm"
-                  variant={preset === p.id ? 'primary' : 'secondary'}
+                  type="button"
                   onClick={() => applyPreset(p.id as DatePreset)}
+                  className={`min-h-10 rounded-lg px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                    preset === p.id
+                      ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
+                      : 'text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]'
+                  }`}
                 >
                   {p.label}
-                </Button>
+                </button>
               ))}
             </div>
-            <div className="flex flex-wrap items-end gap-2">
-              <Input
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
                 type="date"
-                label="Dari"
+                aria-label="Tanggal mulai"
                 value={dateFrom}
                 onChange={(e) => {
                   setPreset('custom');
                   setDateFrom(e.target.value);
                   setPurchasePage(1);
                 }}
+                className="min-h-10 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 px-2.5 text-xs text-[var(--ink)]"
               />
-              <Input
+              <span className="text-[var(--ink-subtle)]">s/d</span>
+              <input
                 type="date"
-                label="Sampai"
+                aria-label="Tanggal selesai"
                 value={dateTo}
                 onChange={(e) => {
                   setPreset('custom');
                   setDateTo(e.target.value);
                   setPurchasePage(1);
                 }}
+                className="min-h-10 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 px-2.5 text-xs text-[var(--ink)]"
               />
             </div>
           </div>
-        </Card>
-      ) : (
-        <div className="no-print flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 px-3.5 py-2 text-xs text-[var(--ink-muted)]">
-          <Clock className="h-3.5 w-3.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
-          <span>Menampilkan posisi data terkini per hari ini.</span>
-        </div>
-      )}
-
-      {/* Tabs */}
-      <div className="no-print">
-        <Tabs<ReportTab>
-          ariaLabel="Jenis laporan"
-          value={tab}
-          onChange={setTab}
-          tabs={[
-            {
-              id: 'profit_loss',
-              label: 'Laba Rugi Bersih',
-              icon: <TrendingUp className="h-4 w-4" aria-hidden="true" />,
-              disabled: isCashier,
-            },
-            { id: 'sales', label: 'Penjualan', icon: <Receipt className="h-4 w-4" aria-hidden="true" /> },
-            { id: 'purchases', label: 'Pembelian', icon: <ShoppingBag className="h-4 w-4" aria-hidden="true" /> },
-            { id: 'inventory', label: 'Nilai Stok & Kurang Laku', icon: <Layers className="h-4 w-4" aria-hidden="true" /> },
-            { id: 'shifts', label: 'Shift Kasir', icon: <Clock className="h-4 w-4" aria-hidden="true" /> },
-            { id: 'debts', label: 'Hutang & Piutang', icon: <Users className="h-4 w-4" aria-hidden="true" /> },
-          ]}
-        />
+        ) : (
+          <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)] px-1">
+            <Clock className="h-3.5 w-3.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
+            <span>Menampilkan posisi data terkini per hari ini.</span>
+          </div>
+        )}
       </div>
 
       {/* Error banner */}
@@ -687,176 +718,187 @@ export default function ReportsPage({
       )}
 
       {/* Loading skeleton */}
-      {loading && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
-          <Skeleton className="h-24" />
-          <Skeleton className="h-24" />
-          <Skeleton className="h-24" />
-          <Skeleton className="h-24" />
-        </div>
-      )}
+      {loading && <Skeleton className="h-24 w-full rounded-2xl" />}
 
-      {/* TAB 1: LABA RUGI BERSIH */}
-      {!loading && tab === 'profit_loss' && (
-        isCashier ? (
+      {/* TAB 1: LABA RUGI */}
+      {!loading &&
+        tab === 'profit_loss' &&
+        (isCashier ? (
           <EmptyState
             icon={<Lock className="h-6 w-6" />}
             title="Akses Terbatas"
-            description="Laporan Laba Rugi Bersih hanya dapat dilihat oleh Pemilik atau Manajer toko."
+            description="Laporan Laba Rugi hanya dapat dilihat oleh Pemilik atau Manajer toko."
           />
-        ) : profitLoss && (
-          <div className="space-y-5">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
-              <StatCard
-                label="Penjualan Bersih"
-                value={formatRupiah(profitLoss.net_sales)}
-                sublabel={`${formatNumber(profitLoss.transactions_count)} nota`}
-                tone="info"
-                icon={<Receipt className="h-5 w-5" />}
+        ) : (
+          profitLoss && (
+            <div className="space-y-4">
+              <MetricStrip
+                items={[
+                  {
+                    label: 'Omzet Bersih',
+                    value: formatRupiah(profitLoss.net_sales),
+                    sub: `${formatNumber(profitLoss.transactions_count, 0)} nota`,
+                    tone: 'brand',
+                  },
+                  {
+                    label: 'Laba Kotor',
+                    value: formatRupiah(profitLoss.gross_profit),
+                    sub: `Untung ${profitLoss.gross_margin_percent.toFixed(1)}%`,
+                    tone: profitLoss.gross_profit >= 0 ? 'success' : 'danger',
+                  },
+                  {
+                    label: 'Biaya Operasional',
+                    value: formatRupiah(profitLoss.operating_expenses),
+                    sub:
+                      profitLoss.other_income > 0
+                        ? `Pemasukan lain ${formatRupiah(profitLoss.other_income)}`
+                        : 'Listrik, gaji, kemasan, dll.',
+                    tone: 'warning',
+                    onClick: onNavigate ? () => onNavigate('cash') : undefined,
+                  },
+                  {
+                    label: 'Laba Bersih',
+                    value: formatRupiah(profitLoss.net_profit),
+                    sub: `Untung bersih ${profitLoss.net_margin_percent.toFixed(1)}%`,
+                    tone: profitLoss.net_profit >= 0 ? 'success' : 'danger',
+                  },
+                ]}
               />
-              <StatCard
-                label="Laba Kotor"
-                value={formatRupiah(profitLoss.gross_profit)}
-                sublabel={`Margin ${profitLoss.gross_margin_percent.toFixed(1)}%`}
-                tone="brand"
-                icon={<TrendingUp className="h-5 w-5" />}
-              />
-              <StatCard
-                label="Biaya Operasional"
-                value={formatRupiah(profitLoss.operating_expenses)}
-                sublabel={`Lain-lain: ${formatRupiah(profitLoss.other_income)}`}
-                tone="warning"
-                icon={<FileText className="h-5 w-5" />}
-              />
-              <StatCard
-                label="Laba Bersih"
-                value={formatRupiah(profitLoss.net_profit)}
-                sublabel={`Margin ${profitLoss.net_margin_percent.toFixed(1)}%`}
-                tone={profitLoss.net_profit >= 0 ? 'success' : 'danger'}
-                icon={<TrendingUp className="h-5 w-5" />}
-              />
-            </div>
 
-            <div className="grid grid-cols-1 gap-5 xl:grid-cols-5">
-              {/* Waterfall Card */}
-              <Card className="xl:col-span-2">
-                <CardHeader
-                  title="Rincian Laba Rugi"
-                  subtitle={`${formatDateIndo(profitLoss.period_from)} - ${formatDateIndo(profitLoss.period_to)}`}
-                />
-                <dl className="divide-y divide-[var(--border)] text-sm">
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--ink-muted)]">Penjualan Kotor</dt>
-                    <dd className="font-semibold tabular-nums text-[var(--ink)]">{formatRupiah(profitLoss.gross_sales)}</dd>
-                  </div>
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--ink-muted)]">− Diskon Item</dt>
-                    <dd className="tabular-nums text-[var(--danger)]">− {formatRupiah(profitLoss.item_discounts)}</dd>
-                  </div>
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--ink-muted)]">− Diskon Nota</dt>
-                    <dd className="tabular-nums text-[var(--danger)]">− {formatRupiah(profitLoss.cart_discounts)}</dd>
-                  </div>
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--ink-muted)]">− Retur Penjualan</dt>
-                    <dd className="tabular-nums text-[var(--danger)]">− {formatRupiah(profitLoss.returns_total)}</dd>
-                  </div>
-                  <div className="flex items-center justify-between bg-[var(--surface-muted)]/70 px-2.5 py-2.5 font-bold rounded-lg my-1">
-                    <dt className="text-[var(--ink)]">= Penjualan Bersih</dt>
-                    <dd className="tabular-nums text-[var(--ink)]">{formatRupiah(profitLoss.net_sales)}</dd>
-                  </div>
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--ink-muted)]">− HPP (Harga Pokok Penjualan)</dt>
-                    <dd className="tabular-nums text-[var(--danger)]">− {formatRupiah(profitLoss.hpp_total)}</dd>
-                  </div>
-                  <div className="flex items-center justify-between bg-[var(--brand-soft)] px-2.5 py-2.5 font-bold rounded-lg my-1">
-                    <dt className="text-[var(--ink)]">= Laba Kotor ({profitLoss.gross_margin_percent.toFixed(1)}%)</dt>
-                    <dd className="tabular-nums text-[var(--brand)]">{formatRupiah(profitLoss.gross_profit)}</dd>
-                  </div>
-                  {profitLoss.other_income > 0 && (
-                    <div className="flex items-center justify-between py-2.5">
-                      <dt className="text-[var(--ink-muted)]">+ Pendapatan Lain</dt>
-                      <dd className="tabular-nums text-[var(--success)]">+ {formatRupiah(profitLoss.other_income)}</dd>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--ink-muted)]">− Biaya Operasional</dt>
-                    <dd className="tabular-nums text-[var(--danger)]">− {formatRupiah(profitLoss.operating_expenses)}</dd>
-                  </div>
-                  <div
-                    className={`flex items-center justify-between px-3 py-3 font-extrabold rounded-xl mt-2 text-base ${
-                      profitLoss.net_profit >= 0
-                        ? 'bg-[var(--success-soft)] text-[var(--success)]'
-                        : 'bg-[var(--danger-soft)] text-[var(--danger)]'
-                    }`}
-                  >
-                    <dt>= Laba Bersih ({profitLoss.net_margin_percent.toFixed(1)}%)</dt>
-                    <dd className="tabular-nums">{formatRupiah(profitLoss.net_profit)}</dd>
-                  </div>
-                </dl>
-                {profitLoss.tax_collected > 0 && (
-                  <p className="mt-3 text-xs text-[var(--ink-subtle)]">
-                    Catatan: PPN terkumpul sebesar <strong className="tabular-nums">{formatRupiah(profitLoss.tax_collected)}</strong> dicatat terpisah dan tidak dihitung sebagai laba.
-                  </p>
-                )}
-              </Card>
-
-              {/* Charts */}
-              <div className="xl:col-span-3 space-y-5">
-                <Card>
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-5">
+                {/* Waterfall Card */}
+                <Card className="xl:col-span-2">
                   <CardHeader
-                    title="Grafik Komponen Laba Rugi"
-                    subtitle="Perbandingan omzet, HPP, biaya operasional, dan laba bersih"
+                    title="Rincian Laba Rugi"
+                    subtitle={`${formatDateIndo(profitLoss.period_from)} s.d. ${formatDateIndo(profitLoss.period_to)}`}
+                    action={
+                      onNavigate && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="no-print"
+                          leftIcon={<Wallet className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => onNavigate('cash')}
+                        >
+                          + Catat Pengeluaran
+                        </Button>
+                      )
+                    }
                   />
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={waterfallChartData} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                        <XAxis dataKey="label" tick={{ fill: 'var(--ink-muted)', fontSize: 12 }} />
-                        <YAxis
-                          tickFormatter={(v) => formatRupiahCompact(Number(v)).replace('Rp ', '')}
-                          tick={{ fill: 'var(--ink-muted)', fontSize: 11 }}
-                          width={58}
-                        />
-                        <Tooltip
-                          formatter={(v) => formatRupiah(Number(v))}
-                          contentStyle={{
-                            backgroundColor: 'var(--surface)',
-                            border: '1px solid var(--border)',
-                            borderRadius: '10px',
-                            color: 'var(--ink)',
-                          }}
-                          labelStyle={{ color: 'var(--ink)', fontWeight: 700 }}
-                          itemStyle={{ color: 'var(--ink-muted)' }}
-                        />
-                        <Bar dataKey="nilai" name="Nominal (Rp)" fill="var(--brand)" radius={[6, 6, 0, 0]} />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
+                  <dl className="divide-y divide-[var(--border)] text-sm">
+                    <div className="flex items-center justify-between py-2">
+                      <dt className="text-[var(--ink-muted)]">Penjualan Kotor</dt>
+                      <dd className="font-semibold tabular-nums text-[var(--ink)]">
+                        {formatRupiah(profitLoss.gross_sales)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between py-2">
+                      <dt className="text-[var(--ink-muted)]">- Diskon Barang</dt>
+                      <dd className="tabular-nums text-[var(--danger)]">
+                        - {formatRupiah(profitLoss.item_discounts)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between py-2">
+                      <dt className="text-[var(--ink-muted)]">- Diskon Nota</dt>
+                      <dd className="tabular-nums text-[var(--danger)]">
+                        - {formatRupiah(profitLoss.cart_discounts)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between py-2">
+                      <dt className="text-[var(--ink-muted)]">- Retur Penjualan</dt>
+                      <dd className="tabular-nums text-[var(--danger)]">
+                        - {formatRupiah(profitLoss.returns_total)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between bg-[var(--surface-muted)]/70 px-2.5 py-2 font-bold rounded-lg my-1">
+                      <dt className="text-[var(--ink)]">= Omzet Bersih</dt>
+                      <dd className="tabular-nums text-[var(--ink)]">
+                        {formatRupiah(profitLoss.net_sales)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between py-2">
+                      <dt className="text-[var(--ink-muted)]">- Harga Modal</dt>
+                      <dd className="tabular-nums text-[var(--danger)]">
+                        - {formatRupiah(profitLoss.hpp_total)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between bg-[var(--brand-soft)] px-2.5 py-2 font-bold rounded-lg my-1">
+                      <dt className="text-[var(--ink)]">
+                        = Laba Kotor ({profitLoss.gross_margin_percent.toFixed(1)}%)
+                      </dt>
+                      <dd className="tabular-nums text-[var(--brand)]">
+                        {formatRupiah(profitLoss.gross_profit)}
+                      </dd>
+                    </div>
+                    {profitLoss.other_income > 0 && (
+                      <div className="flex items-center justify-between py-2">
+                        <dt className="text-[var(--ink-muted)]">+ Pemasukan Lain</dt>
+                        <dd className="tabular-nums text-[var(--success)]">
+                          + {formatRupiah(profitLoss.other_income)}
+                        </dd>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between py-2">
+                      <dt className="text-[var(--ink-muted)]">- Biaya Operasional</dt>
+                      <dd className="tabular-nums text-[var(--danger)]">
+                        - {formatRupiah(profitLoss.operating_expenses)}
+                      </dd>
+                    </div>
+                    <div
+                      className={`flex items-center justify-between px-3 py-2.5 font-extrabold rounded-xl mt-2 text-base ${
+                        profitLoss.net_profit >= 0
+                          ? 'bg-[var(--success-soft)] text-[var(--success)]'
+                          : 'bg-[var(--danger-soft)] text-[var(--danger)]'
+                      }`}
+                    >
+                      <dt>= Laba Bersih ({profitLoss.net_margin_percent.toFixed(1)}%)</dt>
+                      <dd className="tabular-nums">{formatRupiah(profitLoss.net_profit)}</dd>
+                    </div>
+                  </dl>
+                  {profitLoss.tax_collected > 0 && (
+                    <p className="mt-3 text-xs text-[var(--ink-subtle)]">
+                      PPN terkumpul sebesar{' '}
+                      <strong className="tabular-nums">
+                        {formatRupiah(profitLoss.tax_collected)}
+                      </strong>{' '}
+                      dicatat terpisah dan tidak dihitung sebagai laba.
+                    </p>
+                  )}
                 </Card>
 
-                {profitLoss.daily_series.length > 0 && (
+                {/* Charts */}
+                <div className="xl:col-span-3 space-y-4">
                   <Card>
                     <CardHeader
-                      title="Tren Harian Omzet vs Laba Kotor"
-                      subtitle="Pergerakan penjualan harian selama periode terpilih"
+                      title="Komposisi Laba Rugi"
+                      subtitle="Perbandingan Omzet, Harga Modal, Biaya, dan Laba Bersih"
                     />
-                    <div className="h-64 w-full">
+                    <div className="h-60 w-full">
                       <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={profitLoss.daily_series} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                        <BarChart
+                          data={profitChartData}
+                          margin={{ top: 8, right: 12, left: 0, bottom: 4 }}
+                        >
+                          <CartesianGrid
+                            strokeDasharray="3 3"
+                            stroke="var(--border)"
+                            vertical={false}
+                          />
                           <XAxis
-                            dataKey="date"
-                            tickFormatter={(v) => String(v).slice(5)}
-                            tick={{ fill: 'var(--ink-muted)', fontSize: 11 }}
+                            dataKey="label"
+                            tick={{ fill: 'var(--ink-muted)', fontSize: 12 }}
+                            axisLine={false}
+                            tickLine={false}
                           />
                           <YAxis
                             tickFormatter={(v) => formatRupiahCompact(Number(v)).replace('Rp ', '')}
                             tick={{ fill: 'var(--ink-muted)', fontSize: 11 }}
+                            axisLine={false}
+                            tickLine={false}
                             width={58}
                           />
                           <Tooltip
-                            formatter={(v) => formatRupiah(Number(v))}
+                            formatter={(v) => [formatRupiah(Number(v)), 'Nominal']}
                             contentStyle={{
                               backgroundColor: 'var(--surface)',
                               border: '1px solid var(--border)',
@@ -866,95 +908,184 @@ export default function ReportsPage({
                             labelStyle={{ color: 'var(--ink)', fontWeight: 700 }}
                             itemStyle={{ color: 'var(--ink-muted)' }}
                           />
-                          <Legend />
-                          <Bar dataKey="revenue" name="Omzet" fill="var(--brand)" radius={[4, 4, 0, 0]} />
-                          <Bar dataKey="gross_profit" name="Laba Kotor" fill="var(--success)" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="nilai" radius={[6, 6, 0, 0]}>
+                            {profitChartData.map((entry, idx) => (
+                              <Cell key={`bar-${idx}`} fill={entry.color} />
+                            ))}
+                          </Bar>
                         </BarChart>
                       </ResponsiveContainer>
                     </div>
                   </Card>
-                )}
-              </div>
-            </div>
 
-            {profitLoss.expense_breakdown.length > 0 && (
-              <Card>
-                <CardHeader title="Rincian Biaya Operasional per Kategori" />
-                <TableContainer caption="Rincian biaya operasional">
-                  <thead>
-                    <tr>
-                      <th>Kategori Biaya</th>
-                      <th className="text-right">Total Nominal</th>
-                      <th className="text-right">Porsi %</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {profitLoss.expense_breakdown.map((row) => {
-                      const pct =
-                        profitLoss.operating_expenses > 0
-                          ? (row.amount / profitLoss.operating_expenses) * 100
-                          : 0;
-                      return (
-                        <tr key={row.category}>
-                          <td className="font-medium text-[var(--ink)]">{row.category}</td>
-                          <td className="text-right tabular-nums">{formatRupiah(row.amount)}</td>
-                          <td className="text-right tabular-nums text-[var(--ink-muted)]">{pct.toFixed(1)}%</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </TableContainer>
-              </Card>
-            )}
-          </div>
-        )
-      )}
+                  {profitLoss.daily_series.length > 0 && (
+                    <Card>
+                      <CardHeader
+                        title="Tren Harian Omzet vs Laba Kotor"
+                        subtitle="Pergerakan penjualan harian selama periode terpilih"
+                      />
+                      <div className="h-56 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart
+                            data={profitLoss.daily_series}
+                            margin={{ top: 8, right: 12, left: 0, bottom: 4 }}
+                          >
+                            <CartesianGrid
+                              strokeDasharray="3 3"
+                              stroke="var(--border)"
+                              vertical={false}
+                            />
+                            <XAxis
+                              dataKey="date"
+                              tickFormatter={(v) => String(v).slice(5)}
+                              tick={{ fill: 'var(--ink-muted)', fontSize: 11 }}
+                              axisLine={false}
+                              tickLine={false}
+                            />
+                            <YAxis
+                              tickFormatter={(v) =>
+                                formatRupiahCompact(Number(v)).replace('Rp ', '')
+                              }
+                              tick={{ fill: 'var(--ink-muted)', fontSize: 11 }}
+                              axisLine={false}
+                              tickLine={false}
+                              width={58}
+                            />
+                            <Tooltip
+                              formatter={(v) => formatRupiah(Number(v))}
+                              contentStyle={{
+                                backgroundColor: 'var(--surface)',
+                                border: '1px solid var(--border)',
+                                borderRadius: '10px',
+                                color: 'var(--ink)',
+                              }}
+                              labelStyle={{ color: 'var(--ink)', fontWeight: 700 }}
+                              itemStyle={{ color: 'var(--ink-muted)' }}
+                            />
+                            <Legend />
+                            <Bar
+                              dataKey="revenue"
+                              name="Omzet"
+                              fill="var(--brand)"
+                              radius={[4, 4, 0, 0]}
+                            />
+                            <Bar
+                              dataKey="gross_profit"
+                              name="Laba Kotor"
+                              fill="var(--success)"
+                              radius={[4, 4, 0, 0]}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </Card>
+                  )}
+                </div>
+              </div>
+
+              {profitLoss.expense_breakdown.length > 0 && (
+                <Card>
+                  <CardHeader
+                    title="Rincian Biaya Operasional"
+                    action={
+                      onNavigate && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="no-print"
+                          onClick={() => onNavigate('cash')}
+                        >
+                          Buka Kas &amp; Pengeluaran
+                        </Button>
+                      )
+                    }
+                  />
+                  <TableContainer
+                    caption="Rincian biaya operasional"
+                    className="border-0 rounded-none"
+                  >
+                    <thead>
+                      <tr>
+                        <th>Kategori Biaya</th>
+                        <th className="text-right">Total Nominal</th>
+                        <th className="text-right">Porsi %</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {profitLoss.expense_breakdown.map((row) => {
+                        const pct =
+                          profitLoss.operating_expenses > 0
+                            ? (row.amount / profitLoss.operating_expenses) * 100
+                            : 0;
+                        return (
+                          <tr key={row.category}>
+                            <td className="font-medium text-[var(--ink)]">{row.category}</td>
+                            <td className="text-right tabular-nums">{formatRupiah(row.amount)}</td>
+                            <td className="text-right tabular-nums text-[var(--ink-muted)]">
+                              {pct.toFixed(1)}%
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </TableContainer>
+                </Card>
+              )}
+            </div>
+          )
+        ))}
 
       {/* TAB 2: PENJUALAN */}
       {!loading && tab === 'sales' && salesSummary && (
-        <div className="space-y-5">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
-            <StatCard
-              label="Total Transaksi"
-              value={formatNumber(salesSummary.transactions_count)}
-              sublabel={`Diskon: ${formatRupiah(salesSummary.discounts_total)}`}
-              tone="info"
-            />
-            <StatCard
-              label="Penjualan Bersih"
-              value={formatRupiah(salesSummary.net_sales)}
-              sublabel={`Retur: ${formatRupiah(salesSummary.returns_total)}`}
-              tone="brand"
-            />
-            <StatCard
-              label="Tunai / Transfer / QRIS"
-              value={formatRupiah(salesSummary.cash_total + salesSummary.transfer_total + salesSummary.qris_total)}
-              sublabel={`Kasbon: ${formatRupiah(salesSummary.debt_total)}`}
-              tone="success"
-            />
-            {!isCashier && (
-              <StatCard
-                label="Laba Kotor"
-                value={formatRupiah(salesSummary.gross_profit)}
-                sublabel={`PPN: ${formatRupiah(salesSummary.tax_total)}`}
-                tone="success"
-              />
-            )}
-          </div>
+        <div className="space-y-4">
+          <MetricStrip
+            items={[
+              {
+                label: 'Total Nota',
+                value: formatNumber(salesSummary.transactions_count, 0),
+                sub: `Diskon ${formatRupiah(salesSummary.discounts_total)}`,
+              },
+              {
+                label: 'Omzet Bersih',
+                value: formatRupiah(salesSummary.net_sales),
+                sub: `Retur ${formatRupiah(salesSummary.returns_total)}`,
+                tone: 'brand',
+              },
+              {
+                label: 'Tunai / Transfer / QRIS',
+                value: formatRupiah(
+                  salesSummary.cash_total + salesSummary.transfer_total + salesSummary.qris_total,
+                ),
+                sub: `Kasbon ${formatRupiah(salesSummary.debt_total)}`,
+                tone: 'success',
+              },
+              ...(!isCashier
+                ? [
+                    {
+                      label: 'Laba Kotor',
+                      value: formatRupiah(salesSummary.gross_profit),
+                      sub:
+                        salesSummary.tax_total > 0
+                          ? `PPN ${formatRupiah(salesSummary.tax_total)}`
+                          : 'Sebelum biaya operasional',
+                      tone: 'success' as const,
+                    },
+                  ]
+                : []),
+            ]}
+          />
 
-          <Card padding="sm">
-            <div className="flex flex-wrap gap-3 text-xs">
-              <Badge tone="success">Tunai: {formatRupiah(salesSummary.cash_total)}</Badge>
-              <Badge tone="info">Transfer: {formatRupiah(salesSummary.transfer_total)}</Badge>
-              <Badge tone="brand">QRIS: {formatRupiah(salesSummary.qris_total)}</Badge>
-              <Badge tone="warning">Kasbon: {formatRupiah(salesSummary.debt_total)}</Badge>
-            </div>
-          </Card>
+          <div className="flex flex-wrap gap-2 text-xs">
+            <Badge tone="success">Tunai: {formatRupiah(salesSummary.cash_total)}</Badge>
+            <Badge tone="info">Transfer: {formatRupiah(salesSummary.transfer_total)}</Badge>
+            <Badge tone="brand">QRIS: {formatRupiah(salesSummary.qris_total)}</Badge>
+            <Badge tone="warning">Kasbon: {formatRupiah(salesSummary.debt_total)}</Badge>
+          </div>
 
           <Card>
             <CardHeader
               title="Daftar Transaksi Penjualan"
-              subtitle={`Menampilkan ${filteredSalesItems.length} dari ${salesSummary.items.length} nota pada periode terpilih`}
+              subtitle={`Menampilkan ${filteredSalesItems.length} dari ${salesSummary.items.length} nota`}
               action={
                 <Input
                   type="search"
@@ -963,14 +1094,17 @@ export default function ReportsPage({
                   placeholder="Cari no. nota, pelanggan, kasir..."
                   leftAddon={<Search className="h-3.5 w-3.5" aria-hidden="true" />}
                   wrapperClassName="w-60 no-print"
-                  className="min-h-9 text-xs"
                 />
               }
             />
             {filteredSalesItems.length === 0 ? (
               <EmptyState
                 icon={<Receipt className="h-6 w-6" />}
-                title={salesSummary.items.length === 0 ? 'Belum ada transaksi' : 'Tidak ada nota yang cocok'}
+                title={
+                  salesSummary.items.length === 0
+                    ? 'Belum ada transaksi'
+                    : 'Tidak ada nota yang cocok'
+                }
                 description={
                   salesSummary.items.length === 0
                     ? 'Tidak ada penjualan pada rentang tanggal yang dipilih.'
@@ -978,7 +1112,11 @@ export default function ReportsPage({
                 }
               />
             ) : (
-              <TableContainer caption="Tabel transaksi penjualan" maxHeightClass="max-h-[480px]">
+              <TableContainer
+                caption="Tabel transaksi penjualan"
+                maxHeightClass="max-h-[480px]"
+                className="border-0 rounded-none"
+              >
                 <thead>
                   <tr>
                     <th>No. Nota</th>
@@ -987,7 +1125,7 @@ export default function ReportsPage({
                     <th>Kasir</th>
                     <th>Status</th>
                     <th className="text-right">Total</th>
-                    <th className="text-right">Hutang</th>
+                    <th className="text-right">Kasbon</th>
                     <th className="text-right no-print">Aksi</th>
                   </tr>
                 </thead>
@@ -998,10 +1136,12 @@ export default function ReportsPage({
                       <td className="whitespace-nowrap text-xs text-[var(--ink-muted)]">
                         {formatDateTimeIndo(sale.created_at)}
                       </td>
-                      <td>{sale.customer_name || 'Umum'}</td>
+                      <td>{sale.customer_name || 'Pelanggan Umum'}</td>
                       <td className="text-xs text-[var(--ink-muted)]">{sale.user_name}</td>
                       <td>{saleStatusBadge(sale.status, sale.debt_amount)}</td>
-                      <td className="text-right font-semibold tabular-nums">{formatRupiah(sale.grand_total)}</td>
+                      <td className="text-right font-semibold tabular-nums">
+                        {formatRupiah(sale.grand_total)}
+                      </td>
                       <td className="text-right tabular-nums text-[var(--warning)]">
                         {sale.debt_amount > 0 ? formatRupiah(sale.debt_amount) : '-'}
                       </td>
@@ -1018,11 +1158,12 @@ export default function ReportsPage({
                           </Button>
                           <Button
                             variant="ghost"
-                            size="sm"
+                            size="icon"
+                            className="h-10 w-10"
                             aria-label={`Cetak struk ${sale.invoice_no}`}
                             onClick={() => void handlePrintSaleReceipt(sale.id, '80mm')}
                           >
-                            <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                            <Printer className="h-4 w-4" aria-hidden="true" />
                           </Button>
                         </div>
                       </td>
@@ -1035,42 +1176,61 @@ export default function ReportsPage({
         </div>
       )}
 
-      {/* TAB 3: PEMBELIAN */}
+      {/* TAB 3: KULAKAN / PEMBELIAN */}
       {!loading && tab === 'purchases' && (
-        <div className="space-y-5">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <StatCard label="Total Faktur (Halaman Ini)" value={formatNumber(purchases.items.length)} sublabel={`Total semua: ${purchases.total}`} tone="info" />
-            <StatCard label="Nilai Pembelian (Halaman Ini)" value={formatRupiah(purchaseSummary.grandTotal)} tone="brand" />
-            <StatCard label="Sisa Hutang (Halaman Ini)" value={formatRupiah(purchaseSummary.debtTotal)} sublabel={`Terbayar: ${formatRupiah(purchaseSummary.paidTotal)}`} tone={purchaseSummary.debtTotal > 0 ? 'warning' : 'success'} />
-          </div>
+        <div className="space-y-4">
+          <MetricStrip
+            items={[
+              {
+                label: 'Total Faktur',
+                value: formatNumber(purchases.items.length, 0),
+                sub: `Dari total ${purchases.total} faktur`,
+              },
+              {
+                label: 'Nilai Kulakan',
+                value: formatRupiah(purchaseSummary.grandTotal),
+                sub: 'Pada halaman ini',
+                tone: 'brand',
+              },
+              {
+                label: 'Sisa Utang Suplier',
+                value: formatRupiah(purchaseSummary.debtTotal),
+                sub: `Terbayar ${formatRupiah(purchaseSummary.paidTotal)}`,
+                tone: purchaseSummary.debtTotal > 0 ? 'warning' : 'success',
+              },
+            ]}
+          />
 
           <Card>
-            <CardHeader title="Riwayat Pembelian / Restock" />
+            <CardHeader title="Riwayat Kulakan / Pembelian" />
             {purchases.items.length === 0 ? (
               <EmptyState
                 icon={<ShoppingBag className="h-6 w-6" />}
-                title="Belum ada pembelian"
-                description="Catat faktur restock di menu Stok & Pembelian."
+                title="Belum ada catatan kulakan"
+                description="Catat faktur kulakan di menu Stok & Kulakan."
                 action={
                   onNavigate && (
                     <Button variant="primary" onClick={() => onNavigate('inventory')}>
-                      Buka Pembelian
+                      Buka Stok &amp; Kulakan
                     </Button>
                   )
                 }
               />
             ) : (
               <>
-                <TableContainer caption="Tabel laporan pembelian">
+                <TableContainer
+                  caption="Tabel laporan kulakan"
+                  className="border-0 rounded-none"
+                >
                   <thead>
                     <tr>
-                      <th>No. Pembelian</th>
+                      <th>No. Kulakan</th>
                       <th>Tanggal</th>
                       <th>Suplier</th>
                       <th>Faktur Ref</th>
                       <th>Metode</th>
                       <th className="text-right">Total</th>
-                      <th className="text-right">Hutang</th>
+                      <th className="text-right">Utang</th>
                       <th className="text-right no-print">Aksi</th>
                     </tr>
                   </thead>
@@ -1085,10 +1245,14 @@ export default function ReportsPage({
                         <td className="text-xs font-mono">{p.invoice_ref || '-'}</td>
                         <td>
                           <Badge tone={p.payment_method === 'DEBT' ? 'warning' : 'success'}>
-                            {p.payment_method === 'DEBT' ? 'Tempo' : paymentMethodLabel(p.payment_method)}
+                            {p.payment_method === 'DEBT'
+                              ? 'Tempo'
+                              : paymentMethodLabel(p.payment_method)}
                           </Badge>
                         </td>
-                        <td className="text-right font-semibold tabular-nums">{formatRupiah(p.grand_total)}</td>
+                        <td className="text-right font-semibold tabular-nums">
+                          {formatRupiah(p.grand_total)}
+                        </td>
                         <td className="text-right tabular-nums text-[var(--warning)]">
                           {p.debt_amount > 0 ? formatRupiah(p.debt_amount) : '-'}
                         </td>
@@ -1120,30 +1284,54 @@ export default function ReportsPage({
         </div>
       )}
 
-      {/* TAB 4: VALUASI STOK & SLOW-MOVING */}
+      {/* TAB 4: NILAI STOK & BARANG JARANG LAKU */}
       {!loading && tab === 'inventory' && inventory && (
-        <div className="space-y-5">
-          <div className="grid grid-cols-2 gap-3 xl:grid-cols-3">
-            <StatCard label="Total SKU Aktif" value={formatNumber(inventory.total_sku)} sublabel={`Total unit: ${formatNumber(inventory.total_units)}`} tone="info" />
-            {!isCashier && (
-              <StatCard label="Nilai Modal Stok (HPP)" value={formatRupiah(inventory.total_cost_value)} tone="brand" />
-            )}
-            <StatCard label="Nilai Jual Potensial" value={formatRupiah(inventory.total_sell_value)} tone="success" />
-            {!isCashier && (
-              <StatCard label="Potensi Laba Kotor" value={formatRupiah(inventory.potential_profit)} tone="success" />
-            )}
-            <StatCard label="Stok Menipis" value={formatNumber(inventory.low_stock_count)} tone={inventory.low_stock_count > 0 ? 'warning' : 'neutral'} />
-            <StatCard label="Stok Habis" value={formatNumber(inventory.out_of_stock_count)} tone={inventory.out_of_stock_count > 0 ? 'danger' : 'neutral'} />
-          </div>
+        <div className="space-y-4">
+          <MetricStrip
+            items={[
+              {
+                label: 'Barang Aktif',
+                value: formatNumber(inventory.total_sku, 0),
+                sub: `${formatNumber(inventory.total_units)} unit total`,
+              },
+              ...(!isCashier
+                ? [
+                    {
+                      label: 'Nilai Modal Stok',
+                      value: formatRupiah(inventory.total_cost_value),
+                      tone: 'brand' as const,
+                    },
+                  ]
+                : []),
+              {
+                label: 'Nilai Jual Potensial',
+                value: formatRupiah(inventory.total_sell_value),
+                sub: !isCashier
+                  ? `Potensi untung ${formatRupiah(inventory.potential_profit)}`
+                  : undefined,
+                tone: 'success',
+              },
+              {
+                label: 'Stok Menipis / Habis',
+                value: `${formatNumber(inventory.low_stock_count, 0)} / ${formatNumber(inventory.out_of_stock_count, 0)}`,
+                tone:
+                  inventory.out_of_stock_count > 0
+                    ? 'danger'
+                    : inventory.low_stock_count > 0
+                      ? 'warning'
+                      : 'success',
+              },
+            ]}
+          />
 
           <Card>
             <CardHeader
-              title="Barang Kurang Laku"
-              subtitle="Barang dengan stok mengendap dan jarang terjual, pertimbangkan promo atau paket bundling"
+              title="Barang Jarang Laku"
+              subtitle="Barang dengan stok mengendap dan jarang terjual, pertimbangkan promo atau paket"
               action={
                 onNavigate && (
                   <Button variant="outline" size="sm" onClick={() => onNavigate('products')}>
-                    Kelola Produk
+                    Kelola Barang
                   </Button>
                 )
               }
@@ -1151,17 +1339,20 @@ export default function ReportsPage({
             {inventory.slow_moving.length === 0 ? (
               <EmptyState
                 icon={<Layers className="h-6 w-6" />}
-                title="Perputaran stok sangat baik!"
-                description="Belum ada barang kurang laku yang terdeteksi."
+                title="Perputaran stok sangat baik"
+                description="Belum ada barang jarang laku yang terdeteksi."
               />
             ) : (
-              <TableContainer caption="Tabel produk slow moving">
+              <TableContainer
+                caption="Tabel barang jarang laku"
+                className="border-0 rounded-none"
+              >
                 <thead>
                   <tr>
-                    <th>SKU</th>
-                    <th>Nama Produk</th>
+                    <th>Kode Barang</th>
+                    <th>Nama Barang</th>
                     <th className="text-right">Stok Tersedia</th>
-                    {!isCashier && <th className="text-right">Nilai Mengendap (HPP)</th>}
+                    {!isCashier && <th className="text-right">Nilai Modal Tertahan</th>}
                     <th>Terakhir Terjual</th>
                   </tr>
                 </thead>
@@ -1179,7 +1370,7 @@ export default function ReportsPage({
                         </td>
                       )}
                       <td className="text-xs text-[var(--ink-muted)]">
-                        {row.last_sold_at ? formatDateIndo(row.last_sold_at) : 'Belum pernah terjual'}
+                        {row.last_sold_at ? formatDateIndo(row.last_sold_at) : 'Belum pernah'}
                       </td>
                     </tr>
                   ))}
@@ -1192,24 +1383,26 @@ export default function ReportsPage({
 
       {/* TAB 5: SHIFT KASIR */}
       {!loading && tab === 'shifts' && (
-        <div className="space-y-5">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <StatCard
-              label="Shift Ditutup & Cocok"
-              value={`${shiftAuditSummary.matched} / ${shiftAuditSummary.closedCount}`}
-              tone="success"
-            />
-            <StatCard
-              label="Total Selisih Kurang"
-              value={formatRupiah(shiftAuditSummary.shortage)}
-              tone={shiftAuditSummary.shortage < 0 ? 'danger' : 'neutral'}
-            />
-            <StatCard
-              label="Total Selisih Lebih"
-              value={formatRupiah(shiftAuditSummary.overage)}
-              tone={shiftAuditSummary.overage > 0 ? 'warning' : 'neutral'}
-            />
-          </div>
+        <div className="space-y-4">
+          <MetricStrip
+            items={[
+              {
+                label: 'Shift Ditutup & Cocok',
+                value: `${shiftAuditSummary.matched} / ${shiftAuditSummary.closedCount}`,
+                tone: 'success',
+              },
+              {
+                label: 'Total Selisih Kurang',
+                value: formatRupiah(shiftAuditSummary.shortage),
+                tone: shiftAuditSummary.shortage < 0 ? 'danger' : 'default',
+              },
+              {
+                label: 'Total Selisih Lebih',
+                value: formatRupiah(shiftAuditSummary.overage),
+                tone: shiftAuditSummary.overage > 0 ? 'warning' : 'default',
+              },
+            ]}
+          />
 
           <Card>
             <CardHeader title="Rekap Shift Kasir & Selisih Kas" />
@@ -1217,7 +1410,7 @@ export default function ReportsPage({
               <EmptyState icon={<Clock className="h-6 w-6" />} title="Belum ada riwayat shift" />
             ) : (
               <>
-                <TableContainer caption="Tabel audit shift kasir">
+                <TableContainer caption="Tabel rekap shift kasir" className="border-0 rounded-none">
                   <thead>
                     <tr>
                       <th>Kasir</th>
@@ -1243,12 +1436,24 @@ export default function ReportsPage({
                           </td>
                           <td className="text-xs text-[var(--ink-muted)] whitespace-nowrap">
                             <div>{formatDateTimeIndo(sh.opened_at)}</div>
-                            {sh.closed_at && <div className="text-[var(--ink-subtle)]">s/d {formatDateTimeIndo(sh.closed_at)}</div>}
+                            {sh.closed_at && (
+                              <div className="text-[var(--ink-subtle)]">
+                                s/d {formatDateTimeIndo(sh.closed_at)}
+                              </div>
+                            )}
                           </td>
-                          <td className="text-right tabular-nums">{formatRupiah(sh.opening_cash)}</td>
-                          <td className="text-right tabular-nums">{formatRupiah(sh.total_cash_sales)}</td>
-                          <td className="text-right tabular-nums">{sh.expected_cash !== null ? formatRupiah(sh.expected_cash) : '-'}</td>
-                          <td className="text-right tabular-nums">{sh.closing_cash !== null ? formatRupiah(sh.closing_cash) : '-'}</td>
+                          <td className="text-right tabular-nums">
+                            {formatRupiah(sh.opening_cash)}
+                          </td>
+                          <td className="text-right tabular-nums">
+                            {formatRupiah(sh.total_cash_sales)}
+                          </td>
+                          <td className="text-right tabular-nums">
+                            {sh.expected_cash !== null ? formatRupiah(sh.expected_cash) : '-'}
+                          </td>
+                          <td className="text-right tabular-nums">
+                            {sh.closing_cash !== null ? formatRupiah(sh.closing_cash) : '-'}
+                          </td>
                           <td className="text-right whitespace-nowrap">
                             {sh.status !== 'CLOSED' ? (
                               <span className="text-xs text-[var(--ink-subtle)]">Berjalan</span>
@@ -1278,31 +1483,39 @@ export default function ReportsPage({
         </div>
       )}
 
-      {/* TAB 6: HUTANG & PIUTANG */}
+      {/* TAB 6: KASBON & UTANG SUPLIER */}
       {!loading && tab === 'debts' && debts && (
-        <div className="space-y-5">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
-            <StatCard label="Total Piutang Pelanggan" value={formatRupiah(debts.customer_debt_total)} tone="info" />
-            <StatCard
-              label="Piutang Jatuh Tempo"
-              value={formatRupiah(debts.overdue_receivables)}
-              tone={debts.overdue_receivables > 0 ? 'danger' : 'success'}
-              icon={<AlertTriangle className="h-5 w-5" />}
-            />
-            <StatCard label="Total Hutang Suplier" value={formatRupiah(debts.supplier_debt_total)} tone="warning" />
-            <StatCard
-              label="Hutang Jatuh Tempo"
-              value={formatRupiah(debts.overdue_payables)}
-              tone={debts.overdue_payables > 0 ? 'danger' : 'success'}
-              icon={<AlertTriangle className="h-5 w-5" />}
-            />
-          </div>
+        <div className="space-y-4">
+          <MetricStrip
+            items={[
+              {
+                label: 'Total Kasbon Pelanggan',
+                value: formatRupiah(debts.customer_debt_total),
+                tone: 'brand',
+              },
+              {
+                label: 'Kasbon Jatuh Tempo',
+                value: formatRupiah(debts.overdue_receivables),
+                tone: debts.overdue_receivables > 0 ? 'danger' : 'success',
+              },
+              {
+                label: 'Total Utang Suplier',
+                value: formatRupiah(debts.supplier_debt_total),
+                tone: 'warning',
+              },
+              {
+                label: 'Utang Jatuh Tempo',
+                value: formatRupiah(debts.overdue_payables),
+                tone: debts.overdue_payables > 0 ? 'danger' : 'success',
+              },
+            ]}
+          />
 
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <Card>
               <CardHeader
-                title="Piutang Pelanggan (Kasbon)"
-                subtitle={`${debts.customer_rows.length} nota belum lunas`}
+                title="Kasbon Pelanggan"
+                subtitle={`${debts.customer_rows.length} tagihan belum lunas`}
                 action={
                   onNavigate && (
                     <Button
@@ -1316,15 +1529,19 @@ export default function ReportsPage({
                 }
               />
               {debts.customer_rows.length === 0 ? (
-                <EmptyState icon={<Users className="h-6 w-6" />} title="Tidak ada piutang pelanggan" />
+                <EmptyState icon={<Users className="h-6 w-6" />} title="Tidak ada kasbon pelanggan" />
               ) : (
-                <TableContainer caption="Tabel piutang pelanggan" maxHeightClass="max-h-96">
+                <TableContainer
+                  caption="Tabel kasbon pelanggan"
+                  maxHeightClass="max-h-96"
+                  className="border-0 rounded-none"
+                >
                   <thead>
                     <tr>
                       <th>Pelanggan</th>
                       <th>No. Nota</th>
                       <th>Jatuh Tempo</th>
-                      <th className="text-right">Sisa Piutang</th>
+                      <th className="text-right">Sisa Kasbon</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1336,7 +1553,9 @@ export default function ReportsPage({
                           <div className="flex flex-col gap-1">
                             {renderAgingBadge(row.due_date)}
                             {row.due_date && (
-                              <span className="text-[11px] text-[var(--ink-subtle)]">{formatDateIndo(row.due_date)}</span>
+                              <span className="text-[11px] text-[var(--ink-subtle)]">
+                                {formatDateIndo(row.due_date)}
+                              </span>
                             )}
                           </div>
                         </td>
@@ -1352,7 +1571,7 @@ export default function ReportsPage({
 
             <Card>
               <CardHeader
-                title="Hutang ke Suplier"
+                title="Utang Suplier"
                 subtitle={`${debts.supplier_rows.length} faktur belum lunas`}
                 action={
                   onNavigate && (
@@ -1361,21 +1580,28 @@ export default function ReportsPage({
                       size="sm"
                       onClick={() => onNavigate('categories', 'tab=suppliers&filter=debt')}
                     >
-                      Bayar Hutang
+                      Bayar Utang
                     </Button>
                   )
                 }
               />
               {debts.supplier_rows.length === 0 ? (
-                <EmptyState icon={<ShoppingBag className="h-6 w-6" />} title="Tidak ada hutang suplier" />
+                <EmptyState
+                  icon={<ShoppingBag className="h-6 w-6" />}
+                  title="Tidak ada utang suplier"
+                />
               ) : (
-                <TableContainer caption="Tabel hutang suplier" maxHeightClass="max-h-96">
+                <TableContainer
+                  caption="Tabel utang suplier"
+                  maxHeightClass="max-h-96"
+                  className="border-0 rounded-none"
+                >
                   <thead>
                     <tr>
                       <th>Suplier</th>
                       <th>No. Faktur</th>
                       <th>Jatuh Tempo</th>
-                      <th className="text-right">Sisa Hutang</th>
+                      <th className="text-right">Sisa Utang</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1387,7 +1613,9 @@ export default function ReportsPage({
                           <div className="flex flex-col gap-1">
                             {renderAgingBadge(row.due_date)}
                             {row.due_date && (
-                              <span className="text-[11px] text-[var(--ink-subtle)]">{formatDateIndo(row.due_date)}</span>
+                              <span className="text-[11px] text-[var(--ink-subtle)]">
+                                {formatDateIndo(row.due_date)}
+                              </span>
                             )}
                           </div>
                         </td>
@@ -1404,12 +1632,16 @@ export default function ReportsPage({
         </div>
       )}
 
-      {/* Sale Detail Dialog */}
+      {/* Sale Detail Dialog (Retur & Batalkan preserved!) */}
       <Dialog
         open={Boolean(saleDetail)}
         onClose={() => setSaleDetail(null)}
-        title={saleDetail ? `Nota ${saleDetail.sale.invoice_no}` : 'Detail Nota'}
-        description={saleDetail ? `${formatDateTimeIndo(saleDetail.sale.created_at)} • Kasir: ${saleDetail.sale.user_name}` : undefined}
+        title={saleDetail ? `No. Nota ${saleDetail.sale.invoice_no}` : 'Detail Nota'}
+        description={
+          saleDetail
+            ? `${formatDateTimeIndo(saleDetail.sale.created_at)} · Kasir: ${saleDetail.sale.user_name}`
+            : undefined
+        }
         size="lg"
         footer={
           saleDetail && (
@@ -1442,14 +1674,26 @@ export default function ReportsPage({
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '58mm')}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '58mm')}
+                >
                   Struk 58mm
                 </Button>
-                <Button variant="outline" size="sm" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '80mm')}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, '80mm')}
+                >
                   Struk 80mm
                 </Button>
-                <Button variant="primary" size="sm" onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, 'a4')}>
-                  Invoice A4
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void handlePrintSaleReceipt(saleDetail.sale.id, 'a4')}
+                >
+                  Faktur A4
                 </Button>
               </div>
             </div>
@@ -1459,14 +1703,16 @@ export default function ReportsPage({
         {saleDetail && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-              <span>Pelanggan: <strong>{saleDetail.sale.customer_name || 'Umum'}</strong></span>
+              <span>
+                Pelanggan: <strong>{saleDetail.sale.customer_name || 'Pelanggan Umum'}</strong>
+              </span>
               {saleStatusBadge(saleDetail.sale.status, saleDetail.sale.debt_amount)}
             </div>
-            <TableContainer caption="Item dalam nota">
+            <TableContainer caption="Barang dalam nota">
               <thead>
                 <tr>
-                  <th>Produk</th>
-                  <th className="text-right">Qty</th>
+                  <th>Barang</th>
+                  <th className="text-right">Jml</th>
                   <th className="text-right">Harga</th>
                   <th className="text-right">Diskon</th>
                   <th className="text-right">Subtotal</th>
@@ -1480,8 +1726,12 @@ export default function ReportsPage({
                       {formatNumber(it.qty)} {it.unit_name}
                     </td>
                     <td className="text-right tabular-nums">{formatRupiah(it.unit_price)}</td>
-                    <td className="text-right tabular-nums">{it.discount_amount > 0 ? formatRupiah(it.discount_amount) : '-'}</td>
-                    <td className="text-right font-semibold tabular-nums">{formatRupiah(it.line_total)}</td>
+                    <td className="text-right tabular-nums">
+                      {it.discount_amount > 0 ? formatRupiah(it.discount_amount) : '-'}
+                    </td>
+                    <td className="text-right font-semibold tabular-nums">
+                      {formatRupiah(it.line_total)}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1490,37 +1740,67 @@ export default function ReportsPage({
               <div className="rounded-xl bg-[var(--surface-muted)] p-3 text-xs space-y-2">
                 <p className="font-bold text-[var(--ink)]">Pembayaran</p>
                 {saleDetail.payments.map((p) => (
-                  <div key={p.id} className="space-y-0.5 border-b border-[var(--border)]/60 pb-1.5 last:border-b-0 last:pb-0">
+                  <div
+                    key={p.id}
+                    className="space-y-0.5 border-b border-[var(--border)]/60 pb-1.5 last:border-b-0 last:pb-0"
+                  >
                     <div className="flex justify-between">
-                      <span className="font-semibold text-[var(--ink)]">{paymentMethodLabel(p.method)}</span>
-                      <span className="tabular-nums font-bold text-[var(--ink)]">{formatRupiah(p.amount)}</span>
+                      <span className="font-semibold text-[var(--ink)]">
+                        {paymentMethodLabel(p.method)}
+                      </span>
+                      <span className="tabular-nums font-bold text-[var(--ink)]">
+                        {formatRupiah(p.amount)}
+                      </span>
                     </div>
                     {p.bank_account_label && (
                       <div className="flex justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
                         <span>Rekening Tujuan Toko</span>
-                        <span className="font-semibold text-[var(--ink)] text-right">{p.bank_account_label}</span>
+                        <span className="font-semibold text-[var(--ink)] text-right">
+                          {p.bank_account_label}
+                        </span>
                       </div>
                     )}
                     {p.reference && (
                       <div className="flex justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
                         <span>No. Referensi Pelanggan</span>
-                        <span className="font-mono text-[var(--ink)] text-right break-all">{p.reference}</span>
+                        <span className="font-mono text-[var(--ink)] text-right break-all">
+                          {p.reference}
+                        </span>
                       </div>
                     )}
                   </div>
                 ))}
               </div>
               <div className="rounded-xl bg-[var(--surface-muted)] p-3 text-xs space-y-1">
-                <div className="flex justify-between"><span>Subtotal</span><span className="tabular-nums">{formatRupiah(saleDetail.sale.subtotal)}</span></div>
-                <div className="flex justify-between"><span>Diskon</span><span className="tabular-nums">− {formatRupiah(saleDetail.sale.item_discount_total + saleDetail.sale.cart_discount_amount)}</span></div>
+                <div className="flex justify-between">
+                  <span>Subtotal</span>
+                  <span className="tabular-nums">{formatRupiah(saleDetail.sale.subtotal)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Diskon</span>
+                  <span className="tabular-nums">
+                    -{' '}
+                    {formatRupiah(
+                      saleDetail.sale.item_discount_total + saleDetail.sale.cart_discount_amount,
+                    )}
+                  </span>
+                </div>
                 {saleDetail.sale.tax_amount > 0 && (
-                  <div className="flex justify-between"><span>PPN ({saleDetail.sale.tax_percent}%)</span><span className="tabular-nums">{formatRupiah(saleDetail.sale.tax_amount)}</span></div>
+                  <div className="flex justify-between">
+                    <span>PPN ({saleDetail.sale.tax_percent}%)</span>
+                    <span className="tabular-nums">{formatRupiah(saleDetail.sale.tax_amount)}</span>
+                  </div>
                 )}
                 <div className="flex justify-between border-t border-[var(--border)] pt-1.5 text-sm font-extrabold text-[var(--ink)]">
                   <span>Total Akhir</span>
                   <span className="tabular-nums">{formatRupiah(saleDetail.sale.grand_total)}</span>
                 </div>
-                <div className="flex justify-between"><span>Kembalian</span><span className="tabular-nums">{formatRupiah(saleDetail.sale.change_amount)}</span></div>
+                <div className="flex justify-between">
+                  <span>Kembalian</span>
+                  <span className="tabular-nums">
+                    {formatRupiah(saleDetail.sale.change_amount)}
+                  </span>
+                </div>
               </div>
             </div>
           </div>
@@ -1532,15 +1812,15 @@ export default function ReportsPage({
         open={Boolean(voidTarget)}
         onClose={() => setVoidTarget(null)}
         title="Batalkan Transaksi"
-        description={`Nota ${voidTarget?.sale.invoice_no ?? ''}: stok barang dan kas akan dikembalikan otomatis.`}
+        description={`No. Nota ${voidTarget?.sale.invoice_no ?? ''}: stok barang dan kas akan dikembalikan otomatis.`}
         size="sm"
         footer={
           <>
             <Button variant="secondary" onClick={() => setVoidTarget(null)} disabled={voiding}>
-              Batal
+              Tutup
             </Button>
             <Button variant="danger" loading={voiding} onClick={() => void handleVoidSaleSubmit()}>
-              Konfirmasi Batal
+              Ya, Batalkan
             </Button>
           </>
         }
@@ -1576,14 +1856,18 @@ export default function ReportsPage({
         open={Boolean(returnTarget)}
         onClose={() => setReturnTarget(null)}
         title="Retur Barang Penjualan"
-        description={`Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih barang dan jumlah yang diretur.`}
+        description={`No. Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih barang dan jumlah yang diretur.`}
         size="lg"
         footer={
           <>
             <Button variant="secondary" onClick={() => setReturnTarget(null)} disabled={returning}>
-              Batal
+              Tutup
             </Button>
-            <Button variant="primary" loading={returning} onClick={() => void handleReturnSaleSubmit()}>
+            <Button
+              variant="primary"
+              loading={returning}
+              onClick={() => void handleReturnSaleSubmit()}
+            >
               Proses Retur
             </Button>
           </>
@@ -1591,12 +1875,19 @@ export default function ReportsPage({
       >
         {returnTarget && (
           <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-            <div className={isOwnerOrManager ? 'md:col-span-12 space-y-3' : 'md:col-span-7 space-y-3'}>
+            <div
+              className={
+                isOwnerOrManager ? 'md:col-span-12 space-y-3' : 'md:col-span-7 space-y-3'
+              }
+            >
               <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
                 {returnTarget.items.map((item) => {
                   const maxRet = Math.max(0, Number((item.qty - item.returned_qty).toFixed(3)));
                   return (
-                    <div key={item.id} className="rounded-xl border border-[var(--border)] p-2.5 space-y-2 text-xs">
+                    <div
+                      key={item.id}
+                      className="rounded-xl bg-[var(--surface-muted)]/55 p-3 space-y-2 text-xs"
+                    >
                       <div className="flex justify-between gap-2">
                         <span className="font-bold text-[var(--ink)]">{item.product_name}</span>
                         <span className="text-[var(--ink-muted)] tabular-nums">
@@ -1605,7 +1896,7 @@ export default function ReportsPage({
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <span className="text-[var(--ink-muted)]">Qty retur:</span>
+                          <span className="text-[var(--ink-muted)]">Jml retur:</span>
                           <input
                             type="number"
                             min="0"
@@ -1614,18 +1905,24 @@ export default function ReportsPage({
                             disabled={maxRet <= 0}
                             value={returnQtys[item.id] ?? 0}
                             onChange={(e) => {
-                              const v = Math.min(maxRet, Math.max(0, parseFloat(e.target.value) || 0));
+                              const v = Math.min(
+                                maxRet,
+                                Math.max(0, parseFloat(e.target.value) || 0),
+                              );
                               setReturnQtys((prev) => ({ ...prev, [item.id]: v }));
                             }}
-                            className="h-8 w-20 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-center font-bold tabular-nums"
+                            className="h-10 w-20 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-center font-bold tabular-nums"
                           />
                         </div>
-                        <label className="inline-flex items-center gap-1.5 text-[var(--ink-muted)] cursor-pointer">
+                        <label className="inline-flex min-h-10 items-center gap-1.5 text-[var(--ink-muted)] cursor-pointer">
                           <input
                             type="checkbox"
                             checked={returnRestock[item.id] ?? true}
                             onChange={(e) =>
-                              setReturnRestock((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                              setReturnRestock((prev) => ({
+                                ...prev,
+                                [item.id]: e.target.checked,
+                              }))
                             }
                           />
                           Kembalikan ke stok
@@ -1640,7 +1937,9 @@ export default function ReportsPage({
                 <Select
                   label="Metode Pengembalian"
                   value={returnMethod}
-                  onChange={(e) => setReturnMethod(e.target.value as 'CASH' | 'TRANSFER' | 'DEBT_REDUCE')}
+                  onChange={(e) =>
+                    setReturnMethod(e.target.value as 'CASH' | 'TRANSFER' | 'DEBT_REDUCE')
+                  }
                 >
                   <option value="CASH">Tunai (dari laci kasir)</option>
                   <option value="TRANSFER">Transfer Bank</option>
@@ -1661,7 +1960,7 @@ export default function ReportsPage({
               )}
             </div>
             {!isOwnerOrManager && (
-              <div className="md:col-span-5 flex flex-col justify-center rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/35 p-3">
+              <div className="md:col-span-5 flex flex-col justify-center rounded-xl bg-[var(--surface-muted)]/45 p-3">
                 <PinPad
                   value={returnPin}
                   onChange={setReturnPin}
@@ -1679,17 +1978,21 @@ export default function ReportsPage({
       <Dialog
         open={Boolean(purchaseDetail)}
         onClose={() => setPurchaseDetail(null)}
-        title={purchaseDetail ? `Faktur ${purchaseDetail.purchase.purchase_no}` : 'Detail Pembelian'}
-        description={purchaseDetail ? `${purchaseDetail.purchase.supplier_name} • ${formatDateTimeIndo(purchaseDetail.purchase.created_at)}` : undefined}
+        title={purchaseDetail ? `Faktur ${purchaseDetail.purchase.purchase_no}` : 'Detail Kulakan'}
+        description={
+          purchaseDetail
+            ? `${purchaseDetail.purchase.supplier_name || 'Tanpa Suplier'} · ${formatDateTimeIndo(purchaseDetail.purchase.created_at)}`
+            : undefined
+        }
         size="lg"
       >
         {purchaseDetail && (
           <div className="space-y-4">
-            <TableContainer caption="Item pembelian">
+            <TableContainer caption="Barang dalam faktur kulakan">
               <thead>
                 <tr>
-                  <th>Produk</th>
-                  <th className="text-right">Qty</th>
+                  <th>Barang</th>
+                  <th className="text-right">Jml</th>
                   <th className="text-right">Harga Beli</th>
                   <th className="text-right">Total</th>
                 </tr>
@@ -1698,18 +2001,37 @@ export default function ReportsPage({
                 {purchaseDetail.items.map((it) => (
                   <tr key={it.id}>
                     <td className="font-medium">{it.product_name}</td>
-                    <td className="text-right tabular-nums">{formatNumber(it.qty)} {it.unit_name}</td>
+                    <td className="text-right tabular-nums">
+                      {formatNumber(it.qty)} {it.unit_name}
+                    </td>
                     <td className="text-right tabular-nums">{formatRupiah(it.unit_cost)}</td>
-                    <td className="text-right font-semibold tabular-nums">{formatRupiah(it.line_total)}</td>
+                    <td className="text-right font-semibold tabular-nums">
+                      {formatRupiah(it.line_total)}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </TableContainer>
             <div className="flex justify-end">
               <div className="w-full max-w-xs rounded-xl bg-[var(--surface-muted)] p-3 text-sm space-y-1">
-                <div className="flex justify-between"><span>Total Akhir</span><strong className="tabular-nums">{formatRupiah(purchaseDetail.purchase.grand_total)}</strong></div>
-                <div className="flex justify-between text-xs"><span>Dibayar</span><span className="tabular-nums">{formatRupiah(purchaseDetail.purchase.paid_amount)}</span></div>
-                <div className="flex justify-between text-xs text-[var(--warning)]"><span>Hutang</span><span className="tabular-nums">{formatRupiah(purchaseDetail.purchase.debt_amount)}</span></div>
+                <div className="flex justify-between">
+                  <span>Total Akhir</span>
+                  <strong className="tabular-nums">
+                    {formatRupiah(purchaseDetail.purchase.grand_total)}
+                  </strong>
+                </div>
+                <div className="flex justify-between text-xs">
+                  <span>Dibayar</span>
+                  <span className="tabular-nums">
+                    {formatRupiah(purchaseDetail.purchase.paid_amount)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-xs text-[var(--warning)]">
+                  <span>Sisa Utang</span>
+                  <span className="tabular-nums">
+                    {formatRupiah(purchaseDetail.purchase.debt_amount)}
+                  </span>
+                </div>
               </div>
             </div>
           </div>

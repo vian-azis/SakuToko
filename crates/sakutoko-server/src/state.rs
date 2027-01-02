@@ -286,8 +286,10 @@ impl AppState {
     /// dan database pasca-restore tidak pernah mengalami ketidaksinkronan HMAC.
     pub fn hmac_pairing_code(&self, code: &str) -> AppResult<String> {
         let secret = load_or_create_hmac_secret(&self.db)?;
-        let mut mac = HmacSha256::new_from_slice(&secret)
-            .map_err(|e| AppError::Internal(format!("Gagal menginisialisasi HMAC: {e}")))?;
+        let mut mac = HmacSha256::new_from_slice(&secret).map_err(|e| {
+            tracing::error!("Gagal menginisialisasi HMAC pairing: {e}");
+            AppError::Internal("Gagal memproses kode sambung perangkat.".to_string())
+        })?;
         mac.update(code.trim().as_bytes());
         Ok(hex::encode(mac.finalize().into_bytes()))
     }

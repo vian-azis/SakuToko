@@ -131,7 +131,7 @@ export function ColorThemePicker({
             title={`${opt.name}: ${opt.description}`}
             onClick={() => setColorTheme(opt.id)}
             className={cn(
-              'flex h-8 w-8 items-center justify-center rounded-full border-2 transition-transform cursor-pointer',
+              'flex h-10 w-10 items-center justify-center rounded-full border-2 transition-transform cursor-pointer',
               active
                 ? 'border-[var(--ink)] scale-105'
                 : 'border-transparent hover:scale-105',
@@ -190,7 +190,7 @@ export function ThemeToggle({
               aria-checked={active}
               onClick={() => setTheme(opt.id)}
               className={cn(
-                'inline-flex items-center gap-1.5 min-h-9 rounded-lg px-3 text-xs font-semibold transition-colors cursor-pointer',
+                'inline-flex items-center gap-1.5 min-h-10 rounded-lg px-3 text-xs font-semibold transition-colors cursor-pointer',
                 active
                   ? 'bg-[var(--surface)] text-[var(--brand)] shadow-xs border border-[var(--border)]'
                   : 'text-[var(--ink-muted)] hover:text-[var(--ink)] border border-transparent',

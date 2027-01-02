@@ -1451,7 +1451,7 @@ pub fn void_sale(
     let reason = req.reason.trim();
     if reason.is_empty() {
         return Err(AppError::Validation(
-            "Alasan pembatalan (void) wajib diisi.".to_string(),
+            "Alasan pembatalan transaksi wajib diisi.".to_string(),
         ));
     }
 
@@ -1466,7 +1466,7 @@ pub fn void_sale(
         }
         if detail.sale.status == "HOLD" {
             return Err(AppError::Validation(
-                "Gunakan hapus nota tertahan untuk membatalkan HOLD.".to_string(),
+                "Gunakan hapus di Pesanan Tertahan untuk membatalkan pesanan ini.".to_string(),
             ));
         }
 
@@ -1510,7 +1510,7 @@ pub fn void_sale(
                         Some(sale_id),
                         Some(&detail.sale.invoice_no),
                         &format!(
-                            "Void paket {} pada {} - {}",
+                            "Pembatalan paket {} pada {} - {}",
                             item.product_name, detail.sale.invoice_no, reason
                         ),
                         actor,
@@ -1538,7 +1538,7 @@ pub fn void_sale(
                     Some("sale_void"),
                     Some(sale_id),
                     Some(&detail.sale.invoice_no),
-                    &format!("Void {} - {}", detail.sale.invoice_no, reason),
+                    &format!("Pembatalan {} - {}", detail.sale.invoice_no, reason),
                     actor,
                 )?;
             }
@@ -1573,7 +1573,7 @@ pub fn void_sale(
                     net_delta,
                     new_pts,
                     &format!(
-                        "Pembalikan poin akibat void {} (kembali {}, batal {})",
+                        "Pengembalian poin akibat pembatalan {} (kembali {}, batal {})",
                         detail.sale.invoice_no,
                         detail.sale.points_redeemed,
                         detail.sale.points_earned
@@ -1628,7 +1628,7 @@ pub fn void_sale(
             "sale",
             Some(sale_id),
             &format!(
-                "Void transaksi {} (disetujui {}): {}",
+                "Pembatalan transaksi {} (disetujui {}): {}",
                 detail.sale.invoice_no, approver_name, reason
             ),
             Some(&json!({
@@ -1662,7 +1662,7 @@ pub fn create_sale_return(
     let refund_method = req.refund_method.trim().to_uppercase();
     if !matches!(refund_method.as_str(), "CASH" | "TRANSFER" | "DEBT_REDUCE") {
         return Err(AppError::Validation(
-            "Metode pengembalian dana tidak valid (CASH/TRANSFER/DEBT_REDUCE).".to_string(),
+            "Metode pengembalian dana harus Tunai, Transfer, atau Potong Kasbon.".to_string(),
         ));
     }
 

@@ -145,7 +145,7 @@ export function Dialog({
               type="button"
               onClick={() => dialogRef.current?.close()}
               aria-label="Tutup dialog"
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] cursor-pointer transition-colors"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] cursor-pointer transition-colors"
             >
               <X className="h-4.5 w-4.5" aria-hidden="true" />
             </button>
@@ -154,7 +154,7 @@ export function Dialog({
       )}
       <div className={cn('flex-1 overflow-y-auto px-5 py-4', bodyClassName)}>{children}</div>
       {footer && (
-        <div className="flex flex-wrap items-center justify-end gap-2.5 px-5 py-3.5 border-t border-[var(--border)] bg-[var(--surface-muted)]/60 shrink-0">
+        <div className="flex flex-wrap items-center justify-end gap-2.5 px-5 py-3.5 border-t border-[var(--border)] bg-[var(--surface-muted)] shrink-0">
           {footer}
         </div>
       )}

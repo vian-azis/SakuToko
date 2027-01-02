@@ -5,18 +5,17 @@ import {
   Clock,
   FileSpreadsheet,
   FolderKanban,
-  Keyboard,
   LayoutDashboard,
   Lock,
   LogOut,
   Menu,
-  Monitor,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
   ShoppingCart,
   Smartphone,
+  Wallet,
   Warehouse,
   Wifi,
   WifiOff,
@@ -32,27 +31,28 @@ import type { NavRoute, WifiServerStatus } from '../../types';
 interface NavItem {
   id: NavRoute;
   label: string;
-  group: 'Utama' | 'Barang & Stok' | 'Laporan';
+  group: 'Harian' | 'Barang & Relasi' | 'Kelola';
   icon: React.ComponentType<{ className?: string }>;
   roles?: ('OWNER' | 'MANAGER' | 'CASHIER')[];
 }
 
-const NAV_GROUPS: readonly ('Utama' | 'Barang & Stok' | 'Laporan')[] = [
-  'Utama',
-  'Barang & Stok',
-  'Laporan',
+const NAV_GROUPS: readonly ('Harian' | 'Barang & Relasi' | 'Kelola')[] = [
+  'Harian',
+  'Barang & Relasi',
+  'Kelola',
 ];
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Ringkasan Toko', group: 'Utama', icon: LayoutDashboard },
-  { id: 'pos', label: 'Kasir', group: 'Utama', icon: ShoppingCart },
-  { id: 'wifi', label: 'Kasir HP (WiFi)', group: 'Utama', icon: Smartphone, roles: ['OWNER', 'MANAGER'] },
-  { id: 'products', label: 'Daftar Barang', group: 'Barang & Stok', icon: Package },
-  { id: 'inventory', label: 'Stok & Pembelian', group: 'Barang & Stok', icon: Warehouse },
-  { id: 'categories', label: 'Pelanggan & Suplier', group: 'Barang & Stok', icon: FolderKanban },
-  { id: 'excel', label: 'Import / Export Excel', group: 'Barang & Stok', icon: FileSpreadsheet, roles: ['OWNER', 'MANAGER'] },
-  { id: 'reports', label: 'Laporan Usaha', group: 'Laporan', icon: BarChart3, roles: ['OWNER', 'MANAGER'] },
-  { id: 'settings', label: 'Pengaturan', group: 'Laporan', icon: Settings, roles: ['OWNER', 'MANAGER'] },
+  { id: 'dashboard', label: 'Beranda', group: 'Harian', icon: LayoutDashboard },
+  { id: 'pos', label: 'Kasir', group: 'Harian', icon: ShoppingCart },
+  { id: 'cash', label: 'Kas & Pengeluaran', group: 'Harian', icon: Wallet },
+  { id: 'products', label: 'Daftar Barang', group: 'Barang & Relasi', icon: Package },
+  { id: 'inventory', label: 'Stok & Kulakan', group: 'Barang & Relasi', icon: Warehouse },
+  { id: 'categories', label: 'Pelanggan & Suplier', group: 'Barang & Relasi', icon: FolderKanban },
+  { id: 'excel', label: 'Import / Export Excel', group: 'Barang & Relasi', icon: FileSpreadsheet, roles: ['OWNER', 'MANAGER'] },
+  { id: 'reports', label: 'Laporan', group: 'Kelola', icon: BarChart3, roles: ['OWNER', 'MANAGER'] },
+  { id: 'wifi', label: 'Kasir HP (WiFi)', group: 'Kelola', icon: Smartphone, roles: ['OWNER', 'MANAGER'] },
+  { id: 'settings', label: 'Pengaturan', group: 'Kelola', icon: Settings, roles: ['OWNER', 'MANAGER'] },
 ];
 
 export interface AppShellProps {
@@ -128,18 +128,18 @@ export function AppShell({
   };
 
   const renderNavLinks = (collapsed: boolean) => (
-    <div className="flex flex-col gap-3 px-2.5 py-2">
+    <div className="flex flex-col gap-2 px-2.5 py-1.5">
       {NAV_GROUPS.map((groupName) => {
         const groupItems = visibleNav.filter((i) => i.group === groupName);
         if (groupItems.length === 0) return null;
         return (
           <div key={groupName}>
             {!collapsed && (
-              <div className="px-3 pb-1 text-[11px] font-bold tracking-wide text-[var(--ink-subtle)]">
+              <div className="px-3 pb-0.5 text-[11px] font-bold leading-tight tracking-wide text-[var(--ink-subtle)]">
                 {groupName}
               </div>
             )}
-            <ul className="flex flex-col gap-1" role="list">
+            <ul className="flex flex-col gap-0.5" role="list">
               {groupItems.map((item) => {
                 const Icon = item.icon;
                 const active = route === item.id;
@@ -152,7 +152,7 @@ export function AppShell({
                 const posBadgeTitle =
                   posCartCount > 0 && route !== 'pos'
                     ? `${posCartCount} jenis barang tersimpan di keranjang kasir`
-                    : 'Pesanan parkir / kiriman dari HP';
+                    : 'Pesanan tertahan / kiriman dari HP';
                 return (
                   <li key={item.id}>
                     <button
@@ -161,7 +161,7 @@ export function AppShell({
                       aria-current={active ? 'page' : undefined}
                       title={collapsed ? item.label : undefined}
                       className={cn(
-                        'group flex w-full items-center gap-3 min-h-10.5 rounded-xl px-3 text-sm font-semibold transition-colors cursor-pointer',
+                        'group flex w-full items-center gap-3 min-h-11 lg:min-h-10 rounded-xl px-3 text-sm font-semibold transition-colors cursor-pointer',
                         active
                           ? 'bg-[var(--brand)] text-[var(--brand-ink)] shadow-xs'
                           : 'text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]',
@@ -205,7 +205,7 @@ export function AppShell({
     </div>
   );
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === route)?.label ?? 'Ringkasan Toko';
+  const activeNavLabel = NAV_ITEMS.find((n) => n.id === route)?.label ?? 'Beranda';
 
   return (
     <div className="flex min-h-dvh w-full bg-[var(--bg)] text-[var(--ink)]">
@@ -234,16 +234,16 @@ export function AppShell({
               onClick={toggleSidebar}
               aria-label="Ciutkan sidebar"
               title="Ciutkan menu"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ink-subtle)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] cursor-pointer"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-[var(--ink-subtle)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] cursor-pointer"
             >
               <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
         </div>
 
-        <nav className="flex-1 overflow-y-auto py-1">{renderNavLinks(sidebarCollapsed)}</nav>
+        <nav className="flex-1 overflow-y-auto py-0.5">{renderNavLinks(sidebarCollapsed)}</nav>
 
-        <div className="border-t border-[var(--border)] p-2.5 space-y-2 shrink-0">
+        <div className="border-t border-[var(--border)] p-2 space-y-1.5 shrink-0">
           {sidebarCollapsed ? (
             <button
               type="button"
@@ -255,7 +255,7 @@ export function AppShell({
               <PanelLeftOpen className="h-4.5 w-4.5" aria-hidden="true" />
             </button>
           ) : (
-            <div className="rounded-xl bg-[var(--surface-muted)] px-3 py-2.5 text-xs">
+            <div className="rounded-xl bg-[var(--surface-muted)] px-2.5 py-1.5 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-[var(--ink)] truncate">
                   {user?.full_name || user?.username}
@@ -264,7 +264,7 @@ export function AppShell({
                   {roleLabel(user?.role)}
                 </span>
               </div>
-              <div className="mt-1 flex items-center gap-1.5 text-[var(--ink-subtle)]">
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--ink-subtle)]">
                 <span
                   className="h-2 w-2 rounded-full shrink-0 bg-[var(--success)]"
                   aria-hidden="true"
@@ -310,7 +310,7 @@ export function AppShell({
               onClick={() => setMobileOpen(false)}
               aria-label="Tutup menu"
               autoFocus
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] cursor-pointer"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] cursor-pointer"
             >
               <X className="h-5 w-5" aria-hidden="true" />
             </button>
@@ -344,14 +344,14 @@ export function AppShell({
 
       {/* Main area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="tl-topbar no-print sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)]/92 backdrop-blur-md px-3.5 sm:px-5">
+        <header className="tl-topbar no-print sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-3.5 sm:px-5">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label="Buka menu navigasi"
               aria-expanded={mobileOpen}
-              className="inline-flex lg:hidden h-10 w-10 shrink-0 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
+              className="inline-flex lg:hidden h-11 w-11 shrink-0 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--surface-muted)] cursor-pointer"
             >
               <Menu className="h-5 w-5" aria-hidden="true" />
             </button>
@@ -372,14 +372,14 @@ export function AppShell({
               <button
                 type="button"
                 onClick={() => onNavigate('pos')}
-                className="inline-flex items-center gap-1.5 min-h-9 rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 text-xs font-bold text-[var(--warning)] hover:opacity-90 transition-opacity cursor-pointer"
+                className="inline-flex items-center gap-1.5 min-h-10 rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 text-xs font-bold text-[var(--warning)] hover:opacity-90 transition-opacity cursor-pointer"
                 title="Keranjang belanja Anda masih tersimpan. Klik untuk lanjut ke Kasir."
               >
                 <ShoppingCart className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="tabular-nums">Keranjang ({posCartCount})</span>
               </button>
             )}
-            {/* Live Parked / Mobile Orders Pill */}
+            {/* Live Held / Mobile Orders Pill */}
             {heldOrdersCount > 0 && (
               <button
                 type="button"
@@ -390,11 +390,11 @@ export function AppShell({
                     onNavigate('pos', 'action=holds');
                   }
                 }}
-                className="inline-flex items-center gap-1.5 min-h-9 rounded-full border border-[var(--brand)]/40 bg-[var(--brand-soft)] px-3 text-xs font-bold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[var(--brand-ink)] transition-colors cursor-pointer"
-                title="Klik untuk membuka pesanan masuk dari HP atau nota ditahan"
+                className="inline-flex items-center gap-1.5 min-h-10 rounded-full border border-[var(--brand)]/40 bg-[var(--brand-soft)] px-3 text-xs font-bold text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[var(--brand-ink)] transition-colors cursor-pointer"
+                title="Klik untuk membuka pesanan masuk dari HP atau pesanan tertahan"
               >
                 <ShoppingCart className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="tabular-nums">{heldOrdersCount} Pesanan Parkir</span>
+                <span className="tabular-nums">{heldOrdersCount} Pesanan Tertahan</span>
               </button>
             )}
             {/* Active Shift Pill */}
@@ -408,7 +408,7 @@ export function AppShell({
                 }
               }}
               className={cn(
-                'hidden md:inline-flex items-center gap-1.5 min-h-9 rounded-full border px-3 text-xs font-semibold transition-colors cursor-pointer',
+                'hidden md:inline-flex items-center gap-1.5 min-h-10 rounded-full border px-3 text-xs font-semibold transition-colors cursor-pointer',
                 activeShift
                   ? 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]'
                   : 'border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]',
@@ -425,7 +425,7 @@ export function AppShell({
                 type="button"
                 onClick={() => onNavigate('wifi')}
                 className={cn(
-                  'hidden sm:inline-flex items-center gap-1.5 min-h-9 rounded-full border px-3 text-xs font-semibold transition-colors cursor-pointer',
+                  'hidden sm:inline-flex items-center gap-1.5 min-h-10 rounded-full border px-3 text-xs font-semibold transition-colors cursor-pointer',
                   wifiStatus?.running
                     ? 'border-[var(--brand)]/35 bg-[var(--brand-soft)] text-[var(--brand)]'
                     : 'border-[var(--border)] bg-[var(--surface-muted)] text-[var(--ink-muted)]',
@@ -445,32 +445,6 @@ export function AppShell({
               </button>
             )}
 
-            {/* Customer Display button */}
-            <button
-              type="button"
-              onClick={() => {
-                const url = `${window.location.origin}${window.location.pathname}#/display`;
-                window.open(url, 'sakutoko-display', 'noopener,width=1024,height=720');
-              }}
-              aria-label="Buka Layar Pembeli"
-              title="Buka Layar Pembeli (monitor kedua / tab baru)"
-              className="hidden sm:inline-flex items-center gap-1.5 min-h-10 rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs font-semibold text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--brand)] hover:border-[var(--brand)]/40 transition-colors cursor-pointer"
-            >
-              <Monitor className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="hidden 2xl:inline">Layar Pembeli</span>
-            </button>
-
-            {/* Keyboard shortcut button */}
-            <button
-              type="button"
-              onClick={() => setShortcutsOpen(true)}
-              aria-label="Pintasan keyboard (F1)"
-              title="Pintasan keyboard (F1)"
-              className="hidden sm:inline-flex h-10 w-10 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] transition-colors cursor-pointer"
-            >
-              <Keyboard className="h-4.5 w-4.5" aria-hidden="true" />
-            </button>
-
             <ThemeToggle variant="icon" />
 
             <button
@@ -478,7 +452,7 @@ export function AppShell({
               onClick={onLockOrLogout}
               aria-label="Kunci layar atau keluar"
               title={`Akun: ${user?.full_name || user?.username} (${roleLabel(user?.role)})`}
-              className="inline-flex lg:hidden h-10 w-10 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+              className="inline-flex lg:hidden h-11 w-11 items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
             >
               <Lock className="h-4.5 w-4.5" aria-hidden="true" />
             </button>
@@ -494,7 +468,7 @@ export function AppShell({
               <div className="flex items-start gap-2.5 min-w-0">
                 <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="font-bold text-[var(--warning)]">Pemulihan Otomatis Startup</div>
+                  <div className="font-bold text-[var(--warning)]">Pemulihan Data Otomatis</div>
                   <p className="mt-0.5 text-[var(--ink-muted)] leading-relaxed">{startupNotice}</p>
                 </div>
               </div>
@@ -502,7 +476,7 @@ export function AppShell({
                 type="button"
                 onClick={() => setStartupNotice(null)}
                 aria-label="Tutup pemberitahuan"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-black/5 cursor-pointer"
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-black/5 cursor-pointer"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>

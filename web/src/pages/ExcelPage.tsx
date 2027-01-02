@@ -1,27 +1,19 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  AlertCircle,
-  AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ClipboardCheck,
   Download,
   FileSpreadsheet,
   FileUp,
   FolderPlus,
   Layers,
   Package,
-  Receipt,
   RefreshCw,
-  ShoppingBag,
-  Sparkles,
-  TrendingUp,
   Upload,
   Users,
-  Wallet,
-  Clock,
-  ClipboardCheck,
-  BookOpen,
+  AlertTriangle,
 } from 'lucide-react';
 import { api, ApiError, downloadBlob } from '../lib/api';
 import { formatBytes, formatNumber, toIsoDateInput } from '../lib/format';
@@ -38,158 +30,201 @@ import {
   Badge,
   Button,
   Card,
-  CardHeader,
   EmptyState,
   Input,
-  StatCard,
+  MetricStrip,
   TableContainer,
   Tabs,
 } from '../components/ui';
+import type { MetricStripItem } from '../components/ui';
 
 type ExcelTab = 'import' | 'export';
 
 interface TemplateMeta {
   kind: TemplateKind;
+  pillLabel: string;
   title: string;
-  description: string;
   columnsHint: string;
   fileName: string;
   icon: React.ReactNode;
-  toneClass: string;
 }
 
 const TEMPLATES: TemplateMeta[] = [
   {
     kind: 'products',
-    title: 'Master Produk & Stok Awal',
-    description: 'Import katalog barang lengkap beserta SKU, barcode, kategori, HPP, harga jual, dan stok awal.',
-    columnsHint: 'SKU, Barcode, Nama, Kategori, Satuan, HPP, Harga Jual, Stok Awal, Rak, Expired',
-    fileName: 'Template_Produk_SakuToko.xlsx',
-    icon: <Package className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--brand-soft)] text-[var(--brand)]',
+    pillLabel: 'Barang',
+    title: 'Daftar Barang & Stok Awal',
+    columnsHint: 'Kode Barang, Barcode, Nama Barang, Kategori, Satuan, Harga Modal, Harga Jual, Stok, Rak, Kedaluwarsa',
+    fileName: 'Template_Barang_SakuToko.xlsx',
+    icon: <Package className="h-4 w-4" aria-hidden="true" />,
   },
   {
     kind: 'categories_suppliers',
-    title: 'Kategori & Suplier',
-    description: 'Isi daftar kategori barang sekaligus data distributor / suplier dalam satu file praktis.',
+    pillLabel: 'Kategori & Suplier',
+    title: 'Kategori Barang & Suplier',
     columnsHint: 'Tipe (KATEGORI/SUPLIER), Kode, Nama, Kontak, Telepon, Alamat',
     fileName: 'Template_Kategori_Suplier_SakuToko.xlsx',
-    icon: <Layers className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--info-soft)] text-[var(--info)]',
+    icon: <Layers className="h-4 w-4" aria-hidden="true" />,
   },
   {
     kind: 'customers',
-    title: 'Pelanggan & Limit Kasbon',
-    description: 'Masukkan daftar pelanggan tetap lengkap dengan nomor HP, alamat, dan batas kredit kasbon.',
-    columnsHint: 'Kode, Nama, Telepon, Alamat, Limit Kasbon, Catatan',
+    pillLabel: 'Pelanggan',
+    title: 'Pelanggan & Batas Kasbon',
+    columnsHint: 'Kode, Nama Pelanggan, Telepon, Alamat, Batas Kasbon, Catatan',
     fileName: 'Template_Pelanggan_SakuToko.xlsx',
-    icon: <Users className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--success-soft)] text-[var(--success)]',
+    icon: <Users className="h-4 w-4" aria-hidden="true" />,
   },
   {
     kind: 'stock_opname',
-    title: 'Lembar Stock Opname',
-    description: 'Unggah hasil hitung fisik rak dari spreadsheet untuk mempercepat penyesuaian stok.',
-    columnsHint: 'SKU/Barcode, Nama Produk, Stok Sistem, Stok Fisik, Catatan',
-    fileName: 'Template_Stock_Opname_SakuToko.xlsx',
-    icon: <ClipboardCheck className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--warning-soft)] text-[var(--warning)]',
+    pillLabel: 'Cek Stok Fisik',
+    title: 'Lembar Cek Stok Fisik',
+    columnsHint: 'Kode Barang / Barcode, Nama Barang, Stok Sistem, Stok Fisik, Catatan',
+    fileName: 'Template_Cek_Stok_SakuToko.xlsx',
+    icon: <ClipboardCheck className="h-4 w-4" aria-hidden="true" />,
   },
 ];
 
-interface ExportMeta {
+interface ExportRowMeta {
   kind: ExportKind;
   title: string;
   description: string;
   usesDateRange: boolean;
   filePrefix: string;
-  icon: React.ReactNode;
-  toneClass: string;
 }
 
-const EXPORTS: ExportMeta[] = [
+interface ExportGroup {
+  id: string;
+  title: string;
+  items: ExportRowMeta[];
+}
+
+const EXPORT_GROUPS: ExportGroup[] = [
   {
-    kind: 'products',
-    title: 'Katalog Produk',
-    description: 'Semua produk aktif, stok, harga beli/jual, rak, dan tanggal kedaluwarsa.',
-    usesDateRange: false,
-    filePrefix: 'Katalog_Produk',
-    icon: <Package className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--brand-soft)] text-[var(--brand)]',
+    id: 'sales_profit',
+    title: 'Penjualan & Laba',
+    items: [
+      {
+        kind: 'profit_loss',
+        title: 'Laporan Laba Rugi',
+        description: 'Ringkasan omzet bersih, harga modal, biaya operasional, dan laba bersih.',
+        usesDateRange: true,
+        filePrefix: 'Laba_Rugi',
+      },
+      {
+        kind: 'sales_summary',
+        title: 'Penjualan Ringkas',
+        description: 'Rekap per No. Nota: omzet, diskon, PPN, pembayaran, dan status.',
+        usesDateRange: true,
+        filePrefix: 'Penjualan_Ringkas',
+      },
+      {
+        kind: 'sales_detail',
+        title: 'Penjualan Detail (Per Barang)',
+        description: 'Rincian setiap barang terjual lengkap dengan jumlah, harga, dan untung.',
+        usesDateRange: true,
+        filePrefix: 'Penjualan_Detail',
+      },
+      {
+        kind: 'expenses',
+        title: 'Kas & Pengeluaran',
+        description: 'Catatan biaya operasional dan pemasukan kas harian.',
+        usesDateRange: true,
+        filePrefix: 'Kas_Pengeluaran',
+      },
+    ],
   },
   {
-    kind: 'sales_summary',
-    title: 'Penjualan Ringkas',
-    description: 'Rekap per nota/invoice: omzet, diskon, PPN, HPP, pembayaran, dan status.',
-    usesDateRange: true,
-    filePrefix: 'Penjualan_Ringkas',
-    icon: <Receipt className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--success-soft)] text-[var(--success)]',
+    id: 'products_stock',
+    title: 'Barang & Stok',
+    items: [
+      {
+        kind: 'products',
+        title: 'Daftar Barang',
+        description: 'Semua barang aktif, stok, harga modal/jual, rak, dan kedaluwarsa.',
+        usesDateRange: false,
+        filePrefix: 'Daftar_Barang',
+      },
+      {
+        kind: 'purchases',
+        title: 'Kulakan / Pembelian',
+        description: 'Daftar faktur kulakan dari suplier, metode modal, dan status utang.',
+        usesDateRange: true,
+        filePrefix: 'Kulakan_Pembelian',
+      },
+      {
+        kind: 'stock_ledger',
+        title: 'Kartu Stok',
+        description: 'Mutasi keluar-masuk stok beserta saldo sebelum dan sesudah.',
+        usesDateRange: true,
+        filePrefix: 'Kartu_Stok',
+      },
+    ],
   },
   {
-    kind: 'sales_detail',
-    title: 'Penjualan Detail (Per Item)',
-    description: 'Rincian setiap barang terjual lengkap dengan qty, satuan, harga, dan laba per baris.',
-    usesDateRange: true,
-    filePrefix: 'Penjualan_Detail',
-    icon: <BookOpen className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--info-soft)] text-[var(--info)]',
-  },
-  {
-    kind: 'purchases',
-    title: 'Pembelian / Restock',
-    description: 'Daftar faktur pembelian dari suplier, metode HPP, status lunas/hutang.',
-    usesDateRange: true,
-    filePrefix: 'Pembelian',
-    icon: <ShoppingBag className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--warning-soft)] text-[var(--warning)]',
-  },
-  {
-    kind: 'stock_ledger',
-    title: 'Kartu Stok',
-    description: 'Mutasi keluar-masuk stok: sebelum, perubahan, sesudah, referensi dokumen.',
-    usesDateRange: true,
-    filePrefix: 'Kartu_Stok',
-    icon: <Layers className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--brand-soft)] text-[var(--brand)]',
-  },
-  {
-    kind: 'debts',
-    title: 'Hutang & Piutang',
-    description: 'Saldo kasbon pelanggan dan hutang suplier beserta status jatuh tempo.',
-    usesDateRange: false,
-    filePrefix: 'Hutang_Piutang',
-    icon: <Users className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--danger-soft)] text-[var(--danger)]',
-  },
-  {
-    kind: 'shifts',
-    title: 'Rekap Shift Kasir',
-    description: 'Modal awal, kas seharusnya, uang fisik akhir, dan selisih kas per shift.',
-    usesDateRange: true,
-    filePrefix: 'Shift_Kasir',
-    icon: <Clock className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--info-soft)] text-[var(--info)]',
-  },
-  {
-    kind: 'expenses',
-    title: 'Pengeluaran & Kas Operasional',
-    description: 'Catatan biaya listrik, gaji, sewa, plastik, dan pemasukan lain harian.',
-    usesDateRange: true,
-    filePrefix: 'Kas_Operasional',
-    icon: <Wallet className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--warning-soft)] text-[var(--warning)]',
-  },
-  {
-    kind: 'profit_loss',
-    title: 'Laporan Laba Rugi',
-    description: 'Ringkasan penjualan bersih, HPP, laba kotor, biaya operasional, dan laba bersih.',
-    usesDateRange: true,
-    filePrefix: 'Laba_Rugi',
-    icon: <TrendingUp className="h-5 w-5" aria-hidden="true" />,
-    toneClass: 'bg-[var(--success-soft)] text-[var(--success)]',
+    id: 'relations_shift',
+    title: 'Pelanggan, Suplier & Shift',
+    items: [
+      {
+        kind: 'debts',
+        title: 'Kasbon & Utang Suplier',
+        description: 'Saldo kasbon pelanggan dan utang suplier beserta jatuh tempo.',
+        usesDateRange: false,
+        filePrefix: 'Kasbon_Utang',
+      },
+      {
+        kind: 'shifts',
+        title: 'Rekap Shift Kasir',
+        description: 'Modal awal, kas seharusnya, uang fisik akhir, dan selisih per shift.',
+        usesDateRange: true,
+        filePrefix: 'Shift_Kasir',
+      },
+    ],
   },
 ];
+
+const PREVIEW_COL_LABELS: Record<string, string> = {
+  sku: 'Kode Barang',
+  product_sku: 'Kode Barang',
+  barcode: 'Barcode',
+  name: 'Nama',
+  product_name: 'Nama Barang',
+  category: 'Kategori',
+  category_name: 'Kategori',
+  base_unit: 'Satuan',
+  unit: 'Satuan',
+  buy_price_avg: 'Harga Modal',
+  buy_price: 'Harga Modal',
+  buy_price_last: 'Harga Beli Terakhir',
+  sell_price: 'Harga Jual',
+  stock_qty: 'Stok',
+  min_stock: 'Stok Minimum',
+  rack_location: 'Lokasi Rak',
+  expired_date: 'Kedaluwarsa',
+  description: 'Catatan',
+  notes: 'Catatan',
+  note: 'Catatan',
+  type: 'Tipe',
+  record_type: 'Tipe',
+  kind: 'Tipe',
+  code: 'Kode',
+  contact_person: 'Kontak',
+  phone: 'Telepon',
+  address: 'Alamat',
+  credit_limit: 'Batas Kasbon',
+  system_qty: 'Stok Sistem',
+  counted_qty: 'Stok Fisik',
+  is_active: 'Aktif',
+};
+
+function humanizeColumnHeader(col: string, kind: TemplateKind): string {
+  const key = col.trim().toLowerCase();
+  if (key === 'name' && kind === 'products') return 'Nama Barang';
+  if (key === 'name' && kind === 'customers') return 'Nama Pelanggan';
+  if (PREVIEW_COL_LABELS[key]) return PREVIEW_COL_LABELS[key];
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
 
 function startOfMonthIso(d: Date): string {
   return toIsoDateInput(new Date(d.getFullYear(), d.getMonth(), 1));
@@ -236,6 +271,8 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
   const [dateTo, setDateTo] = useState(() => toIsoDateInput(today));
   const [exportingKind, setExportingKind] = useState<ExportKind | null>(null);
 
+  const activeTemplate = TEMPLATES.find((t) => t.kind === selectedKind) ?? TEMPLATES[0];
+
   const handleDownloadTemplate = async (meta: TemplateMeta) => {
     setDownloadingTemplate(meta.kind);
     try {
@@ -275,7 +312,11 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
 
   const handleRunPreview = async () => {
     if (!selectedFile) {
-      addToast({ title: 'Pilih file dulu', description: 'Tarik file Excel atau klik tombol Pilih File.', tone: 'warning' });
+      addToast({
+        title: 'Pilih file dulu',
+        description: 'Tarik file Excel atau klik area unggah di atas.',
+        tone: 'warning',
+      });
       return;
     }
     setPreviewLoading(true);
@@ -294,7 +335,8 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
     } catch (err) {
       addToast({
         title: 'Gagal membaca file Excel',
-        description: err instanceof ApiError ? err.message : 'Pastikan format kolom sesuai template.',
+        description:
+          err instanceof ApiError ? err.message : 'Pastikan format kolom sesuai template.',
         tone: 'error',
       });
     } finally {
@@ -335,7 +377,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
       void queryClient.invalidateQueries({ queryKey: ['stock-movements'] });
       void queryClient.invalidateQueries({ queryKey: ['reorder-suggestions'] });
       addToast({
-        title: 'Import selesai!',
+        title: 'Import selesai',
         description: `${res.inserted} ditambah, ${res.updated} diperbarui, ${res.skipped} dilewati.`,
         tone: res.failed > 0 ? 'warning' : 'success',
       });
@@ -370,6 +412,28 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
     return Array.from(keys);
   }, [preview]);
 
+  const uniqueMissingCategories = useMemo(() => {
+    if (!preview?.missing_categories?.length) return [];
+    return Array.from(new Set(preview.missing_categories.map((c) => c.trim()).filter(Boolean)));
+  }, [preview?.missing_categories]);
+
+  const dedupedWarnings = useMemo(() => {
+    if (!preview?.warnings?.length) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of preview.warnings) {
+      const text = raw.trim();
+      if (!text) continue;
+      const lower = text.toLowerCase();
+      // Skip duplicate category warnings already summarized in uniqueMissingCategories
+      if (uniqueMissingCategories.length > 0 && lower.includes('kategori')) continue;
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(text);
+    }
+    return out;
+  }, [preview?.warnings, uniqueMissingCategories]);
+
   const filteredPreviewRows = useMemo(() => {
     if (!preview) return [];
     return preview.rows.filter((row) => {
@@ -379,7 +443,45 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
     });
   }, [preview, errorsOnly, duplicatesOnly]);
 
-  const applyExportPreset = (preset: 'today' | '7d' | 'month' | 'last_month' | 'year' | 'all') => {
+  const previewMetrics: MetricStripItem[] = useMemo(() => {
+    if (!preview) return [];
+    return [
+      { label: 'Total Baris', value: formatNumber(preview.total_rows, 0) },
+      { label: 'Siap Diimpor', value: formatNumber(preview.valid_rows, 0), tone: 'success' },
+      {
+        label: 'Perlu Diperbaiki',
+        value: formatNumber(preview.error_rows, 0),
+        tone: preview.error_rows > 0 ? 'danger' : 'default',
+      },
+      {
+        label: 'Duplikat',
+        value: formatNumber(preview.duplicate_rows, 0),
+        tone: preview.duplicate_rows > 0 ? 'warning' : 'default',
+      },
+    ];
+  }, [preview]);
+
+  const commitMetrics: MetricStripItem[] = useMemo(() => {
+    if (!commitResult) return [];
+    return [
+      { label: 'Ditambahkan', value: formatNumber(commitResult.inserted, 0), tone: 'success' },
+      { label: 'Diperbarui', value: formatNumber(commitResult.updated, 0), tone: 'brand' },
+      { label: 'Dilewati', value: formatNumber(commitResult.skipped, 0), tone: 'warning' },
+      {
+        label: 'Kategori Baru',
+        value: formatNumber(commitResult.categories_created, 0),
+      },
+      {
+        label: 'Gagal',
+        value: formatNumber(commitResult.failed, 0),
+        tone: commitResult.failed > 0 ? 'danger' : 'default',
+      },
+    ];
+  }, [commitResult]);
+
+  const applyExportPreset = (
+    preset: 'today' | '7d' | 'month' | 'last_month' | 'year' | 'all',
+  ) => {
     const now = new Date();
     if (preset === 'today') {
       const iso = toIsoDateInput(now);
@@ -406,7 +508,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
     }
   };
 
-  const handleExport = async (meta: ExportMeta) => {
+  const handleExport = async (meta: ExportRowMeta) => {
     if (meta.usesDateRange && dateFrom && dateTo && dateFrom > dateTo) {
       addToast({
         title: 'Rentang tanggal tidak valid',
@@ -422,7 +524,8 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
           ? { date_from: dateFrom || undefined, date_to: dateTo || undefined }
           : undefined;
       const blob = await api.excel.exportExcel(meta.kind, filter);
-      const stamp = dateFrom && dateTo && meta.usesDateRange ? `${dateFrom}_sd_${dateTo}` : toIsoDateInput();
+      const stamp =
+        dateFrom && dateTo && meta.usesDateRange ? `${dateFrom}_sd_${dateTo}` : toIsoDateInput();
       const fileName = `${meta.filePrefix}_${stamp}.xlsx`;
       downloadBlob(blob, fileName);
       addToast({
@@ -432,7 +535,7 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
       });
     } catch (err) {
       addToast({
-        title: 'Gagal mengekspor data',
+        title: 'Gagal mengunduh data',
         description: err instanceof ApiError ? err.message : 'Terjadi kesalahan saat ekspor.',
         tone: 'error',
       });
@@ -441,657 +544,638 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
     }
   };
 
-  const activeTemplate = TEMPLATES.find((t) => t.kind === selectedKind) ?? TEMPLATES[0];
-
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-[var(--ink)] flex items-center gap-2.5">
-            <FileSpreadsheet className="h-7 w-7 text-[var(--brand)]" aria-hidden="true" />
-            Import &amp; Export Excel
-          </h1>
-          <p className="mt-1 text-sm text-[var(--ink-muted)]">
-            Unggah atau unduh data barang, stok, dan laporan dalam format Excel.
-          </p>
-        </div>
+    <div className="space-y-4 max-w-[1400px] mx-auto">
+      {/* Compact Tabs Bar (no duplicate h1) */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs<ExcelTab>
+          ariaLabel="Pilih mode Import atau Export Excel"
+          value={tab}
+          onChange={setTab}
+          tabs={[
+            {
+              id: 'import',
+              label: 'Import Excel',
+              icon: <Upload className="h-4 w-4" aria-hidden="true" />,
+            },
+            {
+              id: 'export',
+              label: 'Export Laporan (.xlsx)',
+              icon: <Download className="h-4 w-4" aria-hidden="true" />,
+            },
+          ]}
+        />
+        {tab === 'import' && (wizardStep > 1 || selectedFile) && (
+          <Button
+            variant="ghost"
+            size="sm"
+            leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+            onClick={resetWizard}
+          >
+            Mulai Ulang
+          </Button>
+        )}
       </div>
 
-      <Tabs<ExcelTab>
-        ariaLabel="Pilih mode Import atau Export Excel"
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          { id: 'import', label: 'Import Excel', icon: <Upload className="h-4 w-4" aria-hidden="true" /> },
-          { id: 'export', label: 'Export Laporan (.xlsx)', icon: <Download className="h-4 w-4" aria-hidden="true" /> },
-        ]}
-      />
-
+      {/* ===== TAB 1: IMPORT (COMPACT ABOVE-THE-FOLD) ===== */}
       {tab === 'import' && (
-        <div className="space-y-6">
-          {/* 4 Template Cards */}
-          <section aria-labelledby="templates-heading">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 id="templates-heading" className="text-base font-bold text-[var(--ink)]">
-                  Unduh Template Excel Siap Pakai
-                </h2>
-                <p className="text-xs text-[var(--ink-muted)]">
-                  Setiap template sudah dilengkapi contoh pengisian dan sheet <strong>Panduan</strong> dalam Bahasa Indonesia.
-                </p>
-              </div>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              {TEMPLATES.map((tpl) => {
-                const isSelected = selectedKind === tpl.kind;
-                return (
-                  <Card
-                    key={tpl.kind}
-                    padding="sm"
-                    className={`flex flex-col justify-between gap-3 transition-all ${
-                      isSelected ? 'border-[var(--brand)] ring-2 ring-[var(--brand)]/20' : ''
-                    }`}
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${tpl.toneClass}`}>
-                          {tpl.icon}
-                        </div>
-                        {isSelected && <Badge tone="brand">Dipilih</Badge>}
-                      </div>
-                      <h3 className="text-sm font-bold text-[var(--ink)]">{tpl.title}</h3>
-                      <p className="text-xs text-[var(--ink-muted)] leading-relaxed">{tpl.description}</p>
-                      <p className="text-[11px] text-[var(--ink-subtle)] bg-[var(--surface-muted)] rounded-lg px-2.5 py-1.5">
-                        Kolom: {tpl.columnsHint}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 pt-1">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="flex-1"
-                        loading={downloadingTemplate === tpl.kind}
-                        leftIcon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
-                        onClick={() => handleDownloadTemplate(tpl)}
-                      >
-                        Unduh .xlsx
-                      </Button>
-                      <Button
-                        variant={isSelected ? 'primary' : 'secondary'}
-                        size="sm"
-                        onClick={() => {
-                          setSelectedKind(tpl.kind);
-                          if (wizardStep !== 1) resetWizard();
-                        }}
-                      >
-                        Pilih
-                      </Button>
-                    </div>
-                  </Card>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* 3-Step Import Flow */}
-          <Card>
-            <CardHeader
-              title="Langkah Import Data"
-              subtitle={`Jenis data aktif: ${activeTemplate.title}`}
-              action={
-                (wizardStep > 1 || selectedFile) && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                    onClick={resetWizard}
-                  >
-                    Mulai Ulang
-                  </Button>
-                )
-              }
-            />
-
-            {/* Step Indicator */}
-            <ol className="mb-6 grid grid-cols-1 gap-2 sm:grid-cols-3" aria-label="Tahapan import Excel">
-              {[
-                { num: 1, title: '1. Pilih File', desc: 'Unggah .xlsx, .xls, atau .csv' },
-                { num: 2, title: '2. Pratinjau & Validasi', desc: 'Cek otomatis baris bermasalah' },
-                { num: 3, title: '3. Konfirmasi & Simpan', desc: 'Atur duplikat & simpan data' },
-              ].map((s) => {
-                const active = wizardStep === s.num;
-                const done = wizardStep > s.num || (s.num === 3 && Boolean(commitResult));
-                return (
-                  <li
-                    key={s.num}
-                    className={`flex items-center gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
-                      active
-                        ? 'border-[var(--brand)] bg-[var(--brand-soft)]'
-                        : done
-                          ? 'border-[var(--success)]/35 bg-[var(--success-soft)]'
-                          : 'border-[var(--border)] bg-[var(--surface-muted)]/60'
-                    }`}
-                  >
-                    <span
-                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-extrabold ${
+        <Card className="space-y-5">
+          {/* Compact 4-Pill Kind Selector + Unduh Template beside it */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-[var(--border)] pb-4">
+            <div className="space-y-1.5">
+              <div
+                role="group"
+                aria-label="Pilih jenis data import"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {TEMPLATES.map((tpl) => {
+                  const active = selectedKind === tpl.kind;
+                  return (
+                    <button
+                      key={tpl.kind}
+                      type="button"
+                      onClick={() => {
+                        setSelectedKind(tpl.kind);
+                        if (wizardStep !== 1) resetWizard();
+                      }}
+                      className={`inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-xs font-bold transition-colors cursor-pointer ${
                         active
-                          ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
-                          : done
-                            ? 'bg-[var(--success)] text-[var(--success-ink)]'
-                            : 'bg-[var(--surface)] text-[var(--ink-muted)] border border-[var(--border-strong)]'
+                          ? 'border-[var(--brand)] bg-[var(--brand)] text-[var(--brand-ink)]'
+                          : 'border-[var(--border)] bg-[var(--surface-muted)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
                       }`}
                     >
-                      {done ? <CheckCircle2 className="h-4 w-4" aria-hidden="true" /> : s.num}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-[var(--ink)] truncate">{s.title}</p>
-                      <p className="text-[11px] text-[var(--ink-muted)] truncate">{s.desc}</p>
-                    </div>
-                  </li>
-                );
-              })}
-            </ol>
+                      {tpl.icon}
+                      {tpl.pillLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-[var(--ink-muted)]">
+                Kolom {activeTemplate.pillLabel}:{' '}
+                <span className="text-[var(--ink-subtle)]">{activeTemplate.columnsHint}</span>
+              </p>
+            </div>
 
-            {/* Step 1: Dropzone */}
-            {wizardStep === 1 && (
-              <div className="space-y-4">
-                <div
-                  role="button"
-                  tabIndex={0}
-                  aria-label="Area tarik dan lepas file Excel atau klik untuk memilih file"
-                  onClick={() => fileInputRef.current?.click()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }}
-                  onDragLeave={() => setDragActive(false)}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setDragActive(false);
-                    handleFilePicked(e.dataTransfer.files?.[0]);
-                  }}
-                  className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-12 text-center cursor-pointer transition-all ${
-                    dragActive
-                      ? 'border-[var(--brand)] bg-[var(--brand-soft)] scale-[1.005]'
-                      : selectedFile
-                        ? 'border-[var(--success)] bg-[var(--success-soft)]/50'
-                        : 'border-[var(--border-strong)] bg-[var(--surface-muted)]/45 hover:border-[var(--brand)]'
+            <Button
+              variant="outline"
+              loading={downloadingTemplate === activeTemplate.kind}
+              leftIcon={<Download className="h-4 w-4" aria-hidden="true" />}
+              onClick={() => handleDownloadTemplate(activeTemplate)}
+              className="shrink-0 self-start lg:self-center"
+            >
+              Unduh Template .xlsx
+            </Button>
+          </div>
+
+          {/* Step Indicator */}
+          <ol
+            className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            aria-label="Tahapan import Excel"
+          >
+            {[
+              { num: 1, title: '1. Unggah File', desc: 'Format .xlsx, .xls, atau .csv' },
+              { num: 2, title: '2. Pratinjau & Cek', desc: 'Validasi baris otomatis' },
+              { num: 3, title: '3. Konfirmasi & Simpan', desc: 'Atur duplikat lalu simpan' },
+            ].map((s) => {
+              const active = wizardStep === s.num;
+              const done = wizardStep > s.num || (s.num === 3 && Boolean(commitResult));
+              return (
+                <li
+                  key={s.num}
+                  className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 transition-colors ${
+                    active
+                      ? 'bg-[var(--brand-soft)]'
+                      : done
+                        ? 'bg-[var(--success-soft)]'
+                        : 'bg-[var(--surface-muted)]/60'
                   }`}
                 >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".xlsx,.xls,.ods,.csv"
-                    className="sr-only"
-                    onChange={(e) => handleFilePicked(e.target.files?.[0])}
-                  />
-                  <div
-                    className={`mb-3 flex h-14 w-14 items-center justify-center rounded-2xl ${
-                      selectedFile
-                        ? 'bg-[var(--success-soft)] text-[var(--success)]'
-                        : 'bg-[var(--brand-soft)] text-[var(--brand)]'
+                  <span
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-extrabold ${
+                      active
+                        ? 'bg-[var(--brand)] text-[var(--brand-ink)]'
+                        : done
+                          ? 'bg-[var(--success)] text-[var(--success-ink)]'
+                          : 'bg-[var(--surface)] text-[var(--ink-muted)]'
                     }`}
                   >
-                    {selectedFile ? (
-                      <FileSpreadsheet className="h-7 w-7" aria-hidden="true" />
-                    ) : (
-                      <FileUp className="h-7 w-7" aria-hidden="true" />
-                    )}
+                    {done ? <CheckCircle2 className="h-4 w-4" aria-hidden="true" /> : s.num}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[var(--ink)] truncate">{s.title}</p>
+                    <p className="text-[11px] text-[var(--ink-muted)] truncate">{s.desc}</p>
                   </div>
+                </li>
+              );
+            })}
+          </ol>
+
+          {/* Step 1: Dropzone (above the fold) */}
+          {wizardStep === 1 && (
+            <div className="space-y-4">
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label="Area tarik dan lepas file Excel atau klik untuk memilih file"
+                onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragActive(false);
+                  handleFilePicked(e.dataTransfer.files?.[0]);
+                }}
+                className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-9 text-center cursor-pointer transition-all ${
+                  dragActive
+                    ? 'border-[var(--brand)] bg-[var(--brand-soft)]'
+                    : selectedFile
+                      ? 'border-[var(--success)] bg-[var(--success-soft)]/50'
+                      : 'border-[var(--border-strong)] bg-[var(--surface-muted)]/45 hover:border-[var(--brand)]'
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.ods,.csv"
+                  className="sr-only"
+                  onChange={(e) => handleFilePicked(e.target.files?.[0])}
+                />
+                <div
+                  className={`mb-2.5 flex h-12 w-12 items-center justify-center rounded-2xl ${
+                    selectedFile
+                      ? 'bg-[var(--success-soft)] text-[var(--success)]'
+                      : 'bg-[var(--brand-soft)] text-[var(--brand)]'
+                  }`}
+                >
                   {selectedFile ? (
-                    <>
-                      <p className="text-base font-bold text-[var(--ink)]">{selectedFile.name}</p>
-                      <p className="mt-1 text-xs text-[var(--ink-muted)] tabular-nums">
-                        Ukuran: {formatBytes(selectedFile.size)} • Klik untuk mengganti file
-                      </p>
-                    </>
+                    <FileSpreadsheet className="h-6 w-6" aria-hidden="true" />
                   ) : (
-                    <>
-                      <p className="text-base font-bold text-[var(--ink)]">
-                        Tarik &amp; lepas file Excel di sini
-                      </p>
-                      <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                        atau klik untuk memilih file dari komputer (`.xlsx`, `.xls`, `.ods`, `.csv`)
-                      </p>
-                    </>
+                    <FileUp className="h-6 w-6" aria-hidden="true" />
                   )}
                 </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-xs text-[var(--ink-muted)] flex items-center gap-1.5">
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
-                    Belum ada file? Unduh template <strong>{activeTemplate.title}</strong> di atas lalu isi barisnya.
-                  </p>
-                  <Button
-                    variant="primary"
-                    size="lg"
-                    disabled={!selectedFile}
-                    loading={previewLoading}
-                    rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
-                    onClick={handleRunPreview}
-                  >
-                    Periksa &amp; Pratinjau File
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {/* Step 2: Preview & Auto-Validation */}
-            {wizardStep === 2 && preview && (
-              <div className="space-y-4">
-                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                  <StatCard
-                    label="Total Baris"
-                    value={formatNumber(preview.total_rows)}
-                    icon={<FileSpreadsheet className="h-5 w-5" />}
-                    tone="info"
-                  />
-                  <StatCard
-                    label="Siap Diimport"
-                    value={formatNumber(preview.valid_rows)}
-                    icon={<CheckCircle2 className="h-5 w-5" />}
-                    tone="success"
-                  />
-                  <StatCard
-                    label="Perlu Diperbaiki"
-                    value={formatNumber(preview.error_rows)}
-                    icon={<AlertCircle className="h-5 w-5" />}
-                    tone={preview.error_rows > 0 ? 'danger' : 'neutral'}
-                  />
-                  <StatCard
-                    label="Terdeteksi Duplikat"
-                    value={formatNumber(preview.duplicate_rows)}
-                    icon={<AlertTriangle className="h-5 w-5" />}
-                    tone={preview.duplicate_rows > 0 ? 'warning' : 'neutral'}
-                  />
-                </div>
-
-                {preview.missing_categories.length > 0 && (
-                  <div className="rounded-xl border border-[var(--info)]/35 bg-[var(--info-soft)] px-4 py-3 text-sm text-[var(--ink)] flex items-start gap-2.5">
-                    <FolderPlus className="h-5 w-5 text-[var(--info)] shrink-0 mt-0.5" aria-hidden="true" />
-                    <div>
-                      <p className="font-semibold">
-                        Ditemukan {preview.missing_categories.length} kategori baru yang belum ada di sistem:
-                      </p>
-                      <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                        {preview.missing_categories.join(', ')}
-                      </p>
-                    </div>
-                  </div>
-                )}
-
-                {preview.warnings.length > 0 && (
-                  <div className="rounded-xl border border-[var(--warning)]/35 bg-[var(--warning-soft)] px-4 py-3 text-xs text-[var(--ink)] space-y-1">
-                    {preview.warnings.map((w, i) => (
-                      <p key={i} className="flex items-start gap-2">
-                        <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
-                        <span>{w}</span>
-                      </p>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-1.5 text-sm font-medium text-[var(--ink)]">
-                      <input
-                        type="checkbox"
-                        checked={errorsOnly}
-                        onChange={(e) => setErrorsOnly(e.target.checked)}
-                        className="h-4 w-4 rounded"
-                      />
-                      Tampilkan error saja ({preview.error_rows})
-                    </label>
-                    {preview.duplicate_rows > 0 && (
-                      <label className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-1.5 text-sm font-medium text-[var(--ink)]">
-                        <input
-                          type="checkbox"
-                          checked={duplicatesOnly}
-                          onChange={(e) => setDuplicatesOnly(e.target.checked)}
-                          className="h-4 w-4 rounded"
-                        />
-                        Hanya duplikat ({preview.duplicate_rows})
-                      </label>
-                    )}
-                  </div>
-                  <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                    Menampilkan {filteredPreviewRows.length} dari {preview.rows.length} baris
-                  </p>
-                </div>
-
-                {filteredPreviewRows.length === 0 ? (
-                  <EmptyState
-                    icon={<CheckCircle2 className="h-6 w-6" />}
-                    title={errorsOnly ? 'Tidak ada baris yang error!' : 'Tidak ada baris sesuai filter'}
-                    description={
-                      errorsOnly
-                        ? 'Semua baris yang Anda unggah lolos validasi otomatis.'
-                        : 'Matikan filter untuk melihat seluruh data preview.'
-                    }
-                  />
-                ) : (
-                  <TableContainer
-                    caption="Preview validasi data Excel"
-                    maxHeightClass="max-h-[420px]"
-                  >
-                    <thead>
-                      <tr>
-                        <th>Baris</th>
-                        <th>Status</th>
-                        {previewColumns.map((col) => (
-                          <th key={col}>{col.replace(/_/g, ' ')}</th>
-                        ))}
-                        <th>Keterangan / Pesan Error</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredPreviewRows.slice(0, 200).map((row) => (
-                        <tr
-                          key={row.row}
-                          className={!row.is_valid ? 'bg-[var(--danger-soft)]/50' : row.is_duplicate ? 'bg-[var(--warning-soft)]/35' : ''}
-                        >
-                          <th className="font-mono text-xs tabular-nums">#{row.row}</th>
-                          <td>
-                            {!row.is_valid ? (
-                              <Badge tone="danger">Error</Badge>
-                            ) : row.is_duplicate ? (
-                              <Badge tone="warning">Duplikat</Badge>
-                            ) : (
-                              <Badge tone="success">Valid</Badge>
-                            )}
-                          </td>
-                          {previewColumns.map((col) => (
-                            <td key={col} className="whitespace-nowrap tabular-nums text-xs">
-                              {formatCellValue(row.data?.[col])}
-                            </td>
-                          ))}
-                          <td className="min-w-[220px] text-xs">
-                            {row.errors.length > 0 ? (
-                              <ul className="space-y-0.5 text-[var(--danger)] font-medium">
-                                {row.errors.map((errMsg, idx) => (
-                                  <li key={idx}>• {errMsg}</li>
-                                ))}
-                              </ul>
-                            ) : row.is_duplicate ? (
-                              <span className="text-[var(--warning)]">
-                                Sudah ada di database (atur di langkah 3).
-                              </span>
-                            ) : (
-                              <span className="text-[var(--success)]">Siap diimpor</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </TableContainer>
-                )}
-
-                {filteredPreviewRows.length > 200 && (
-                  <p className="text-xs text-[var(--ink-subtle)]">
-                    Menampilkan 200 baris pertama agar tampilan tetap ringan. Seluruh {preview.valid_rows} baris valid tetap akan diproses saat import.
-                  </p>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                  <Button variant="secondary" onClick={() => setWizardStep(1)}>
-                    Kembali Pilih File
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="lg"
-                    disabled={preview.valid_rows === 0}
-                    rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
-                    onClick={() => setWizardStep(3)}
-                  >
-                    Lanjut Konfirmasi ({preview.valid_rows} Baris Valid)
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {/* Step 3: Options, Commit & Summary */}
-            {wizardStep === 3 && preview && (
-              <div className="space-y-5">
-                {!commitResult ? (
+                {selectedFile ? (
                   <>
-                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                      <fieldset className="space-y-2.5 rounded-2xl border border-[var(--border)] p-4">
-                        <legend className="px-1 text-sm font-bold text-[var(--ink)]">
-                          Penanganan Data Duplikat
-                        </legend>
-                        <p className="text-xs text-[var(--ink-muted)]">
-                          Jika SKU, barcode, atau kode sudah ada di data SakuToko:
-                        </p>
-                        <label
-                          className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition-colors ${
-                            duplicateStrategy === 'skip'
-                              ? 'border-[var(--brand)] bg-[var(--brand-soft)]/70'
-                              : 'border-[var(--border)] hover:bg-[var(--surface-muted)]'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name="dup-strategy"
-                            value="skip"
-                            checked={duplicateStrategy === 'skip'}
-                            onChange={() => setDuplicateStrategy('skip')}
-                            className="mt-1 h-4 w-4"
-                          />
-                          <div>
-                            <p className="text-sm font-bold text-[var(--ink)]">Lewati yang sudah ada</p>
-                            <p className="text-xs text-[var(--ink-muted)]">
-                              Aman! Data lama tidak berubah, hanya data baru yang ditambahkan.
-                            </p>
-                          </div>
-                        </label>
-                        <label
-                          className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition-colors ${
-                            duplicateStrategy === 'update'
-                              ? 'border-[var(--brand)] bg-[var(--brand-soft)]/70'
-                              : 'border-[var(--border)] hover:bg-[var(--surface-muted)]'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name="dup-strategy"
-                            value="update"
-                            checked={duplicateStrategy === 'update'}
-                            onChange={() => setDuplicateStrategy('update')}
-                            className="mt-1 h-4 w-4"
-                          />
-                          <div>
-                            <p className="text-sm font-bold text-[var(--ink)]">Update harga &amp; info</p>
-                            <p className="text-xs text-[var(--ink-muted)]">
-                              Cocok untuk update massal harga jual, HPP, rak, atau informasi kontak.
-                            </p>
-                          </div>
-                        </label>
-                      </fieldset>
-
-                      <div className="space-y-4 rounded-2xl border border-[var(--border)] p-4">
-                        <h3 className="text-sm font-bold text-[var(--ink)]">Pengaturan Tambahan</h3>
-                        <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3">
-                          <input
-                            type="checkbox"
-                            checked={autoCreateCategories}
-                            onChange={(e) => setAutoCreateCategories(e.target.checked)}
-                            className="mt-1 h-4 w-4"
-                          />
-                          <div>
-                            <p className="text-sm font-semibold text-[var(--ink)]">
-                              Otomatis buat kategori baru jika belum ada
-                            </p>
-                            <p className="text-xs text-[var(--ink-muted)]">
-                              {preview.missing_categories.length > 0
-                                ? `${preview.missing_categories.length} kategori akan dibuat otomatis.`
-                                : 'Saat ini tidak ada kategori baru yang belum terdaftar.'}
-                            </p>
-                          </div>
-                        </label>
-
-                        <Input
-                          label="Catatan Import (opsional)"
-                          placeholder="Contoh: Import stok awal dari Excel lama"
-                          value={importNote}
-                          onChange={(e) => setImportNote(e.target.value)}
-                        />
-                      </div>
-                    </div>
-
-                    {commitLoading && (
-                      <div className="rounded-xl border border-[var(--brand)]/35 bg-[var(--brand-soft)] p-4 space-y-2" role="status" aria-live="polite">
-                        <p className="text-sm font-semibold text-[var(--ink)]">
-                          Sedang menyimpan {preview.valid_rows} baris dalam satu transaksi aman...
-                        </p>
-                        <progress
-                          aria-label="Proses import data Excel"
-                          className="w-full h-2.5 rounded-full overflow-hidden"
-                        />
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                      <Button variant="secondary" disabled={commitLoading} onClick={() => setWizardStep(2)}>
-                        Kembali ke Pratinjau
-                      </Button>
-                      <Button
-                        variant="success"
-                        size="lg"
-                        loading={commitLoading}
-                        leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
-                        onClick={handleCommit}
-                      >
-                        Jalankan Import Sekarang ({preview.valid_rows} Baris)
-                      </Button>
-                    </div>
+                    <p className="text-sm font-bold text-[var(--ink)]">{selectedFile.name}</p>
+                    <p className="mt-1 text-xs text-[var(--ink-muted)] tabular-nums">
+                      Ukuran: {formatBytes(selectedFile.size)} · Klik untuk mengganti file
+                    </p>
                   </>
                 ) : (
-                  <div className="space-y-5">
-                    <div className="rounded-2xl border border-[var(--success)]/35 bg-[var(--success-soft)] p-5 flex flex-wrap items-start justify-between gap-4">
-                      <div className="flex items-start gap-3">
-                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[var(--success)] text-[var(--success-ink)]">
-                          <CheckCircle2 className="h-6 w-6" aria-hidden="true" />
-                        </div>
-                        <div>
-                          <h3 className="text-lg font-extrabold text-[var(--ink)]">
-                            Import Data Selesai!
-                          </h3>
-                          <p className="text-sm text-[var(--ink-muted)]">
-                            Data berhasil disimpan dan tercatat di riwayat aktivitas.
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {onNavigate && (
-                          <Button
-                            variant="primary"
-                            rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
-                            onClick={() =>
-                              onNavigate(
-                                selectedKind === 'products'
-                                  ? 'products'
-                                  : selectedKind === 'stock_opname'
-                                    ? 'inventory'
-                                    : 'categories',
-                              )
-                            }
-                          >
-                            {selectedKind === 'products'
-                              ? 'Lihat Produk'
-                              : selectedKind === 'stock_opname'
-                                ? 'Buka Stok & Opname'
-                                : 'Lihat Relasi'}
-                          </Button>
-                        )}
-                        <Button variant="secondary" onClick={resetWizard}>
-                          Import File Lain
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-                      <StatCard label="Ditambahkan" value={formatNumber(commitResult.inserted)} tone="success" />
-                      <StatCard label="Diperbarui" value={formatNumber(commitResult.updated)} tone="info" />
-                      <StatCard label="Dilewati" value={formatNumber(commitResult.skipped)} tone="warning" />
-                      <StatCard label="Kategori Baru" value={formatNumber(commitResult.categories_created)} tone="brand" />
-                      <StatCard label="Gagal" value={formatNumber(commitResult.failed)} tone={commitResult.failed > 0 ? 'danger' : 'neutral'} />
-                    </div>
-
-                    {commitResult.errors.length > 0 && (
-                      <div className="space-y-2">
-                        <h4 className="text-sm font-bold text-[var(--danger)]">
-                          Rincian Baris yang Gagal ({commitResult.errors.length})
-                        </h4>
-                        <TableContainer caption="Daftar baris gagal saat simpan import" maxHeightClass="max-h-64">
-                          <thead>
-                            <tr>
-                              <th>Baris</th>
-                              <th>Kolom</th>
-                              <th>Pesan Error</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {commitResult.errors.map((err, i) => (
-                              <tr key={i}>
-                                <td className="font-mono text-xs tabular-nums">#{err.row}</td>
-                                <td className="text-xs font-medium">{err.column || '-'}</td>
-                                <td className="text-xs text-[var(--danger)]">{err.message}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </TableContainer>
-                      </div>
-                    )}
-                  </div>
+                  <>
+                    <p className="text-sm font-bold text-[var(--ink)]">
+                      Tarik &amp; lepas file Excel di sini, atau klik untuk Unggah
+                    </p>
+                    <p className="mt-1 text-xs text-[var(--ink-muted)]">
+                      Mendukung .xlsx, .xls, .ods, dan .csv untuk data{' '}
+                      <strong>{activeTemplate.pillLabel}</strong>
+                    </p>
+                  </>
                 )}
               </div>
-            )}
-          </Card>
-        </div>
-      )}
 
-      {tab === 'export' && (
-        <div className="space-y-5">
-          <Card padding="sm">
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div className="space-y-2">
-                <p className="text-sm font-bold text-[var(--ink)]">Filter Rentang Tanggal Export</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { id: 'today', label: 'Hari Ini' },
-                    { id: '7d', label: '7 Hari' },
-                    { id: 'month', label: 'Bulan Ini' },
-                    { id: 'last_month', label: 'Bulan Lalu' },
-                    { id: 'year', label: 'Tahun Ini' },
-                    { id: 'all', label: 'Semua Data' },
-                  ].map((p) => (
-                    <Button
-                      key={p.id}
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => applyExportPreset(p.id as 'today' | '7d' | 'month' | 'last_month' | 'year' | 'all')}
-                    >
-                      {p.label}
-                    </Button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-[var(--ink-muted)]">
+                  Belum punya formatnya? Klik <strong>Unduh Template .xlsx</strong> di atas lalu
+                  isi baris datanya.
+                </p>
+                <Button
+                  variant="primary"
+                  size="lg"
+                  disabled={!selectedFile}
+                  loading={previewLoading}
+                  rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
+                  onClick={handleRunPreview}
+                >
+                  Periksa &amp; Pratinjau
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* Step 2: Preview & Auto-Validation */}
+          {wizardStep === 2 && preview && (
+            <div className="space-y-4">
+              <MetricStrip items={previewMetrics} />
+
+              {uniqueMissingCategories.length > 0 && (
+                <div className="rounded-xl bg-[var(--info-soft)] px-4 py-3 text-sm text-[var(--ink)] flex items-start gap-2.5">
+                  <FolderPlus
+                    className="h-5 w-5 text-[var(--info)] shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p className="font-semibold text-xs">
+                      Ditemukan {uniqueMissingCategories.length} kategori baru yang akan dibuat
+                      otomatis:
+                    </p>
+                    <p className="mt-1 text-xs text-[var(--ink-muted)]">
+                      {uniqueMissingCategories.join(', ')}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {dedupedWarnings.length > 0 && (
+                <div className="rounded-xl bg-[var(--warning-soft)] px-4 py-3 text-xs text-[var(--ink)] space-y-1">
+                  {dedupedWarnings.map((w, i) => (
+                    <p key={i} className="flex items-start gap-2">
+                      <AlertTriangle
+                        className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <span>{w}</span>
+                    </p>
                   ))}
                 </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <label className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-lg bg-[var(--surface-muted)] px-3 text-xs font-semibold text-[var(--ink)]">
+                    <input
+                      type="checkbox"
+                      checked={errorsOnly}
+                      onChange={(e) => setErrorsOnly(e.target.checked)}
+                      className="h-4 w-4 rounded"
+                    />
+                    Tampilkan error saja ({preview.error_rows})
+                  </label>
+                  {preview.duplicate_rows > 0 && (
+                    <label className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-lg bg-[var(--surface-muted)] px-3 text-xs font-semibold text-[var(--ink)]">
+                      <input
+                        type="checkbox"
+                        checked={duplicatesOnly}
+                        onChange={(e) => setDuplicatesOnly(e.target.checked)}
+                        className="h-4 w-4 rounded"
+                      />
+                      Hanya duplikat ({preview.duplicate_rows})
+                    </label>
+                  )}
+                </div>
+                <p className="text-xs text-[var(--ink-muted)] tabular-nums">
+                  Menampilkan {filteredPreviewRows.length} dari {preview.rows.length} baris
+                </p>
               </div>
-              <div className="flex flex-wrap items-end gap-2.5">
+
+              {filteredPreviewRows.length === 0 ? (
+                <EmptyState
+                  icon={<CheckCircle2 className="h-6 w-6" />}
+                  title={
+                    errorsOnly
+                      ? 'Tidak ada baris yang error'
+                      : 'Tidak ada baris sesuai filter'
+                  }
+                  description={
+                    errorsOnly
+                      ? 'Semua baris yang Anda unggah lolos validasi otomatis.'
+                      : 'Matikan filter untuk melihat seluruh data pratinjau.'
+                  }
+                />
+              ) : (
+                <TableContainer
+                  caption="Pratinjau validasi data Excel"
+                  maxHeightClass="max-h-[400px]"
+                >
+                  <thead>
+                    <tr>
+                      <th>Baris</th>
+                      <th>Status</th>
+                      {previewColumns.map((col) => (
+                        <th key={col} className="whitespace-nowrap">
+                          {humanizeColumnHeader(col, selectedKind)}
+                        </th>
+                      ))}
+                      <th>Keterangan</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredPreviewRows.slice(0, 200).map((row) => (
+                      <tr
+                        key={row.row}
+                        className={
+                          !row.is_valid
+                            ? 'bg-[var(--danger-soft)]/50'
+                            : row.is_duplicate
+                              ? 'bg-[var(--warning-soft)]/35'
+                              : ''
+                        }
+                      >
+                        <th className="font-mono text-xs tabular-nums">#{row.row}</th>
+                        <td>
+                          {!row.is_valid ? (
+                            <Badge tone="danger">Error</Badge>
+                          ) : row.is_duplicate ? (
+                            <Badge tone="warning">Duplikat</Badge>
+                          ) : (
+                            <Badge tone="success">Valid</Badge>
+                          )}
+                        </td>
+                        {previewColumns.map((col) => (
+                          <td key={col} className="whitespace-nowrap tabular-nums text-xs">
+                            {formatCellValue(row.data?.[col])}
+                          </td>
+                        ))}
+                        <td className="min-w-[200px] text-xs">
+                          {row.errors.length > 0 ? (
+                            <ul className="space-y-0.5 text-[var(--danger)] font-medium">
+                              {row.errors.map((errMsg, idx) => (
+                                <li key={idx}>• {errMsg}</li>
+                              ))}
+                            </ul>
+                          ) : row.is_duplicate ? (
+                            <span className="text-[var(--warning)]">
+                              Sudah ada di data toko (atur di langkah 3).
+                            </span>
+                          ) : (
+                            <span className="text-[var(--success)]">Siap diimpor</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </TableContainer>
+              )}
+
+              {filteredPreviewRows.length > 200 && (
+                <p className="text-xs text-[var(--ink-subtle)]">
+                  Menampilkan 200 baris pertama agar tampilan tetap ringan. Seluruh{' '}
+                  {preview.valid_rows} baris valid tetap diproses saat import.
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <Button variant="secondary" onClick={() => setWizardStep(1)}>
+                  Kembali Pilih File
+                </Button>
+                <Button
+                  variant="primary"
+                  size="lg"
+                  disabled={preview.valid_rows === 0}
+                  rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => setWizardStep(3)}
+                >
+                  Lanjut Konfirmasi ({preview.valid_rows} Baris Valid)
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* Step 3: Options, Commit & Summary */}
+          {wizardStep === 3 && preview && (
+            <div className="space-y-5">
+              {!commitResult ? (
+                <>
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <fieldset className="space-y-2.5 rounded-xl bg-[var(--surface-muted)]/45 p-4">
+                      <legend className="text-sm font-bold text-[var(--ink)] mb-1">
+                        Penanganan Data Duplikat
+                      </legend>
+                      <p className="text-xs text-[var(--ink-muted)]">
+                        Jika Kode Barang, barcode, atau kode sudah ada di SakuToko:
+                      </p>
+                      <label
+                        className={`flex cursor-pointer items-start gap-3 rounded-xl p-3 transition-colors ${
+                          duplicateStrategy === 'skip'
+                            ? 'bg-[var(--brand-soft)]'
+                            : 'bg-[var(--surface)] hover:bg-[var(--surface-hover)]'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="dup-strategy"
+                          value="skip"
+                          checked={duplicateStrategy === 'skip'}
+                          onChange={() => setDuplicateStrategy('skip')}
+                          className="mt-1 h-4 w-4"
+                        />
+                        <div>
+                          <p className="text-sm font-bold text-[var(--ink)]">
+                            Lewati yang sudah ada
+                          </p>
+                          <p className="text-xs text-[var(--ink-muted)]">
+                            Data lama tidak berubah, hanya data baru yang ditambahkan.
+                          </p>
+                        </div>
+                      </label>
+                      <label
+                        className={`flex cursor-pointer items-start gap-3 rounded-xl p-3 transition-colors ${
+                          duplicateStrategy === 'update'
+                            ? 'bg-[var(--brand-soft)]'
+                            : 'bg-[var(--surface)] hover:bg-[var(--surface-hover)]'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="dup-strategy"
+                          value="update"
+                          checked={duplicateStrategy === 'update'}
+                          onChange={() => setDuplicateStrategy('update')}
+                          className="mt-1 h-4 w-4"
+                        />
+                        <div>
+                          <p className="text-sm font-bold text-[var(--ink)]">
+                            Perbarui harga &amp; info
+                          </p>
+                          <p className="text-xs text-[var(--ink-muted)]">
+                            Cocok untuk memperbarui harga jual, harga modal, rak, atau kontak.
+                          </p>
+                        </div>
+                      </label>
+                    </fieldset>
+
+                    <div className="space-y-4 rounded-xl bg-[var(--surface-muted)]/45 p-4">
+                      <h3 className="text-sm font-bold text-[var(--ink)]">Pengaturan Tambahan</h3>
+                      <label className="flex cursor-pointer items-start gap-3 rounded-xl bg-[var(--surface)] p-3">
+                        <input
+                          type="checkbox"
+                          checked={autoCreateCategories}
+                          onChange={(e) => setAutoCreateCategories(e.target.checked)}
+                          className="mt-1 h-4 w-4"
+                        />
+                        <div>
+                          <p className="text-sm font-semibold text-[var(--ink)]">
+                            Otomatis buat kategori baru jika belum ada
+                          </p>
+                          <p className="text-xs text-[var(--ink-muted)]">
+                            {uniqueMissingCategories.length > 0
+                              ? `${uniqueMissingCategories.length} kategori akan dibuat otomatis.`
+                              : 'Saat ini tidak ada kategori baru yang belum terdaftar.'}
+                          </p>
+                        </div>
+                      </label>
+
+                      <Input
+                        label="Catatan Import (opsional)"
+                        placeholder="Contoh: Import stok awal dari Excel lama"
+                        value={importNote}
+                        onChange={(e) => setImportNote(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  {commitLoading && (
+                    <div
+                      className="rounded-xl bg-[var(--brand-soft)] p-4 space-y-2"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      <p className="text-sm font-semibold text-[var(--ink)]">
+                        Sedang menyimpan {preview.valid_rows} baris...
+                      </p>
+                      <progress
+                        aria-label="Proses import data Excel"
+                        className="w-full h-2.5 rounded-full overflow-hidden"
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <Button
+                      variant="secondary"
+                      disabled={commitLoading}
+                      onClick={() => setWizardStep(2)}
+                    >
+                      Kembali ke Pratinjau
+                    </Button>
+                    <Button
+                      variant="success"
+                      size="lg"
+                      loading={commitLoading}
+                      leftIcon={<CheckCircle2 className="h-5 w-5" aria-hidden="true" />}
+                      onClick={handleCommit}
+                    >
+                      Simpan Data Import ({preview.valid_rows} Baris)
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-5">
+                  <div className="rounded-2xl bg-[var(--success-soft)] p-5 flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[var(--success)] text-[var(--success-ink)]">
+                        <CheckCircle2 className="h-6 w-6" aria-hidden="true" />
+                      </div>
+                      <div>
+                        <h3 className="text-base font-extrabold text-[var(--ink)]">
+                          Import Data Selesai
+                        </h3>
+                        <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                          Data berhasil disimpan dan tercatat di riwayat aktivitas.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {onNavigate && (
+                        <Button
+                          variant="primary"
+                          rightIcon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
+                          onClick={() =>
+                            onNavigate(
+                              selectedKind === 'products'
+                                ? 'products'
+                                : selectedKind === 'stock_opname'
+                                  ? 'inventory'
+                                  : 'categories',
+                            )
+                          }
+                        >
+                          {selectedKind === 'products'
+                            ? 'Lihat Daftar Barang'
+                            : selectedKind === 'stock_opname'
+                              ? 'Buka Cek Stok Fisik'
+                              : 'Lihat Pelanggan & Suplier'}
+                        </Button>
+                      )}
+                      <Button variant="secondary" onClick={resetWizard}>
+                        Import File Lain
+                      </Button>
+                    </div>
+                  </div>
+
+                  <MetricStrip items={commitMetrics} />
+
+                  {commitResult.errors.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-sm font-bold text-[var(--danger)]">
+                        Rincian Baris yang Gagal ({commitResult.errors.length})
+                      </h4>
+                      <TableContainer
+                        caption="Daftar baris gagal saat simpan import"
+                        maxHeightClass="max-h-64"
+                      >
+                        <thead>
+                          <tr>
+                            <th>Baris</th>
+                            <th>Kolom</th>
+                            <th>Pesan Error</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {commitResult.errors.map((err, i) => (
+                            <tr key={i}>
+                              <td className="font-mono text-xs tabular-nums">#{err.row}</td>
+                              <td className="text-xs font-medium">{err.column || '-'}</td>
+                              <td className="text-xs text-[var(--danger)]">{err.message}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </TableContainer>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* ===== TAB 2: EXPORT (GROUPED 2-COLUMN LEDGER LIST) ===== */}
+      {tab === 'export' && (
+        <div className="space-y-4">
+          <Card padding="sm">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Preset periode unduh">
+                {[
+                  { id: 'today', label: 'Hari Ini' },
+                  { id: '7d', label: '7 Hari' },
+                  { id: 'month', label: 'Bulan Ini' },
+                  { id: 'last_month', label: 'Bulan Lalu' },
+                  { id: 'year', label: 'Tahun Ini' },
+                  { id: 'all', label: 'Semua' },
+                ].map((p) => (
+                  <Button
+                    key={p.id}
+                    variant="secondary"
+                    size="sm"
+                    onClick={() =>
+                      applyExportPreset(
+                        p.id as 'today' | '7d' | 'month' | 'last_month' | 'year' | 'all',
+                      )
+                    }
+                  >
+                    {p.label}
+                  </Button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
                 <Input
                   type="date"
-                  label="Dari Tanggal"
+                  label="Dari"
                   value={dateFrom}
                   onChange={(e) => setDateFrom(e.target.value)}
                 />
                 <Input
                   type="date"
-                  label="Sampai Tanggal"
+                  label="Sampai"
                   value={dateTo}
                   onChange={(e) => setDateTo(e.target.value)}
                 />
@@ -1099,31 +1183,86 @@ export default function ExcelPage({ onNavigate }: { onNavigate?: (route: NavRout
             </div>
           </Card>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {EXPORTS.map((meta) => (
-              <Card key={meta.kind} className="flex flex-col justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className={`flex h-11 w-11 items-center justify-center rounded-xl ${meta.toneClass}`}>
-                      {meta.icon}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+            {/* Left column: Penjualan & Laba */}
+            <Card padding="none" className="overflow-hidden">
+              <div className="border-b border-[var(--border)] bg-[var(--surface-muted)]/60 px-4 py-3">
+                <h2 className="text-sm font-extrabold text-[var(--ink)]">
+                  {EXPORT_GROUPS[0].title}
+                </h2>
+              </div>
+              <ul className="divide-y divide-[var(--border)]">
+                {EXPORT_GROUPS[0].items.map((meta) => (
+                  <li
+                    key={meta.kind}
+                    className="flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-[var(--surface-muted)]/40 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-[var(--ink)]">{meta.title}</span>
+                        <Badge tone={meta.usesDateRange ? 'brand' : 'neutral'}>
+                          {meta.usesDateRange ? 'Sesuai Tanggal' : 'Semua Data'}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 text-xs text-[var(--ink-muted)]">{meta.description}</p>
                     </div>
-                    <Badge tone={meta.usesDateRange ? 'brand' : 'neutral'}>
-                      {meta.usesDateRange ? 'Pakai Filter Tanggal' : 'Seluruh Data'}
-                    </Badge>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      loading={exportingKind === meta.kind}
+                      leftIcon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => handleExport(meta)}
+                      className="shrink-0"
+                    >
+                      Unduh .xlsx
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+
+            {/* Right column: Barang & Stok + Pelanggan, Suplier & Shift */}
+            <div className="space-y-4">
+              {EXPORT_GROUPS.slice(1).map((group) => (
+                <Card key={group.id} padding="none" className="overflow-hidden">
+                  <div className="border-b border-[var(--border)] bg-[var(--surface-muted)]/60 px-4 py-3">
+                    <h2 className="text-sm font-extrabold text-[var(--ink)]">{group.title}</h2>
                   </div>
-                  <h3 className="text-base font-bold text-[var(--ink)]">{meta.title}</h3>
-                  <p className="text-xs text-[var(--ink-muted)] leading-relaxed">{meta.description}</p>
-                </div>
-                <Button
-                  variant="primary"
-                  loading={exportingKind === meta.kind}
-                  leftIcon={<Download className="h-4 w-4" aria-hidden="true" />}
-                  onClick={() => handleExport(meta)}
-                >
-                  Unduh .xlsx
-                </Button>
-              </Card>
-            ))}
+                  <ul className="divide-y divide-[var(--border)]">
+                    {group.items.map((meta) => (
+                      <li
+                        key={meta.kind}
+                        className="flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-[var(--surface-muted)]/40 transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold text-[var(--ink)]">
+                              {meta.title}
+                            </span>
+                            <Badge tone={meta.usesDateRange ? 'brand' : 'neutral'}>
+                              {meta.usesDateRange ? 'Sesuai Tanggal' : 'Semua Data'}
+                            </Badge>
+                          </div>
+                          <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                            {meta.description}
+                          </p>
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          loading={exportingKind === meta.kind}
+                          leftIcon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
+                          onClick={() => handleExport(meta)}
+                          className="shrink-0"
+                        >
+                          Unduh .xlsx
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                </Card>
+              ))}
+            </div>
           </div>
         </div>
       )}

@@ -109,7 +109,7 @@ pub async fn ws_handler(
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err(ApiError::unauthorized(
-            "Token WebSocket wajib dikirim melalui parameter ?token=...",
+            "Koneksi pembaruan langsung memerlukan sesi masuk yang valid.",
         ));
     }
 

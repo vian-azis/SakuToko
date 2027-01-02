@@ -110,7 +110,7 @@ export function ToastViewport({
             type="button"
             onClick={() => onDismiss(t.id)}
             aria-label="Tutup notifikasi"
-            className="text-[var(--ink-subtle)] hover:text-[var(--ink)] p-0.5 rounded cursor-pointer"
+            className="inline-flex h-8 w-8 -mr-1.5 -mt-1 shrink-0 items-center justify-center rounded-lg text-[var(--ink-subtle)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] cursor-pointer"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>

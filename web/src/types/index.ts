@@ -7,6 +7,7 @@ export type DiscountType = 'AMOUNT' | 'PERCENT';
 export type NavRoute =
   | 'dashboard'
   | 'pos'
+  | 'cash'
   | 'products'
   | 'categories'
   | 'inventory'

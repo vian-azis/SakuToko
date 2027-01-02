@@ -80,6 +80,93 @@ export function CardHeader({ title, subtitle, action, className }: CardHeaderPro
   );
 }
 
+export interface MetricStripItem {
+  label: string;
+  value: string;
+  sub?: string;
+  tone?: 'default' | 'brand' | 'success' | 'warning' | 'danger';
+  onClick?: () => void;
+}
+
+export interface MetricStripProps {
+  items: MetricStripItem[];
+  className?: string;
+}
+
+const metricToneClasses: Record<NonNullable<MetricStripItem['tone']>, string> = {
+  default: 'text-[var(--ink)]',
+  brand: 'text-[var(--brand)]',
+  success: 'text-[var(--success)]',
+  warning: 'text-[var(--warning)]',
+  danger: 'text-[var(--danger)]',
+};
+
+function metricStripGridClass(count: number): string {
+  if (count <= 1) return 'grid-cols-1';
+  if (count === 2) return 'grid-cols-2';
+  if (count === 3) return 'grid-cols-2 sm:grid-cols-3';
+  if (count === 4) return 'grid-cols-2 lg:grid-cols-4';
+  if (count === 5) return 'grid-cols-2 lg:grid-cols-5';
+  return 'grid-cols-2 md:grid-cols-3 lg:grid-cols-6';
+}
+
+export function MetricStrip({ items, className }: MetricStripProps) {
+  if (items.length === 0) return null;
+
+  return (
+    <div
+      className={cn(
+        'grid gap-px rounded-2xl border border-[var(--border)] bg-[var(--border)] overflow-hidden shadow-[var(--shadow-xs)]',
+        metricStripGridClass(items.length),
+        className,
+      )}
+    >
+      {items.map((item, idx) => {
+        const isLast = idx === items.length - 1;
+        const spanClass =
+          isLast && items.length === 3
+            ? 'col-span-2 sm:col-span-1'
+            : isLast && items.length === 5
+              ? 'col-span-2 lg:col-span-1'
+              : undefined;
+        const tone = item.tone ?? 'default';
+        const Comp = item.onClick ? 'button' : 'div';
+
+        return (
+          <Comp
+            key={`${item.label}-${idx}`}
+            type={item.onClick ? 'button' : undefined}
+            onClick={item.onClick}
+            className={cn(
+              'bg-[var(--surface)] px-4 py-3.5 text-left min-w-0 flex flex-col justify-between',
+              item.onClick &&
+                'min-h-11 cursor-pointer transition-colors hover:bg-[var(--surface-muted)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--brand)]',
+              spanClass,
+            )}
+          >
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-subtle)] leading-snug">
+              {item.label}
+            </p>
+            <p
+              className={cn(
+                'mt-1 text-lg sm:text-xl font-extrabold tabular-nums tracking-tight leading-tight break-words',
+                metricToneClasses[tone],
+              )}
+            >
+              {item.value}
+            </p>
+            {item.sub && (
+              <p className="mt-1 text-xs text-[var(--ink-muted)] leading-snug break-words">
+                {item.sub}
+              </p>
+            )}
+          </Comp>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface StatCardProps {
   label: string;
   value: string | number;

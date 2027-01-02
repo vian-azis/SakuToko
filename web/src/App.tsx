@@ -12,6 +12,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import type { ColorThemeId, NavRoute, RealtimeEvent } from './types';
 
 const PosPage = React.lazy(() => import('./pages/PosPage'));
+const CashExpensesPage = React.lazy(() => import('./pages/CashExpensesPage'));
 const ProductsPage = React.lazy(() => import('./pages/ProductsPage'));
 const CategoriesSuppliersPage = React.lazy(() => import('./pages/CategoriesSuppliersPage'));
 const InventoryPage = React.lazy(() => import('./pages/InventoryPage'));
@@ -25,6 +26,7 @@ const CustomerDisplayPage = React.lazy(() => import('./pages/CustomerDisplayPage
 const VALID_ROUTES: NavRoute[] = [
   'dashboard',
   'pos',
+  'cash',
   'products',
   'categories',
   'inventory',
@@ -325,8 +327,8 @@ export function App() {
             addToast({
               title: `Pesanan baru dari HP (${ev.user_name || 'Petugas'})`,
               description: ev.notes
-                ? `${ev.notes} siap diambil di Kasir POS.`
-                : 'Keranjang siap dilanjutkan di menu Kasir POS.',
+                ? `${ev.notes} siap diambil di menu Kasir.`
+                : 'Keranjang siap dilanjutkan di menu Kasir.',
               tone: 'info',
               durationMs: 6000,
             });
@@ -550,6 +552,8 @@ export function App() {
         return <DashboardPage onNavigate={navigate} />;
       case 'pos':
         return <PosPage onNavigate={navigate} />;
+      case 'cash':
+        return <CashExpensesPage onNavigate={navigate} />;
       case 'products':
         return <ProductsPage onNavigate={navigate} />;
       case 'categories':

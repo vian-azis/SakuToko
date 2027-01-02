@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertTriangle,
   Banknote,
   Copy,
   Edit3,
@@ -17,10 +16,10 @@ import {
   Trash2,
   Truck,
   Users,
-  Wallet,
 } from 'lucide-react';
 import { ApiError, api, printHtmlDocument } from '../lib/api';
 import {
+  buildWaShareUrl,
   formatDateIndo,
   formatDateTimeIndo,
   formatNumber,
@@ -40,15 +39,16 @@ import {
   Dialog,
   EmptyState,
   Input,
+  MetricStrip,
   RupiahInput,
   Select,
   Skeleton,
   Spinner,
-  StatCard,
   TableContainer,
   Tabs,
   Textarea,
 } from '../components/ui';
+import type { MetricStripItem } from '../components/ui';
 import type { Category, Customer, DebtPayment, NavRoute, Supplier } from '../types';
 
 type RelTab = 'categories' | 'suppliers' | 'customers';
@@ -61,10 +61,13 @@ function buildKwitansiHtml(
 ): string {
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const title = payment.party_type === 'CUSTOMER' ? 'KWITANSI PELUNASAN KASBON' : 'BUKTI PEMBAYARAN HUTANG SUPLIER';
-  const partyLabel = payment.party_type === 'CUSTOMER' ? 'Telah diterima dari' : 'Telah dibayarkan kepada';
-  const methodLabel =
-    payment.method === 'CASH' ? 'Tunai' : payment.method === 'TRANSFER' ? 'Transfer Bank' : payment.method;
+  const title =
+    payment.party_type === 'CUSTOMER'
+      ? 'KWITANSI PELUNASAN KASBON'
+      : 'BUKTI PEMBAYARAN UTANG SUPLIER';
+  const partyLabel =
+    payment.party_type === 'CUSTOMER' ? 'Telah diterima dari' : 'Telah dibayarkan kepada';
+  const methodLabel = paymentMethodLabel(payment.method);
   return `<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -119,6 +122,27 @@ function buildKwitansiHtml(
   </div>
 </body>
 </html>`;
+}
+
+function buildKwitansiWaText(payment: DebtPayment, storeName: string): string {
+  const lines = [
+    `*KWITANSI PEMBAYARAN KASBON*`,
+    `*${storeName}*`,
+    `No. Kwitansi: ${payment.receipt_no}`,
+    `Tanggal: ${formatDateTimeIndo(payment.created_at)}`,
+    '',
+    `Halo Bapak/Ibu *${payment.party_name}*,`,
+    `Terima kasih, pembayaran kasbon Anda telah kami terima:`,
+    `Nominal Bayar: *${formatRupiah(payment.amount)}*`,
+    `Metode: ${paymentMethodLabel(payment.method)}`,
+    `Kasbon Sebelumnya: ${formatRupiah(payment.balance_before)}`,
+    `Sisa Kasbon: *${formatRupiah(payment.balance_after)}*`,
+  ];
+  if (payment.notes) {
+    lines.push(`Catatan: ${payment.notes}`);
+  }
+  lines.push('', 'Terima kasih sudah berbelanja di toko kami!');
+  return lines.join('\n');
 }
 
 function readCategoriesHashParams(): { tab: RelTab; filterDebt: boolean } {
@@ -210,6 +234,7 @@ export default function CategoriesSuppliersPage({
     const t = setTimeout(() => setDebouncedCustSearch(custSearch.trim()), 220);
     return () => clearTimeout(t);
   }, [custSearch]);
+
   const [custIncludeInactive, setCustIncludeInactive] = useState(false);
   const [custModalOpen, setCustModalOpen] = useState(false);
   const [editingCust, setEditingCust] = useState<Customer | null>(null);
@@ -229,19 +254,24 @@ export default function CategoriesSuppliersPage({
     partyType: 'CUSTOMER' | 'SUPPLIER';
     id: string;
     name: string;
+    phone?: string;
     totalDebt: number;
   } | null>(null);
   const [payMethod, setPayMethod] = useState<'CASH' | 'TRANSFER' | 'QRIS'>('CASH');
   const [payAmountInput, setPayAmountInput] = useState('');
   const [payNotes, setPayNotes] = useState('');
   const [paySubmitting, setPaySubmitting] = useState(false);
-  const [lastPaymentReceipt, setLastPaymentReceipt] = useState<DebtPayment | null>(null);
+  const [lastPaymentReceipt, setLastPaymentReceipt] = useState<{
+    payment: DebtPayment;
+    phone?: string;
+  } | null>(null);
 
   // Party history modal (Customer sales + installments, or Supplier payments)
   const [historyParty, setHistoryParty] = useState<{
     partyType: 'CUSTOMER' | 'SUPPLIER';
     id: string;
     name: string;
+    phone?: string;
     totalDebt: number;
     creditLimit?: number;
     points?: number;
@@ -256,6 +286,13 @@ export default function CategoriesSuppliersPage({
   const [waBusyId, setWaBusyId] = useState<string | null>(null);
 
   // Queries
+  const loyaltyQuery = useQuery({
+    queryKey: ['loyalty-settings'],
+    queryFn: () => api.store.getLoyaltySettings(),
+    staleTime: 60_000,
+  });
+  const loyaltyEnabled = Boolean(loyaltyQuery.data?.enabled);
+
   const categoriesQuery = useQuery({
     queryKey: ['categories', true],
     queryFn: () => api.categories.list(true),
@@ -293,7 +330,9 @@ export default function CategoriesSuppliersPage({
   const historyPointsQuery = useQuery({
     queryKey: ['customer-points', historyParty?.id],
     queryFn: () => api.customers.listPoints(historyParty!.id, 50),
-    enabled: Boolean(historyParty && historyParty.partyType === 'CUSTOMER' && historySubTab === 'points'),
+    enabled: Boolean(
+      historyParty && historyParty.partyType === 'CUSTOMER' && historySubTab === 'points',
+    ),
   });
 
   const handleOpenWaReminder = async (c: Customer) => {
@@ -351,6 +390,43 @@ export default function CategoriesSuppliersPage({
     ).length;
     return { count: list.length, totalReceivable, nearLimit };
   }, [customersQuery.data]);
+
+  const supplierMetrics: MetricStripItem[] = useMemo(
+    () => [
+      { label: 'Total Suplier', value: formatNumber(supplierSummary.count, 0), tone: 'brand' },
+      {
+        label: 'Total Utang Suplier',
+        value: formatRupiah(supplierSummary.totalPayable),
+        sub: `${supplierSummary.withDebt} suplier belum lunas`,
+        tone: supplierSummary.totalPayable > 0 ? 'warning' : 'success',
+      },
+      {
+        label: 'Status Tagihan',
+        value: supplierSummary.totalPayable === 0 ? 'Lunas' : 'Ada Tagihan',
+        tone: supplierSummary.totalPayable === 0 ? 'success' : 'default',
+      },
+    ],
+    [supplierSummary],
+  );
+
+  const customerMetrics: MetricStripItem[] = useMemo(
+    () => [
+      { label: 'Total Pelanggan', value: formatNumber(customerSummary.count, 0), tone: 'brand' },
+      {
+        label: 'Total Kasbon',
+        value: formatRupiah(customerSummary.totalReceivable),
+        sub: 'Tagihan pelanggan yang belum lunas',
+        tone: customerSummary.totalReceivable > 0 ? 'warning' : 'success',
+      },
+      {
+        label: 'Mendekati Limit',
+        value: formatNumber(customerSummary.nearLimit, 0),
+        sub: '80% atau lebih dari batas kasbon',
+        tone: customerSummary.nearLimit > 0 ? 'danger' : 'success',
+      },
+    ],
+    [customerSummary],
+  );
 
   // Category CRUD handlers
   const openCatCreate = () => {
@@ -547,6 +623,7 @@ export default function CategoriesSuppliersPage({
       return;
     }
     setPaySubmitting(true);
+    const partyPhone = payParty.phone;
     try {
       const receipt = await api.debts.pay({
         party_type: payParty.partyType,
@@ -556,12 +633,15 @@ export default function CategoriesSuppliersPage({
         notes: payNotes.trim() || undefined,
       });
       playBeep('success');
-      setLastPaymentReceipt(receipt);
+      setLastPaymentReceipt({ payment: receipt, phone: partyPhone });
       setPayParty(null);
       setPayAmountInput('');
       setPayNotes('');
       addToast({
-        title: payParty.partyType === 'CUSTOMER' ? 'Cicilan kasbon diterima!' : 'Pembayaran hutang dicatat!',
+        title:
+          payParty.partyType === 'CUSTOMER'
+            ? 'Pembayaran kasbon diterima'
+            : 'Pembayaran utang dicatat',
         description: `${receipt.receipt_no} · Sisa saldo ${formatRupiah(receipt.balance_after)}`,
         tone: 'success',
       });
@@ -590,53 +670,49 @@ export default function CategoriesSuppliersPage({
     );
   };
 
+  const openKwitansiWa = (p: DebtPayment, phone?: string) => {
+    const text = buildKwitansiWaText(p, store?.name || 'SakuToko');
+    const url = buildWaShareUrl(phone, text);
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
   return (
     <div className="space-y-4">
-      {/* Header */}
+      {/* Compact Tabs + Laporan Shortcut (no duplicate h1) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-[var(--ink)] tracking-tight">
-            Kategori, Suplier & Pelanggan
-          </h1>
-          <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-            Kelola kategori barang, suplier, dan pelanggan.
-          </p>
-        </div>
+        <Tabs<RelTab>
+          ariaLabel="Kelompok data relasi"
+          value={tab}
+          onChange={setTab}
+          tabs={[
+            {
+              id: 'customers',
+              label: 'Pelanggan & Kasbon',
+              icon: <Users className="h-4 w-4" />,
+              badge: customersQuery.data?.length,
+            },
+            {
+              id: 'suppliers',
+              label: 'Suplier & Utang',
+              icon: <Truck className="h-4 w-4" />,
+              badge: suppliersQuery.data?.length,
+            },
+            {
+              id: 'categories',
+              label: 'Kategori Barang',
+              icon: <FolderTree className="h-4 w-4" />,
+              badge: categoriesQuery.data?.length,
+            },
+          ]}
+        />
         {onNavigate && (
           <Button variant="outline" size="sm" onClick={() => onNavigate('reports', 'tab=debts')}>
-            Lihat Laporan Hutang/Piutang
+            Laporan Kasbon &amp; Utang
           </Button>
         )}
       </div>
 
-      {/* Tabs */}
-      <Tabs<RelTab>
-        ariaLabel="Kelompok data relasi"
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          {
-            id: 'customers',
-            label: 'Pelanggan & Kasbon',
-            icon: <Users className="h-4 w-4" />,
-            badge: customersQuery.data?.length,
-          },
-          {
-            id: 'suppliers',
-            label: 'Suplier / Distributor',
-            icon: <Truck className="h-4 w-4" />,
-            badge: suppliersQuery.data?.length,
-          },
-          {
-            id: 'categories',
-            label: 'Kategori Produk',
-            icon: <FolderTree className="h-4 w-4" />,
-            badge: categoriesQuery.data?.length,
-          },
-        ]}
-      />
-
-      {/* ===== TAB 1: KATEGORI ===== */}
+      {/* ===== TAB 1: KATEGORI BARANG ===== */}
       {tab === 'categories' && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -644,7 +720,7 @@ export default function CategoriesSuppliersPage({
               type="search"
               value={catSearch}
               onChange={(e) => setCatSearch(e.target.value)}
-              placeholder="Cari kategori..."
+              placeholder="Cari kategori barang..."
               leftAddon={<Search className="h-4 w-4" />}
               wrapperClassName="w-full sm:w-80"
             />
@@ -678,17 +754,17 @@ export default function CategoriesSuppliersPage({
               <div className="p-6">
                 <EmptyState
                   icon={<FolderTree className="h-6 w-6" />}
-                  title="Belum ada kategori"
+                  title="Belum ada kategori barang"
                   description="Buat kategori seperti Sembako, Minuman, ATK, atau Obat Pertanian agar kasir lebih cepat."
                 />
               </div>
             ) : (
-              <TableContainer ariaLabel="Tabel kategori produk" className="border-0 rounded-none">
+              <TableContainer ariaLabel="Tabel kategori barang" className="border-0 rounded-none">
                 <thead>
                   <tr>
                     <th>Nama Kategori</th>
                     <th>Deskripsi</th>
-                    <th className="text-center">Jumlah Produk</th>
+                    <th className="text-center">Jumlah Barang</th>
                     <th className="text-center">Urutan</th>
                     <th>Status</th>
                     <th className="text-right">Aksi</th>
@@ -701,7 +777,7 @@ export default function CategoriesSuppliersPage({
                       <td className="text-xs text-[var(--ink-muted)]">{c.description || '-'}</td>
                       <td className="text-center">
                         <Badge tone="brand" className="tabular-nums">
-                          {c.product_count} produk
+                          {c.product_count} barang
                         </Badge>
                       </td>
                       <td className="text-center text-xs tabular-nums text-[var(--ink-muted)]">
@@ -718,7 +794,7 @@ export default function CategoriesSuppliersPage({
                             <Button
                               size="icon"
                               variant="ghost"
-                              className="min-h-8 min-w-8"
+                              className="h-10 w-10"
                               aria-label={`Edit ${c.name}`}
                               onClick={() => openCatEdit(c)}
                             >
@@ -727,7 +803,7 @@ export default function CategoriesSuppliersPage({
                             <Button
                               size="icon"
                               variant="ghost"
-                              className="min-h-8 min-w-8 text-[var(--danger)]"
+                              className="h-10 w-10 text-[var(--danger)]"
                               aria-label={`Hapus ${c.name}`}
                               onClick={() => setDeleteCatTarget(c)}
                             >
@@ -747,30 +823,10 @@ export default function CategoriesSuppliersPage({
         </div>
       )}
 
-      {/* ===== TAB 2: SUPLIER ===== */}
+      {/* ===== TAB 2: SUPLIER & UTANG ===== */}
       {tab === 'suppliers' && (
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <StatCard
-              label="Total Suplier"
-              value={supplierSummary.count}
-              icon={<Truck className="h-5 w-5" />}
-              tone="brand"
-            />
-            <StatCard
-              label="Total Hutang Dagang"
-              value={formatRupiah(supplierSummary.totalPayable)}
-              sublabel={`${supplierSummary.withDebt} suplier belum lunas`}
-              icon={<Wallet className="h-5 w-5" />}
-              tone={supplierSummary.totalPayable > 0 ? 'warning' : 'success'}
-            />
-            <StatCard
-              label="Status Pembayaran"
-              value={supplierSummary.totalPayable === 0 ? 'Lunas' : 'Ada Tagihan'}
-              icon={<Banknote className="h-5 w-5" />}
-              tone={supplierSummary.totalPayable === 0 ? 'success' : 'info'}
-            />
-          </div>
+        <div className="space-y-4">
+          <MetricStrip items={supplierMetrics} />
 
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2">
@@ -786,15 +842,15 @@ export default function CategoriesSuppliersPage({
                 type="button"
                 onClick={() => setSupDebtOnly((v) => !v)}
                 className={cn(
-                  'rounded-full border px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors',
+                  'min-h-10 rounded-full border px-3.5 text-xs font-semibold cursor-pointer transition-colors',
                   supDebtOnly
                     ? 'border-[var(--warning)] bg-[var(--warning-soft)] text-[var(--warning)]'
                     : 'border-[var(--border)] bg-[var(--surface-muted)] text-[var(--ink-muted)]',
                 )}
               >
-                Punya Hutang Saja
+                Punya Utang Saja
               </button>
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--ink-muted)] cursor-pointer">
+              <label className="inline-flex min-h-10 items-center gap-2 text-xs font-semibold text-[var(--ink-muted)] cursor-pointer px-1">
                 <input
                   type="checkbox"
                   checked={supIncludeInactive}
@@ -833,22 +889,29 @@ export default function CategoriesSuppliersPage({
               <div className="p-6">
                 <EmptyState
                   icon={<Truck className="h-6 w-6" />}
-                  title={supDebtOnly ? 'Tidak ada suplier dengan sisa hutang' : 'Belum ada data suplier'}
+                  title={
+                    supDebtOnly
+                      ? 'Tidak ada suplier dengan sisa utang'
+                      : 'Belum ada data suplier'
+                  }
                   description={
                     supDebtOnly
-                      ? 'Semua hutang dagang ke suplier sudah lunas.'
-                      : 'Tambahkan distributor langganan untuk mempermudah pembelian restock & pencatatan tempo.'
+                      ? 'Semua utang suplier sudah lunas.'
+                      : 'Tambahkan distributor langganan untuk mempermudah kulakan & pencatatan tempo.'
                   }
                 />
               </div>
             ) : (
-              <TableContainer ariaLabel="Tabel suplier dan hutang dagang" className="border-0 rounded-none">
+              <TableContainer
+                ariaLabel="Tabel suplier dan utang suplier"
+                className="border-0 rounded-none"
+              >
                 <thead>
                   <tr>
                     <th>Suplier</th>
                     <th>Kontak / Sales</th>
                     <th>Alamat</th>
-                    <th className="text-right">Sisa Hutang</th>
+                    <th className="text-right">Utang Suplier</th>
                     <th>Status</th>
                     <th className="text-right">Aksi</th>
                   </tr>
@@ -861,7 +924,9 @@ export default function CategoriesSuppliersPage({
                         <p className="font-mono text-[11px] text-[var(--ink-subtle)]">{s.code}</p>
                       </td>
                       <td className="text-xs">
-                        <p className="font-semibold text-[var(--ink)]">{s.contact_person || '-'}</p>
+                        <p className="font-semibold text-[var(--ink)]">
+                          {s.contact_person || '-'}
+                        </p>
                         {s.phone && (
                           <p className="text-[var(--ink-muted)] inline-flex items-center gap-1">
                             <Phone className="h-3 w-3" aria-hidden="true" />
@@ -897,6 +962,7 @@ export default function CategoriesSuppliersPage({
                                   partyType: 'SUPPLIER',
                                   id: s.id,
                                   name: s.name,
+                                  phone: s.phone,
                                   totalDebt: s.total_debt,
                                 });
                                 setPayAmountInput(String(s.total_debt));
@@ -904,13 +970,13 @@ export default function CategoriesSuppliersPage({
                                 setPayNotes('');
                               }}
                             >
-                              Bayar Hutang
+                              Bayar Utang
                             </Button>
                           )}
                           <Button
                             size="icon"
                             variant="ghost"
-                            className="min-h-8 min-w-8"
+                            className="h-10 w-10"
                             title="Riwayat pembayaran"
                             aria-label={`Riwayat ${s.name}`}
                             onClick={() => {
@@ -918,6 +984,7 @@ export default function CategoriesSuppliersPage({
                                 partyType: 'SUPPLIER',
                                 id: s.id,
                                 name: s.name,
+                                phone: s.phone,
                                 totalDebt: s.total_debt,
                               });
                               setHistorySubTab('payments');
@@ -929,7 +996,7 @@ export default function CategoriesSuppliersPage({
                             <Button
                               size="icon"
                               variant="ghost"
-                              className="min-h-8 min-w-8"
+                              className="h-10 w-10"
                               aria-label={`Edit ${s.name}`}
                               onClick={() => openSupEdit(s)}
                             >
@@ -949,29 +1016,8 @@ export default function CategoriesSuppliersPage({
 
       {/* ===== TAB 3: PELANGGAN & KASBON ===== */}
       {tab === 'customers' && (
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <StatCard
-              label="Total Pelanggan"
-              value={customerSummary.count}
-              icon={<Users className="h-5 w-5" />}
-              tone="brand"
-            />
-            <StatCard
-              label="Total Piutang Kasbon"
-              value={formatRupiah(customerSummary.totalReceivable)}
-              sublabel="Uang pelanggan yang belum dibayar"
-              icon={<Wallet className="h-5 w-5" />}
-              tone={customerSummary.totalReceivable > 0 ? 'warning' : 'success'}
-            />
-            <StatCard
-              label="Mendekati / Lewat Limit"
-              value={customerSummary.nearLimit}
-              sublabel="≥ 80% dari batas kasbon"
-              icon={<AlertTriangle className="h-5 w-5" />}
-              tone={customerSummary.nearLimit > 0 ? 'danger' : 'success'}
-            />
-          </div>
+        <div className="space-y-4">
+          <MetricStrip items={customerMetrics} />
 
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2">
@@ -987,7 +1033,7 @@ export default function CategoriesSuppliersPage({
                 type="button"
                 onClick={() => setCustDebtOnly((v) => !v)}
                 className={cn(
-                  'rounded-full border px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors',
+                  'min-h-10 rounded-full border px-3.5 text-xs font-semibold cursor-pointer transition-colors',
                   custDebtOnly
                     ? 'border-[var(--warning)] bg-[var(--warning-soft)] text-[var(--warning)]'
                     : 'border-[var(--border)] bg-[var(--surface-muted)] text-[var(--ink-muted)]',
@@ -995,7 +1041,7 @@ export default function CategoriesSuppliersPage({
               >
                 Punya Kasbon Saja
               </button>
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--ink-muted)] cursor-pointer">
+              <label className="inline-flex min-h-10 items-center gap-2 text-xs font-semibold text-[var(--ink-muted)] cursor-pointer px-1">
                 <input
                   type="checkbox"
                   checked={custIncludeInactive}
@@ -1037,37 +1083,50 @@ export default function CategoriesSuppliersPage({
                 />
               </div>
             ) : (
-              <TableContainer ariaLabel="Tabel pelanggan dan limit kasbon" className="border-0 rounded-none">
+              <TableContainer
+                ariaLabel="Tabel pelanggan dan kasbon"
+                className="border-0 rounded-none"
+              >
                 <thead>
                   <tr>
                     <th>Pelanggan</th>
                     <th>Telepon / Alamat</th>
-                    <th className="min-w-[210px]">Kasbon & Limit Kredit</th>
-                    <th className="text-center">Poin</th>
-                    <th>Status</th>
+                    <th className="min-w-[165px]">Kasbon &amp; Limit</th>
+                    {loyaltyEnabled && <th className="text-center">Poin</th>}
+                    <th className="hidden 2xl:table-cell">Status</th>
                     <th className="text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredCustomers.map((c) => {
-                    const ratio = c.credit_limit > 0 ? Math.min(100, (c.total_debt / c.credit_limit) * 100) : 0;
+                    const ratio =
+                      c.credit_limit > 0 ? Math.min(100, (c.total_debt / c.credit_limit) * 100) : 0;
                     const over = c.credit_limit > 0 && c.total_debt > c.credit_limit;
                     return (
                       <tr key={c.id} className={!c.is_active ? 'opacity-65' : undefined}>
-                        <td>
-                          <p className="font-bold text-sm text-[var(--ink)]">{c.name}</p>
+                        <td className="max-w-[180px]">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <p className="font-bold text-sm text-[var(--ink)] truncate">{c.name}</p>
+                            {!c.is_active && (
+                              <Badge tone="neutral" className="px-1.5 py-0 text-[10px] 2xl:hidden">
+                                Nonaktif
+                              </Badge>
+                            )}
+                          </div>
                           <p className="font-mono text-[11px] text-[var(--ink-subtle)]">{c.code}</p>
                         </td>
-                        <td className="text-xs">
-                          <p className="text-[var(--ink)]">{c.phone || '-'}</p>
-                          <p className="text-[var(--ink-muted)] max-w-[200px] truncate">{c.address || ''}</p>
+                        <td className="text-xs max-w-[155px]">
+                          <p className="text-[var(--ink)] truncate">{c.phone || '-'}</p>
+                          <p className="text-[var(--ink-muted)] truncate">
+                            {c.address || ''}
+                          </p>
                         </td>
                         <td>
                           <div className="space-y-1">
-                            <div className="flex items-center justify-between text-[11px] tabular-nums">
+                            <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
                               <span
                                 className={cn(
-                                  'font-bold',
+                                  'font-bold whitespace-nowrap',
                                   over
                                     ? 'text-[var(--danger)]'
                                     : c.total_debt > 0
@@ -1077,7 +1136,7 @@ export default function CategoriesSuppliersPage({
                               >
                                 {formatRupiah(c.total_debt)}
                               </span>
-                              <span className="text-[var(--ink-subtle)]">
+                              <span className="text-[var(--ink-subtle)] whitespace-nowrap">
                                 Limit {formatRupiah(c.credit_limit)}
                               </span>
                             </div>
@@ -1096,13 +1155,15 @@ export default function CategoriesSuppliersPage({
                             </div>
                           </div>
                         </td>
-                        <td className="text-center whitespace-nowrap">
-                          <Badge tone={c.points > 0 ? 'brand' : 'neutral'} className="tabular-nums">
-                            <Gift className="h-3 w-3" aria-hidden="true" />
-                            {formatNumber(c.points)}
-                          </Badge>
-                        </td>
-                        <td>
+                        {loyaltyEnabled && (
+                          <td className="text-center whitespace-nowrap">
+                            <Badge tone={c.points > 0 ? 'brand' : 'neutral'} className="tabular-nums">
+                              <Gift className="h-3 w-3" aria-hidden="true" />
+                              {formatNumber(c.points)}
+                            </Badge>
+                          </td>
+                        )}
+                        <td className="hidden 2xl:table-cell">
                           <Badge tone={c.is_active ? 'brand' : 'neutral'}>
                             {c.is_active ? 'Aktif' : 'Nonaktif'}
                           </Badge>
@@ -1114,8 +1175,11 @@ export default function CategoriesSuppliersPage({
                                 <Button
                                   size="sm"
                                   variant="outline"
+                                  className="px-2.5"
                                   loading={waBusyId === c.id}
-                                  leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
+                                  leftIcon={
+                                    <MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />
+                                  }
                                   title="Tagih kasbon via WhatsApp"
                                   onClick={() => void handleOpenWaReminder(c)}
                                 >
@@ -1124,11 +1188,13 @@ export default function CategoriesSuppliersPage({
                                 <Button
                                   size="sm"
                                   variant="primary"
+                                  className="px-2.5"
                                   onClick={() => {
                                     setPayParty({
                                       partyType: 'CUSTOMER',
                                       id: c.id,
                                       name: c.name,
+                                      phone: c.phone,
                                       totalDebt: c.total_debt,
                                     });
                                     setPayAmountInput(String(c.total_debt));
@@ -1143,14 +1209,15 @@ export default function CategoriesSuppliersPage({
                             <Button
                               size="icon"
                               variant="ghost"
-                              className="min-h-8 min-w-8"
-                              title="Riwayat belanja, cicilan & poin"
+                              className="h-10 w-10"
+                              title="Riwayat belanja dan cicilan"
                               aria-label={`Riwayat ${c.name}`}
                               onClick={() => {
                                 setHistoryParty({
                                   partyType: 'CUSTOMER',
                                   id: c.id,
                                   name: c.name,
+                                  phone: c.phone,
                                   totalDebt: c.total_debt,
                                   creditLimit: c.credit_limit,
                                   points: c.points,
@@ -1163,7 +1230,7 @@ export default function CategoriesSuppliersPage({
                             <Button
                               size="icon"
                               variant="ghost"
-                              className="min-h-8 min-w-8"
+                              className="h-10 w-10"
                               aria-label={`Edit ${c.name}`}
                               onClick={() => openCustEdit(c)}
                             >
@@ -1181,11 +1248,11 @@ export default function CategoriesSuppliersPage({
         </div>
       )}
 
-      {/* ===== DIALOG: KATEGORI ===== */}
+      {/* ===== DIALOG: KATEGORI BARANG ===== */}
       <Dialog
         open={catModalOpen}
         onClose={() => setCatModalOpen(false)}
-        title={editingCat ? 'Edit Kategori' : 'Tambah Kategori Produk'}
+        title={editingCat ? 'Edit Kategori Barang' : 'Tambah Kategori Barang'}
         size="sm"
         footer={
           <>
@@ -1223,7 +1290,11 @@ export default function CategoriesSuppliersPage({
               className="tabular-nums"
             />
             <label className="inline-flex items-center gap-2 min-h-10 text-sm font-semibold text-[var(--ink)] cursor-pointer">
-              <input type="checkbox" checked={catActive} onChange={(e) => setCatActive(e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={catActive}
+                onChange={(e) => setCatActive(e.target.checked)}
+              />
               Aktif
             </label>
           </div>
@@ -1237,7 +1308,7 @@ export default function CategoriesSuppliersPage({
         title="Hapus kategori?"
         description={
           deleteCatTarget && deleteCatTarget.product_count > 0
-            ? `Kategori "${deleteCatTarget.name}" masih dipakai oleh ${deleteCatTarget.product_count} produk. Produk-produk tersebut tetap tersimpan dan berubah menjadi Tanpa Kategori.`
+            ? `Kategori "${deleteCatTarget.name}" masih dipakai oleh ${deleteCatTarget.product_count} barang. Barang-barang tersebut tetap tersimpan tanpa kategori.`
             : `Kategori "${deleteCatTarget?.name}" akan dihapus permanen.`
         }
         confirmLabel="Ya, Hapus"
@@ -1247,7 +1318,7 @@ export default function CategoriesSuppliersPage({
       <Dialog
         open={supModalOpen}
         onClose={() => setSupModalOpen(false)}
-        title={editingSup ? 'Edit Suplier' : 'Tambah Suplier / Distributor'}
+        title={editingSup ? 'Edit Suplier' : 'Tambah Suplier'}
         size="md"
         footer={
           <>
@@ -1260,7 +1331,11 @@ export default function CategoriesSuppliersPage({
           </>
         }
       >
-        <form id="sup-form" onSubmit={handleSaveSupplier} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <form
+          id="sup-form"
+          onSubmit={handleSaveSupplier}
+          className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+        >
           <Input
             label="Nama Suplier / Distributor"
             required
@@ -1273,7 +1348,7 @@ export default function CategoriesSuppliersPage({
             label="Kode (opsional)"
             value={supForm.code}
             onChange={(e) => setSupForm((f) => ({ ...f, code: e.target.value }))}
-            placeholder="Auto jika kosong"
+            placeholder="Otomatis jika kosong"
             className="font-mono"
           />
           <Input
@@ -1330,7 +1405,11 @@ export default function CategoriesSuppliersPage({
           </>
         }
       >
-        <form id="cust-form" onSubmit={handleSaveCustomer} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <form
+          id="cust-form"
+          onSubmit={handleSaveCustomer}
+          className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+        >
           <Input
             label="Nama Pelanggan"
             required
@@ -1343,7 +1422,7 @@ export default function CategoriesSuppliersPage({
             label="Kode (opsional)"
             value={custForm.code}
             onChange={(e) => setCustForm((f) => ({ ...f, code: e.target.value }))}
-            placeholder="Auto jika kosong"
+            placeholder="Otomatis jika kosong"
             className="font-mono"
           />
           <Input
@@ -1385,12 +1464,14 @@ export default function CategoriesSuppliersPage({
         </form>
       </Dialog>
 
-      {/* ===== DIALOG: BAYAR HUTANG / CICILAN KASBON ===== */}
+      {/* ===== DIALOG: BAYAR UTANG / CICILAN KASBON ===== */}
       <Dialog
         open={Boolean(payParty)}
         onClose={() => setPayParty(null)}
-        title={payParty?.partyType === 'CUSTOMER' ? 'Bayar Cicilan Kasbon' : 'Bayar Hutang Suplier'}
-        description={payParty ? `${payParty.name} · Sisa saldo: ${formatRupiah(payParty.totalDebt)}` : ''}
+        title={payParty?.partyType === 'CUSTOMER' ? 'Bayar Kasbon Pelanggan' : 'Bayar Utang Suplier'}
+        description={
+          payParty ? `${payParty.name} · Sisa saldo: ${formatRupiah(payParty.totalDebt)}` : ''
+        }
         size="sm"
         footer={
           <>
@@ -1405,7 +1486,7 @@ export default function CategoriesSuppliersPage({
       >
         {payParty && (
           <form id="debt-pay-form" onSubmit={handleDebtPaySubmit} className="space-y-3.5">
-            <div className="rounded-xl border border-[var(--warning)]/35 bg-[var(--warning-soft)]/60 p-3 flex items-center justify-between text-sm">
+            <div className="rounded-xl bg-[var(--warning-soft)]/70 p-3 flex items-center justify-between text-sm">
               <span className="text-[var(--ink-muted)] font-medium">Sisa Saldo</span>
               <span className="font-black text-[var(--warning)] tabular-nums">
                 {formatRupiah(payParty.totalDebt)}
@@ -1424,6 +1505,7 @@ export default function CategoriesSuppliersPage({
               {[0.25, 0.5, 1].map((frac) => (
                 <Button
                   key={frac}
+                  type="button"
                   size="sm"
                   variant={frac === 1 ? 'primary' : 'outline'}
                   onClick={() => setPayAmountInput(String(Math.round(payParty.totalDebt * frac)))}
@@ -1451,7 +1533,7 @@ export default function CategoriesSuppliersPage({
         )}
       </Dialog>
 
-      {/* ===== DIALOG: KWITANSI BERHASIL ===== */}
+      {/* ===== DIALOG: KWITANSI BERHASIL (+ KIRIM KWITANSI WA) ===== */}
       <Dialog
         open={Boolean(lastPaymentReceipt)}
         onClose={() => setLastPaymentReceipt(null)}
@@ -1462,11 +1544,22 @@ export default function CategoriesSuppliersPage({
             <Button variant="secondary" onClick={() => setLastPaymentReceipt(null)}>
               Selesai
             </Button>
+            {lastPaymentReceipt && lastPaymentReceipt.payment.party_type === 'CUSTOMER' && (
+              <Button
+                variant="success"
+                leftIcon={<MessageCircle className="h-4 w-4" />}
+                onClick={() =>
+                  openKwitansiWa(lastPaymentReceipt.payment, lastPaymentReceipt.phone)
+                }
+              >
+                Kirim Kwitansi WA
+              </Button>
+            )}
             {lastPaymentReceipt && (
               <Button
                 variant="primary"
                 leftIcon={<Printer className="h-4 w-4" />}
-                onClick={() => printKwitansi(lastPaymentReceipt)}
+                onClick={() => printKwitansi(lastPaymentReceipt.payment)}
               >
                 Cetak Kwitansi
               </Button>
@@ -1476,18 +1569,22 @@ export default function CategoriesSuppliersPage({
       >
         {lastPaymentReceipt && (
           <div className="space-y-2.5 text-sm">
-            <div className="rounded-xl border border-[var(--success)]/35 bg-[var(--success-soft)] p-3.5 text-center">
-              <p className="font-mono text-xs font-bold text-[var(--success)]">{lastPaymentReceipt.receipt_no}</p>
+            <div className="rounded-xl bg-[var(--success-soft)] p-3.5 text-center">
+              <p className="font-mono text-xs font-bold text-[var(--success)]">
+                {lastPaymentReceipt.payment.receipt_no}
+              </p>
               <p className="text-2xl font-black text-[var(--success)] tabular-nums mt-1">
-                {formatRupiah(lastPaymentReceipt.amount)}
+                {formatRupiah(lastPaymentReceipt.payment.amount)}
               </p>
               <p className="text-xs italic text-[var(--ink-muted)] mt-1">
-                "{terbilang(lastPaymentReceipt.amount)}"
+                &ldquo;{terbilang(lastPaymentReceipt.payment.amount)}&rdquo;
               </p>
             </div>
             <div className="flex justify-between text-xs">
               <span className="text-[var(--ink-muted)]">Sisa Saldo Setelah Bayar</span>
-              <span className="font-bold tabular-nums">{formatRupiah(lastPaymentReceipt.balance_after)}</span>
+              <span className="font-bold tabular-nums">
+                {formatRupiah(lastPaymentReceipt.payment.balance_after)}
+              </span>
             </div>
           </div>
         )}
@@ -1519,13 +1616,21 @@ export default function CategoriesSuppliersPage({
                 onChange={setHistorySubTab}
                 tabs={[
                   { id: 'sales', label: 'Riwayat Belanja', icon: <Receipt className="h-4 w-4" /> },
-                  { id: 'payments', label: 'Riwayat Cicilan', icon: <Banknote className="h-4 w-4" /> },
                   {
-                    id: 'points',
-                    label: 'Riwayat Poin',
-                    icon: <Gift className="h-4 w-4" />,
-                    badge: historyParty.points,
+                    id: 'payments',
+                    label: 'Riwayat Cicilan',
+                    icon: <Banknote className="h-4 w-4" />,
                   },
+                  ...(loyaltyEnabled || (historyParty.points ?? 0) > 0
+                    ? [
+                        {
+                          id: 'points' as const,
+                          label: 'Riwayat Poin',
+                          icon: <Gift className="h-4 w-4" />,
+                          badge: historyParty.points,
+                        },
+                      ]
+                    : []),
                 ]}
               />
             )}
@@ -1538,11 +1643,11 @@ export default function CategoriesSuppliersPage({
               ) : (historyPointsQuery.data ?? []).length === 0 ? (
                 <EmptyState
                   icon={<Gift className="h-6 w-6" />}
-                  title="Belum ada mutasi poin member"
-                  description="Poin otomatis bertambah dari transaksi selesai saat program loyalitas aktif."
+                  title="Belum ada mutasi poin pelanggan"
+                  description="Poin otomatis bertambah dari transaksi selesai saat program poin aktif."
                 />
               ) : (
-                <TableContainer ariaLabel="Riwayat poin loyalitas pelanggan" maxHeightClass="max-h-80">
+                <TableContainer ariaLabel="Riwayat poin pelanggan" maxHeightClass="max-h-80">
                   <thead>
                     <tr>
                       <th>Tanggal</th>
@@ -1596,7 +1701,9 @@ export default function CategoriesSuppliersPage({
                       <tr key={s.id}>
                         <td>
                           <p className="font-mono text-xs font-bold">{s.invoice_no}</p>
-                          <p className="text-[11px] text-[var(--ink-muted)]">{formatDateIndo(s.created_at)}</p>
+                          <p className="text-[11px] text-[var(--ink-muted)]">
+                            {formatDateIndo(s.created_at)}
+                          </p>
                         </td>
                         <td>
                           <Badge
@@ -1619,7 +1726,9 @@ export default function CategoriesSuppliersPage({
                                     : s.status}
                           </Badge>
                         </td>
-                        <td className="text-right text-xs font-bold tabular-nums">{formatRupiah(s.grand_total)}</td>
+                        <td className="text-right text-xs font-bold tabular-nums">
+                          {formatRupiah(s.grand_total)}
+                        </td>
                         <td className="text-right text-xs tabular-nums text-[var(--warning)] font-semibold">
                           {s.debt_amount > 0 ? formatRupiah(s.debt_amount) : '-'}
                         </td>
@@ -1643,28 +1752,46 @@ export default function CategoriesSuppliersPage({
                     <th>Metode</th>
                     <th className="text-right">Nominal</th>
                     <th className="text-right">Sisa Saldo</th>
-                    <th className="text-right">Cetak</th>
+                    <th className="text-right">Kwitansi</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(historyPaymentsQuery.data?.items ?? []).map((p) => (
                     <tr key={p.id}>
                       <td className="font-mono text-xs font-bold">{p.receipt_no}</td>
-                      <td className="text-xs text-[var(--ink-muted)]">{formatDateTimeIndo(p.created_at)}</td>
+                      <td className="text-xs text-[var(--ink-muted)]">
+                        {formatDateTimeIndo(p.created_at)}
+                      </td>
                       <td className="text-xs">{paymentMethodLabel(p.method)}</td>
                       <td className="text-right text-xs font-bold tabular-nums text-[var(--success)]">
                         {formatRupiah(p.amount)}
                       </td>
-                      <td className="text-right text-xs tabular-nums">{formatRupiah(p.balance_after)}</td>
-                      <td className="text-right">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          leftIcon={<Printer className="h-3.5 w-3.5" />}
-                          onClick={() => printKwitansi(p)}
-                        >
-                          Kwitansi
-                        </Button>
+                      <td className="text-right text-xs tabular-nums">
+                        {formatRupiah(p.balance_after)}
+                      </td>
+                      <td className="text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {p.party_type === 'CUSTOMER' && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              leftIcon={
+                                <MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />
+                              }
+                              onClick={() => openKwitansiWa(p, historyParty.phone)}
+                            >
+                              WA
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            leftIcon={<Printer className="h-3.5 w-3.5" />}
+                            onClick={() => printKwitansi(p)}
+                          >
+                            Cetak
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1699,7 +1826,11 @@ export default function CategoriesSuppliersPage({
                 void navigator.clipboard
                   .writeText(waReminder.text)
                   .then(() => {
-                    addToast({ title: 'Pesan disalin!', description: 'Siap ditempel ke WhatsApp.', tone: 'success' });
+                    addToast({
+                      title: 'Pesan disalin',
+                      description: 'Siap ditempel ke WhatsApp.',
+                      tone: 'success',
+                    });
                   })
                   .catch(() => {
                     addToast({
@@ -1725,7 +1856,7 @@ export default function CategoriesSuppliersPage({
           </>
         }
       >
-        <pre className="whitespace-pre-wrap rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/55 p-4 text-xs font-sans leading-relaxed text-[var(--ink)]">
+        <pre className="whitespace-pre-wrap rounded-xl bg-[var(--surface-muted)]/60 p-4 text-xs font-sans leading-relaxed text-[var(--ink)]">
           {waReminder?.text ?? ''}
         </pre>
       </Dialog>

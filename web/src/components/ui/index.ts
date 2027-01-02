@@ -7,8 +7,16 @@ export type { InputProps, SelectOption, SelectProps, TextareaProps } from './For
 export { RupiahInput, formatRupiahDigits } from './Input';
 export type { RupiahInputProps } from './Input';
 
-export { Badge, Card, CardHeader, StatCard } from './DataDisplay';
-export type { BadgeProps, BadgeTone, CardHeaderProps, CardProps, StatCardProps } from './DataDisplay';
+export { Badge, Card, CardHeader, MetricStrip, StatCard } from './DataDisplay';
+export type {
+  BadgeProps,
+  BadgeTone,
+  CardHeaderProps,
+  CardProps,
+  MetricStripItem,
+  MetricStripProps,
+  StatCardProps,
+} from './DataDisplay';
 
 export { ConfirmDialog, Dialog } from './Dialog';
 export type { ConfirmDialogProps, DialogProps, DialogSize } from './Dialog';

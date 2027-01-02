@@ -166,7 +166,7 @@ fn to_printer_ascii(text: &str) -> String {
     for ch in text.chars() {
         match ch {
             '\n' | '\r' | ' '..='~' => out.push(ch),
-            '–' | '—' => out.push('-'),
+            '\u{2013}' | '\u{2014}' => out.push('-'),
             '‘' | '’' => out.push('\''),
             '“' | '”' => out.push('"'),
             '×' => out.push('x'),
@@ -490,7 +490,7 @@ pub fn build_escpos_receipt(
     // Partial cut: GS V 66 0
     buf.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]);
 
-    // Optional cash drawer kick pulse: ESC p 0 25 250
+    // Optional cash drawer kick pulse
     if config.open_cash_drawer {
         buf.extend_from_slice(&[0x1B, 0x70, 0x00, 0x19, 0xFA]);
     }
@@ -518,7 +518,7 @@ pub fn receipt_qr_payload(store: &StoreProfile, sale: &Sale, config: &ReceiptCon
     )
 }
 
-/// Perintah ESC/POS mentah untuk membuka laci kasir (pulse pin 2: `ESC p 0 25 250`).
+/// Perintah cetak langsung untuk membuka laci kasir (pulse pin 2).
 pub fn build_escpos_drawer_kick() -> Vec<u8> {
     vec![0x1B, 0x40, 0x1B, 0x70, 0x00, 0x19, 0xFA]
 }
@@ -1097,9 +1097,9 @@ pub fn render_invoice_a4_html(
       <thead>
         <tr>
           <th class="c" style="width:36px;">No</th>
-          <th style="width:92px;">SKU</th>
+          <th style="width:92px;">Kode</th>
           <th>Nama Barang</th>
-          <th class="r" style="width:60px;">Qty</th>
+          <th class="r" style="width:60px;">Jml</th>
           <th class="c" style="width:64px;">Satuan</th>
           <th class="r" style="width:105px;">Harga Satuan</th>
           <th class="r" style="width:88px;">Diskon</th>
@@ -1886,6 +1886,10 @@ mod tests {
         assert!(inv_html.contains("Seratus Enam Puluh Ribu Rupiah"));
         assert!(inv_html.contains("Penerima / Pembeli"));
         assert!(inv_html.contains("Hormat Kami / Penjual"));
+        assert!(inv_html.contains(">Kode<"));
+        assert!(inv_html.contains(">Jml<"));
+        assert!(!inv_html.contains(">SKU<"));
+        assert!(!inv_html.contains(">Qty<"));
 
         let labels = render_barcode_labels_html(
             &[BarcodeLabelItem {

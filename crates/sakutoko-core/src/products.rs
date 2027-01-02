@@ -679,7 +679,7 @@ pub fn lookup_by_barcode(db: &Database, code: &str) -> AppResult<BarcodeLookupRe
         }
 
         Err(AppError::NotFound(format!(
-            "Produk dengan barcode/SKU \"{trimmed}\" tidak ditemukan."
+            "Barang dengan kode atau barcode \"{trimmed}\" tidak ditemukan."
         )))
     })
 }
@@ -998,7 +998,7 @@ pub fn create_product(
             "PRODUCT_CREATE",
             "product",
             Some(&id),
-            &format!("Tambah produk \"{name}\" (SKU: {sku})"),
+            &format!("Tambah barang \"{name}\" (Kode: {sku})"),
             Some(&json!({ "sell_price": req.sell_price, "stock_qty": initial_stock, "is_bundle": req.is_bundle })),
         )?;
 
@@ -1125,7 +1125,7 @@ pub fn update_product(
                 "product",
                 Some(id),
                 &format!(
-                    "Ubah harga \"{name}\": jual {} → {}, HPP {} → {}",
+                    "Ubah harga \"{name}\": jual {} → {}, modal {} → {}",
                     existing.sell_price, req.sell_price, existing.buy_price_avg, req.buy_price_avg
                 ),
                 Some(&json!({

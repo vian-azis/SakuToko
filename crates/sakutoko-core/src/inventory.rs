@@ -97,7 +97,7 @@ pub fn create_purchase(
     let payment_method = req.payment_method.trim().to_uppercase();
     if !matches!(payment_method.as_str(), "CASH" | "TRANSFER" | "DEBT") {
         return Err(AppError::Validation(
-            "Metode pembayaran pembelian harus CASH, TRANSFER, atau DEBT.".to_string(),
+            "Metode pembayaran pembelian harus Tunai, Transfer, atau Tempo.".to_string(),
         ));
     }
 
@@ -635,7 +635,7 @@ pub fn create_opname(
     let title = req.title.trim();
     if title.is_empty() {
         return Err(AppError::Validation(
-            "Judul sesi stock opname wajib diisi.".to_string(),
+            "Judul sesi cek stok fisik wajib diisi.".to_string(),
         ));
     }
     let id = new_id();
@@ -696,7 +696,7 @@ pub fn get_opname_detail_conn(conn: &Connection, id: &str) -> AppResult<StockOpn
             map_opname,
         )
         .optional()?
-        .ok_or_else(|| AppError::NotFound("Sesi stock opname tidak ditemukan.".to_string()))?;
+        .ok_or_else(|| AppError::NotFound("Sesi cek stok fisik tidak ditemukan.".to_string()))?;
     let mut stmt = conn.prepare(
         "SELECT * FROM stock_opname_items WHERE opname_id = ?1 ORDER BY updated_at DESC",
     )?;
@@ -734,12 +734,12 @@ pub fn upsert_opname_count(
             Some("DRAFT") => {}
             Some(_) => {
                 return Err(AppError::Conflict(
-                    "Sesi stock opname ini sudah difinalisasi atau dibatalkan.".to_string(),
+                    "Sesi cek stok fisik ini sudah selesai atau dibatalkan.".to_string(),
                 ));
             }
             None => {
                 return Err(AppError::NotFound(
-                    "Sesi stock opname tidak ditemukan.".to_string(),
+                    "Sesi cek stok fisik tidak ditemukan.".to_string(),
                 ));
             }
         }
@@ -831,7 +831,7 @@ pub fn finalize_opname(
 ) -> AppResult<StockOpnameDetail> {
     if !actor.role.can_manage_catalog() {
         return Err(AppError::Forbidden(
-            "Hanya Pemilik atau Manajer yang dapat memfinalisasi stock opname.".to_string(),
+            "Hanya Pemilik atau Manajer yang dapat menyelesaikan cek stok fisik.".to_string(),
         ));
     }
     let now = now_iso();
@@ -839,12 +839,12 @@ pub fn finalize_opname(
         let detail = get_opname_detail_conn(tx, opname_id)?;
         if detail.opname.status != "DRAFT" {
             return Err(AppError::Conflict(
-                "Hanya sesi DRAFT yang dapat difinalisasi.".to_string(),
+                "Hanya sesi hitung stok berjalan yang dapat diselesaikan.".to_string(),
             ));
         }
         if detail.items.is_empty() {
             return Err(AppError::Validation(
-                "Belum ada produk yang dihitung pada sesi opname ini.".to_string(),
+                "Belum ada barang yang dihitung pada sesi cek stok fisik ini.".to_string(),
             ));
         }
 
@@ -921,7 +921,7 @@ pub fn cancel_opname(
 ) -> AppResult<StockOpname> {
     if !actor.role.can_manage_catalog() {
         return Err(AppError::Forbidden(
-            "Hanya Pemilik atau Manajer yang dapat membatalkan stock opname.".to_string(),
+            "Hanya Pemilik atau Manajer yang dapat membatalkan cek stok fisik.".to_string(),
         ));
     }
     db.with_tx(|tx| {
@@ -931,7 +931,7 @@ pub fn cancel_opname(
         )?;
         if changed == 0 {
             return Err(AppError::Conflict(
-                "Sesi opname tidak ditemukan atau sudah tidak berstatus DRAFT.".to_string(),
+                "Sesi cek stok fisik tidak ditemukan atau sudah tidak berjalan.".to_string(),
             ));
         }
         let opname = tx.query_row(
@@ -964,13 +964,13 @@ pub fn create_debt_payment(
     let party_type = req.party_type.trim().to_uppercase();
     if party_type != "CUSTOMER" && party_type != "SUPPLIER" {
         return Err(AppError::Validation(
-            "Jenis pihak harus CUSTOMER atau SUPPLIER.".to_string(),
+            "Jenis pihak harus Pelanggan atau Suplier.".to_string(),
         ));
     }
     let method = req.method.trim().to_uppercase();
     if !matches!(method.as_str(), "CASH" | "TRANSFER" | "QRIS") {
         return Err(AppError::Validation(
-            "Metode pembayaran hutang harus CASH, TRANSFER, atau QRIS.".to_string(),
+            "Metode pembayaran harus Tunai, Transfer, atau QRIS.".to_string(),
         ));
     }
     if req.amount <= 0 {
@@ -1292,7 +1292,7 @@ pub fn create_cash_entry(
     let entry_type = req.entry_type.trim().to_uppercase();
     if entry_type != "EXPENSE" && entry_type != "INCOME" {
         return Err(AppError::Validation(
-            "Jenis catatan kas harus EXPENSE atau INCOME.".to_string(),
+            "Jenis catatan kas harus Pengeluaran atau Pemasukan.".to_string(),
         ));
     }
     let category = req.category.trim();
@@ -1309,7 +1309,7 @@ pub fn create_cash_entry(
     let method = req.payment_method.trim().to_uppercase();
     if !matches!(method.as_str(), "CASH" | "TRANSFER" | "QRIS") {
         return Err(AppError::Validation(
-            "Metode pembayaran harus CASH, TRANSFER, atau QRIS.".to_string(),
+            "Metode pembayaran harus Tunai, Transfer, atau QRIS.".to_string(),
         ));
     }
     let entry_date = req
@@ -1475,13 +1475,18 @@ pub fn delete_cash_entry(db: &Database, actor: &AuthContext, id: &str) -> AppRes
             }
         }
         tx.execute("DELETE FROM cash_entries WHERE id = ?1", params![id])?;
+        let etype_label = if etype == "EXPENSE" {
+            "pengeluaran"
+        } else {
+            "pemasukan"
+        };
         write_audit(
             tx,
             actor,
             "CASH_ENTRY_DELETE",
             "cash_entry",
             Some(id),
-            &format!("Hapus catatan kas {etype} Rp {amount}"),
+            &format!("Hapus catatan kas {etype_label} Rp {amount}"),
             None,
         )?;
         Ok(())

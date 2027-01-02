@@ -12,6 +12,7 @@ import {
   Clock,
   Copy,
   CreditCard,
+  Download,
   FileText,
   Gift,
   History,
@@ -21,6 +22,7 @@ import {
   Maximize2,
   MessageCircle,
   Minus,
+  Monitor,
   Package,
   PauseCircle,
   Plus,
@@ -32,7 +34,7 @@ import {
   Settings,
   ShoppingCart,
   Smartphone,
-  Sparkles,
+  Store,
   Tag,
   Trash2,
   UserPlus,
@@ -402,7 +404,10 @@ export default function PosPage({
   const [closeShiftModal, setCloseShiftModal] = useState(false);
   const [closingCashInput, setClosingCashInput] = useState('');
   const [closingNotes, setClosingNotes] = useState('');
+  const [closeShiftBackupChecked, setCloseShiftBackupChecked] = useState(false);
   const [lastClosedShift, setLastClosedShift] = useState<CashierShift | null>(null);
+  const [lastClosedBackupFile, setLastClosedBackupFile] = useState<string | null>(null);
+  const [downloadingCloseBackup, setDownloadingCloseBackup] = useState(false);
 
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [splitMode, setSplitMode] = useState(false);
@@ -554,18 +559,27 @@ export default function PosPage({
     refetchInterval: 30_000,
   });
 
-  // Topbar custom events & hash query actions (Shift & Parked Orders)
+  // Topbar custom events & hash query actions (Shift & Held Orders)
+  const openCloseShiftDialog = useCallback(
+    (preferBackup = false) => {
+      setLastClosedShift(null);
+      setLastClosedBackupFile(null);
+      setClosingCashInput('');
+      setCloseShiftBackupChecked(preferBackup && user?.role === 'OWNER');
+      setCloseShiftModal(true);
+    },
+    [user?.role],
+  );
+
   const triggerOpenShiftDialog = useCallback(() => {
     const currentShift = useAppStore.getState().activeShift;
     if (currentShift) {
-      setLastClosedShift(null);
-      setClosingCashInput('');
-      setCloseShiftModal(true);
+      openCloseShiftDialog(false);
     } else {
       setProceedToCheckoutAfterShift(false);
       setOpenShiftModal(true);
     }
-  }, []);
+  }, [openCloseShiftDialog]);
 
   useEffect(() => {
     const onOpenShift = () => triggerOpenShiftDialog();
@@ -763,7 +777,7 @@ export default function PosPage({
     async (p: Product) => {
       if (!p.is_active) {
         playBeep('error');
-        addToast({ title: 'Produk nonaktif', description: p.name, tone: 'warning' });
+        addToast({ title: 'Barang nonaktif', description: p.name, tone: 'warning' });
         return;
       }
       playBeep('click');
@@ -777,8 +791,8 @@ export default function PosPage({
         addDetailToCart(detail);
       } catch (err) {
         playBeep('error');
-        const msg = err instanceof ApiError ? err.message : 'Gagal memuat detail produk.';
-        addToast({ title: 'Gagal menambahkan produk', description: msg, tone: 'error' });
+        const msg = err instanceof ApiError ? err.message : 'Gagal memuat detail barang.';
+        addToast({ title: 'Gagal menambahkan barang', description: msg, tone: 'error' });
       }
     },
     [addDetailToCart, addToast],
@@ -913,7 +927,7 @@ export default function PosPage({
 
   const openCheckoutDialog = useCallback(() => {
     if (cart.length === 0) {
-      addToast({ title: 'Keranjang masih kosong', description: 'Pilih atau scan produk terlebih dahulu.', tone: 'warning' });
+      addToast({ title: 'Keranjang masih kosong', description: 'Pilih atau scan barang terlebih dahulu.', tone: 'warning' });
       return;
     }
     if (!activeShift) {
@@ -1128,14 +1142,14 @@ export default function PosPage({
         playBeep('error');
         addToast({
           title: 'Barang tidak ditemukan',
-          description: `Tidak ada produk atau barcode yang cocok dengan "${q}".`,
+          description: `Tidak ada barang atau barcode yang cocok dengan "${q}".`,
           tone: 'warning',
           durationMs: 2400,
         });
       } else {
         addToast({
           title: 'Pilih barang dari daftar',
-          description: `Ditemukan beberapa produk untuk "${q}".`,
+          description: `Ditemukan beberapa barang untuk "${q}".`,
           tone: 'info',
           durationMs: 2200,
         });
@@ -1559,13 +1573,29 @@ export default function PosPage({
         closing_cash: physical,
         notes: closingNotes.trim() || undefined,
       });
+      let createdBackupName: string | null = null;
+      if (closeShiftBackupChecked && user?.role === 'OWNER') {
+        try {
+          const bk = await api.backups.create('Backup tutup toko');
+          createdBackupName = bk.file_name;
+        } catch {
+          addToast({
+            title: 'Shift ditutup, backup gagal otomatis',
+            description: 'Anda tetap bisa membuat backup dari Pengaturan > Backup & Pulihkan.',
+            tone: 'warning',
+          });
+        }
+      }
       setLastClosedShift(closed);
+      setLastClosedBackupFile(createdBackupName);
       setActiveShift(null);
       setClosingNotes('');
       playBeep('success');
       addToast({
-        title: 'Shift kasir ditutup',
-        description: `Selisih kas: ${formatRupiah(closed.discrepancy ?? 0)}`,
+        title: createdBackupName ? 'Toko ditutup & backup tersimpan' : 'Shift kasir ditutup',
+        description: createdBackupName
+          ? `Selisih kas: ${formatRupiah(closed.discrepancy ?? 0)} · File: ${createdBackupName}`
+          : `Selisih kas: ${formatRupiah(closed.discrepancy ?? 0)}`,
         tone: 'success',
       });
       void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
@@ -1574,6 +1604,24 @@ export default function PosPage({
       addToast({ title: 'Gagal menutup shift', description: msg, tone: 'error' });
     } finally {
       setShiftSubmitting(false);
+    }
+  };
+
+  const handleDownloadClosedBackup = async () => {
+    if (!lastClosedBackupFile) return;
+    setDownloadingCloseBackup(true);
+    try {
+      const blob = await api.backups.download(lastClosedBackupFile);
+      downloadBlob(blob, lastClosedBackupFile);
+      addToast({ title: 'Backup diunduh', description: lastClosedBackupFile, tone: 'success' });
+    } catch (err) {
+      addToast({
+        title: 'Gagal mengunduh backup',
+        description: err instanceof ApiError ? err.message : 'Coba unduh dari menu Pengaturan.',
+        tone: 'error',
+      });
+    } finally {
+      setDownloadingCloseBackup(false);
     }
   };
 
@@ -1606,11 +1654,11 @@ export default function PosPage({
       setHoldNotes('');
       setHoldModalOpen(false);
       playBeep('success');
-      addToast({ title: 'Transaksi diparkir', description: 'Bisa dipanggil kembali kapan saja lewat tombol Parkir (F6).', tone: 'info' });
+      addToast({ title: 'Pesanan ditahan', description: 'Bisa dipanggil kembali kapan saja lewat tombol Tertahan (F6).', tone: 'info' });
       void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Gagal menahan transaksi.';
-      addToast({ title: 'Gagal parkir nota', description: msg, tone: 'error' });
+      const msg = err instanceof ApiError ? err.message : 'Gagal menahan pesanan.';
+      addToast({ title: 'Gagal menahan pesanan', description: msg, tone: 'error' });
     } finally {
       setHolding(false);
     }
@@ -1663,10 +1711,10 @@ export default function PosPage({
       setActiveHoldId(detail.sale.id);
       setHeldListOpen(false);
       setMobilePane('cart');
-      addToast({ title: 'Nota dipanggil', description: sale.hold_label || sale.invoice_no, tone: 'success' });
+      addToast({ title: 'Pesanan dipanggil', description: sale.hold_label || sale.invoice_no, tone: 'success' });
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Gagal memuat nota tertahan.';
-      addToast({ title: 'Gagal memanggil pesanan parkir', description: msg, tone: 'error' });
+      const msg = err instanceof ApiError ? err.message : 'Gagal memuat pesanan tertahan.';
+      addToast({ title: 'Gagal memanggil pesanan tertahan', description: msg, tone: 'error' });
     }
   };
 
@@ -1676,10 +1724,10 @@ export default function PosPage({
       await api.sales.deleteHold(deleteHoldTarget.id);
       setDeleteHoldTarget(null);
       void queryClient.invalidateQueries({ queryKey: ['held-sales'] });
-      addToast({ title: 'Nota tertahan dihapus', tone: 'info' });
+      addToast({ title: 'Pesanan tertahan dihapus', tone: 'info' });
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Gagal menghapus nota.';
-      addToast({ title: 'Gagal menghapus pesanan parkir', description: msg, tone: 'error' });
+      const msg = err instanceof ApiError ? err.message : 'Gagal menghapus pesanan tertahan.';
+      addToast({ title: 'Gagal menghapus pesanan tertahan', description: msg, tone: 'error' });
     }
   };
 
@@ -1819,8 +1867,8 @@ export default function PosPage({
       const html = await api.printer.invoiceA4Html(saleId);
       printHtmlDocument(html, 'a4');
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Gagal memuat invoice A4.';
-      addToast({ title: 'Gagal cetak invoice', description: msg, tone: 'error' });
+      const msg = err instanceof ApiError ? err.message : 'Gagal memuat nota A4.';
+      addToast({ title: 'Gagal cetak nota A4', description: msg, tone: 'error' });
     }
   };
 
@@ -1871,38 +1919,23 @@ export default function PosPage({
 
   return (
     <div className="flex flex-col h-[calc(100dvh-5.5rem)] min-h-[580px] gap-3">
-      {/* Top POS Status & Action Strip */}
+      {/* Top POS Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-2">
-          {activeShift ? (
-            <button
-              type="button"
-              onClick={() => {
-                setLastClosedShift(null);
-                setClosingCashInput('');
-                setCloseShiftModal(true);
-              }}
-              className="inline-flex items-center gap-2 rounded-full border border-[var(--success)]/35 bg-[var(--success-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--success)] hover:opacity-90 cursor-pointer transition-opacity"
-            >
-              <span className="h-2 w-2 rounded-full bg-[var(--success)] animate-pulse" aria-hidden="true" />
-              <span>Shift Aktif: {activeShift.user_name}</span>
-              <span className="hidden sm:inline tabular-nums opacity-85">
-                · Kas: {formatRupiah(activeShift.expected_cash ?? activeShift.opening_cash)}
-              </span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setProceedToCheckoutAfterShift(false);
-                setOpenShiftModal(true);
-              }}
-              className="inline-flex items-center gap-2 rounded-full border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3.5 py-1.5 text-xs font-bold text-[var(--warning)] hover:opacity-90 cursor-pointer transition-opacity"
-            >
-              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Shift Belum Dibuka, Klik untuk Buka</span>
-            </button>
-          )}
+          {/* Shift pill shown only on mobile (< md) since desktop topbar already has it */}
+          <button
+            type="button"
+            onClick={() => triggerOpenShiftDialog()}
+            className={cn(
+              'md:hidden inline-flex min-h-10 items-center gap-2 rounded-full border px-3 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-90',
+              activeShift
+                ? 'border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]'
+                : 'border-[var(--warning)]/40 bg-[var(--warning-soft)] text-[var(--warning)]',
+            )}
+          >
+            <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{activeShift ? `Shift: ${activeShift.user_name}` : 'Buka Shift'}</span>
+          </button>
 
           {connectedPhoneCount > 0 && (
             <Badge tone="info" dot className="hidden md:inline-flex">
@@ -1924,7 +1957,7 @@ export default function PosPage({
             onClick={() => setHeldListOpen(true)}
             leftIcon={<Archive className="h-3.5 w-3.5" aria-hidden="true" />}
           >
-            Parkir (F6)
+            Tertahan (F6)
             {heldCount > 0 && (
               <span className="ml-1 rounded-full bg-[var(--warning)] px-1.5 py-0.2 text-[10px] font-bold text-[var(--warning-ink)] tabular-nums">
                 {heldCount}
@@ -1943,6 +1976,29 @@ export default function PosPage({
             Riwayat
           </Button>
           <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              const url = `${window.location.origin}${window.location.pathname}#/display`;
+              window.open(url, 'sakutoko-display', 'noopener,width=1024,height=720');
+            }}
+            leftIcon={<Monitor className="h-3.5 w-3.5" aria-hidden="true" />}
+            title="Buka Layar Pembeli di monitor kedua atau tab baru"
+          >
+            Layar Pembeli
+          </Button>
+          {activeShift && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => openCloseShiftDialog(true)}
+              leftIcon={<Store className="h-3.5 w-3.5" aria-hidden="true" />}
+              title="Tutup kasir, hitung laci, dan buat backup data"
+            >
+              Tutup Toko
+            </Button>
+          )}
+          <Button
             variant="ghost"
             size="sm"
             onClick={() => void handleReprintLast()}
@@ -1957,7 +2013,7 @@ export default function PosPage({
             onClick={() => setShortcutsOpen(true)}
             leftIcon={<Keyboard className="h-3.5 w-3.5" aria-hidden="true" />}
             aria-label="Panduan tombol pintas"
-            className="hidden md:inline-flex"
+            className="hidden lg:inline-flex"
           >
             F1
           </Button>
@@ -1970,19 +2026,19 @@ export default function PosPage({
           type="button"
           onClick={() => setMobilePane('catalog')}
           className={cn(
-            'min-h-10 rounded-lg text-sm font-bold cursor-pointer transition-colors',
+            'min-h-11 rounded-lg text-sm font-bold cursor-pointer transition-colors',
             mobilePane === 'catalog'
               ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
               : 'text-[var(--ink-muted)]',
           )}
         >
-          Katalog Produk
+          Daftar Barang
         </button>
         <button
           type="button"
           onClick={() => setMobilePane('cart')}
           className={cn(
-            'min-h-10 rounded-lg text-sm font-bold cursor-pointer transition-colors inline-flex items-center justify-center gap-2',
+            'min-h-11 rounded-lg text-sm font-bold cursor-pointer transition-colors inline-flex items-center justify-center gap-2',
             mobilePane === 'cart'
               ? 'bg-[var(--brand)] text-[var(--brand-ink)] shadow-xs'
               : 'text-[var(--ink-muted)]',
@@ -1997,7 +2053,7 @@ export default function PosPage({
       <div className="grid flex-1 min-h-0 grid-cols-1 lg:grid-cols-12 gap-3">
         {/* LEFT: Product Search & Grid */}
         <section
-          aria-label="Katalog produk kasir"
+          aria-label="Daftar barang kasir"
           className={cn(
             'lg:col-span-7 xl:col-span-8 flex flex-col min-h-0 rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden',
             mobilePane !== 'catalog' && 'hidden lg:flex',
@@ -2013,7 +2069,7 @@ export default function PosPage({
                   name="pos-search"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Cari nama, SKU, atau scan barcode... (F2)"
+                  placeholder="Cari nama barang, kode barang, atau scan barcode... (F2)"
                   autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
@@ -2086,7 +2142,7 @@ export default function PosPage({
           <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
             {productsQuery.data?.fuzzy_matched && debouncedSearch && (
               <div className="flex items-center gap-2 rounded-xl border border-[var(--info)]/35 bg-[var(--info-soft)] px-3 py-2 text-xs text-[var(--info)]">
-                <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>
                   Menampilkan hasil mirip untuk{' '}
                   <strong>&ldquo;{debouncedSearch}&rdquo;</strong>.
@@ -2109,7 +2165,7 @@ export default function PosPage({
                 }
               />
             ) : productsQuery.isLoading ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 2xl:grid-cols-4 gap-2.5">
                 {Array.from({ length: 8 }).map((_, i) => (
                   <Skeleton key={i} className="h-44 rounded-xl" />
                 ))}
@@ -2117,18 +2173,18 @@ export default function PosPage({
             ) : products.length === 0 ? (
               <EmptyState
                 icon={<Package className="h-6 w-6" />}
-                title="Produk tidak ditemukan"
-                description="Coba kata kunci lain, pilih kategori Semua, atau tambahkan produk baru."
+                title="Barang tidak ditemukan"
+                description="Coba kata kunci lain, pilih kategori Semua, atau tambahkan barang baru."
                 action={
                   onNavigate && user?.role !== 'CASHIER' ? (
                     <Button variant="outline" size="sm" onClick={() => onNavigate('products')}>
-                      Buka Katalog Produk
+                      Buka Daftar Barang
                     </Button>
                   ) : undefined
                 }
               />
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 2xl:grid-cols-4 gap-2.5">
                 {products.map((p) => {
                   const thumb = resolveMediaUrl(p.thumb_path || p.image_path);
                   const isBundle = Boolean(p.is_bundle);
@@ -2173,11 +2229,12 @@ export default function PosPage({
                           )}
                         </div>
                       )}
-                      <div className="flex-1 flex flex-col p-2.5 gap-1">
+                      <div className="flex-1 flex flex-col p-2.5 gap-1 min-w-0">
                         {!thumb && (
-                          <div className="flex items-center justify-between gap-1.5">
-                            <span className="text-[10px] font-mono text-[var(--ink-subtle)] truncate">
+                          <div className="flex items-center justify-between gap-1.5 min-w-0">
+                            <span className="text-[10px] font-mono text-[var(--ink-subtle)] truncate min-w-0">
                               {p.sku}
+                              {p.rack_location ? ` · Rak ${p.rack_location}` : ''}
                             </span>
                             {isBundle ? (
                               <span className="rounded-full bg-[var(--brand)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--brand-ink)] shrink-0">
@@ -2203,25 +2260,20 @@ export default function PosPage({
                           {p.name}
                         </p>
                         {thumb && (
-                          <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--ink-subtle)]">
-                            <span className="font-mono truncate">{p.sku}</span>
-                            {p.rack_location && <span className="shrink-0">Rak {p.rack_location}</span>}
+                          <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--ink-subtle)] min-w-0">
+                            <span className="font-mono truncate min-w-0">
+                              {p.sku}
+                              {p.rack_location ? ` · Rak ${p.rack_location}` : ''}
+                            </span>
                           </div>
                         )}
-                        <div className="mt-auto pt-1 flex items-baseline justify-between gap-1">
-                          <div className="flex items-baseline gap-0.5 min-w-0">
-                            <span className="text-sm font-extrabold text-[var(--brand)] tabular-nums whitespace-nowrap">
-                              {formatRupiah(p.sell_price)}
-                            </span>
-                            <span className="text-[10px] font-medium text-[var(--ink-subtle)] whitespace-nowrap">
-                              /{p.base_unit}
-                            </span>
-                          </div>
-                          {!thumb && p.rack_location && (
-                            <span className="text-[10px] text-[var(--ink-subtle)] shrink-0">
-                              Rak {p.rack_location}
-                            </span>
-                          )}
+                        <div className="mt-auto pt-1 flex items-baseline gap-0.5 min-w-0">
+                          <span className="text-sm font-extrabold text-[var(--brand)] tabular-nums whitespace-nowrap shrink-0">
+                            {formatRupiah(p.sell_price)}
+                          </span>
+                          <span className="text-[10px] font-medium text-[var(--ink-subtle)] truncate min-w-0">
+                            /{p.base_unit}
+                          </span>
                         </div>
                       </div>
                     </button>
@@ -2235,7 +2287,7 @@ export default function PosPage({
           {productsQuery.data && productsQuery.data.total_pages > 1 && (
             <div className="flex items-center justify-between border-t border-[var(--border)] px-3 py-2 text-xs text-[var(--ink-muted)] shrink-0">
               <span className="tabular-nums">
-                Hal {productsQuery.data.page} / {productsQuery.data.total_pages} ({productsQuery.data.total} produk)
+                Hal {productsQuery.data.page} / {productsQuery.data.total_pages} ({productsQuery.data.total} barang)
               </span>
               <div className="flex gap-1.5">
                 <Button
@@ -2275,7 +2327,7 @@ export default function PosPage({
                 <h2 className="text-sm font-extrabold text-[var(--ink)] truncate">
                   Keranjang Belanja
                 </h2>
-                {activeHoldId && <Badge tone="warning">Dari Parkir</Badge>}
+                {activeHoldId && <Badge tone="warning">Pesanan Tertahan</Badge>}
               </div>
               {cart.length > 0 && (
                 <button
@@ -2296,7 +2348,7 @@ export default function PosPage({
                   onChange={(e) => setSelectedCustomerId(e.target.value)}
                   className="min-h-9 text-xs py-1.5"
                 >
-                  <option value="">Pelanggan Umum (Eceran)</option>
+                  <option value="">Pelanggan Umum</option>
                   {(customersQuery.data ?? []).map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
@@ -2350,7 +2402,7 @@ export default function PosPage({
                 </div>
                 <p className="text-sm font-bold text-[var(--ink)]">Keranjang masih kosong</p>
                 <p className="text-xs text-[var(--ink-muted)] mt-1 max-w-[240px]">
-                  Klik produk di sebelah kiri, scan barcode USB, atau kirim scan langsung dari HP lewat WiFi!
+                  Klik barang di sebelah kiri, scan barcode USB, atau kirim scan langsung dari HP lewat WiFi.
                 </p>
               </div>
             ) : (
@@ -2448,7 +2500,7 @@ export default function PosPage({
                           aria-label={`Satuan ${line.name}`}
                           value={line.unitName}
                           onChange={(e) => changeLineUnit(line.key, e.target.value)}
-                          className="h-7 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 text-[11px] font-semibold text-[var(--ink)] cursor-pointer"
+                          className="h-7 min-w-0 max-w-[106px] rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 text-[11px] font-semibold text-[var(--ink)] cursor-pointer"
                         >
                           {unitOptions.map((u) => (
                             <option key={u.unit_name} value={u.unit_name}>
@@ -2457,7 +2509,7 @@ export default function PosPage({
                           ))}
                         </select>
                       ) : (
-                        <span className="text-[11px] font-medium text-[var(--ink-subtle)]">
+                        <span className="text-[11px] font-medium text-[var(--ink-subtle)] truncate">
                           {line.unitName}
                         </span>
                       )}
@@ -2466,16 +2518,22 @@ export default function PosPage({
                       <button
                         type="button"
                         onClick={() => toggleLineNote(line.key)}
-                        title="Atur diskon item atau catatan"
+                        title="Atur diskon barang atau catatan"
                         className={cn(
-                          'ml-auto inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold cursor-pointer transition-colors',
+                          'ml-auto inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold cursor-pointer transition-colors',
                           line.showNote || line.discountAmount > 0 || line.notes
                             ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]'
                             : 'border-[var(--border)] text-[var(--ink-muted)] hover:text-[var(--ink)]',
                         )}
                       >
-                        <Tag className="h-3 w-3" aria-hidden="true" />
-                        <span>{line.showNote ? 'Tutup' : 'Diskon / Catatan'}</span>
+                        <Tag className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>
+                          {line.showNote
+                            ? 'Tutup'
+                            : unitOptions.length > 1
+                              ? 'Diskon'
+                              : 'Diskon / Catatan'}
+                        </span>
                       </button>
                     </div>
 
@@ -2485,8 +2543,8 @@ export default function PosPage({
                           <RupiahInput
                             bare
                             allowEmpty
-                            aria-label={`Diskon item ${line.name}`}
-                            placeholder="Disc Rp"
+                            aria-label={`Diskon barang ${line.name}`}
+                            placeholder="Diskon Rp"
                             value={line.discountAmount}
                             onValueChange={(val) => updateLineDiscount(line.key, val)}
                             className="h-7 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-right text-[11px] text-[var(--ink)] placeholder:text-[var(--ink-subtle)]"
@@ -2495,7 +2553,7 @@ export default function PosPage({
                         <div className="col-span-7">
                           <input
                             type="text"
-                            placeholder="Catatan item..."
+                            placeholder="Catatan barang..."
                             value={line.notes}
                             onChange={(e) => updateLineNote(line.key, e.target.value)}
                             className="h-7 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[11px] text-[var(--ink)]"
@@ -2513,12 +2571,12 @@ export default function PosPage({
           <div className="border-t border-[var(--border)] bg-[var(--surface-muted)]/45 p-3 space-y-2.5 shrink-0">
             <div className="space-y-1.5 text-xs">
               <div className="flex justify-between text-[var(--ink-muted)]">
-                <span>Subtotal ({formatNumber(cartSummary.totalItems)} item)</span>
+                <span>Subtotal ({formatNumber(cartSummary.totalItems)} barang)</span>
                 <span className="font-semibold tabular-nums">{formatRupiah(cartSummary.subtotal)}</span>
               </div>
               {cartSummary.itemDiscountTotal > 0 && (
                 <div className="flex justify-between text-[var(--success)]">
-                  <span>Diskon Item</span>
+                  <span>Diskon Barang</span>
                   <span className="font-semibold tabular-nums">-{formatRupiah(cartSummary.itemDiscountTotal)}</span>
                 </div>
               )}
@@ -2617,7 +2675,7 @@ export default function PosPage({
         open={checkoutOpen}
         onClose={() => setCheckoutOpen(false)}
         title="Pembayaran Transaksi"
-        description={`Total tagihan: ${formatRupiah(loyaltyCalc.netPayable)} (${formatNumber(cartSummary.totalItems)} item)`}
+        description={`Total tagihan: ${formatRupiah(loyaltyCalc.netPayable)} (${formatNumber(cartSummary.totalItems)} barang)`}
         size="lg"
         footer={
           <>
@@ -3035,7 +3093,7 @@ export default function PosPage({
                       <option value="">-- Pilih Pelanggan --</option>
                       {(customersQuery.data ?? []).map((c) => (
                         <option key={c.id} value={c.id}>
-                          {c.name} (Sisa hutang: {formatRupiah(c.total_debt)} / Limit {formatRupiah(c.credit_limit)})
+                          {c.name} (Sisa kasbon: {formatRupiah(c.total_debt)} / Limit {formatRupiah(c.credit_limit)})
                         </option>
                       ))}
                     </Select>
@@ -3254,7 +3312,7 @@ export default function PosPage({
                     <option value="">-- Pilih Pelanggan --</option>
                     {(customersQuery.data ?? []).map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name} (Hutang {formatRupiah(c.total_debt)})
+                        {c.name} (Kasbon {formatRupiah(c.total_debt)})
                       </option>
                     ))}
                   </Select>
@@ -3407,15 +3465,15 @@ export default function PosPage({
         </form>
       </Dialog>
 
-      {/* ===== DIALOG: TUTUP SHIFT & Z-REPORT ===== */}
+      {/* ===== DIALOG: TUTUP SHIFT / TUTUP TOKO ===== */}
       <Dialog
         open={closeShiftModal}
         onClose={() => setCloseShiftModal(false)}
-        title={lastClosedShift ? 'Shift Berhasil Ditutup' : 'Tutup Shift Kasir'}
+        title={lastClosedShift ? 'Shift & Toko Ditutup' : 'Tutup Shift / Tutup Toko'}
         description={
           lastClosedShift
-            ? 'Cetak laporan tutup shift sebagai arsip serah terima laci kasir.'
-            : 'Hitung uang fisik di laci untuk mencocokkan dengan sistem.'
+            ? 'Cetak laporan tutup shift atau unduh backup sebagai arsip harian toko.'
+            : 'Periksa ringkasan hari ini lalu hitung uang fisik di laci kasir.'
         }
         size="md"
         footer={
@@ -3424,6 +3482,16 @@ export default function PosPage({
               <Button variant="secondary" onClick={() => setCloseShiftModal(false)}>
                 Selesai
               </Button>
+              {lastClosedBackupFile && (
+                <Button
+                  variant="outline"
+                  loading={downloadingCloseBackup}
+                  leftIcon={<Download className="h-4 w-4" />}
+                  onClick={() => void handleDownloadClosedBackup()}
+                >
+                  Unduh Backup (.zip)
+                </Button>
+              )}
               <Button
                 variant="primary"
                 leftIcon={<Printer className="h-4 w-4" />}
@@ -3449,7 +3517,7 @@ export default function PosPage({
                 loading={shiftSubmitting}
                 disabled={closingCashInput.trim() === ''}
               >
-                Tutup Shift Sekarang
+                {closeShiftBackupChecked ? 'Tutup Toko & Backup' : 'Tutup Shift Sekarang'}
               </Button>
             </>
           )
@@ -3468,6 +3536,11 @@ export default function PosPage({
                     : `${(lastClosedShift.discrepancy ?? 0) > 0 ? '+' : ''}${formatRupiah(lastClosedShift.discrepancy ?? 0)}`}
                 </strong>
               </p>
+              {lastClosedBackupFile && (
+                <p className="text-xs font-semibold text-[var(--success)] mt-1.5 font-mono break-all">
+                  Backup tersimpan: {lastClosedBackupFile}
+                </p>
+              )}
             </div>
             <div className="grid grid-cols-2 gap-2 text-xs rounded-xl border border-[var(--border)] p-3">
               <span className="text-[var(--ink-muted)]">Total Nota</span>
@@ -3482,10 +3555,12 @@ export default function PosPage({
           </div>
         ) : activeShift ? (
           <form id="form-close-shift" onSubmit={handleCloseShift} className="space-y-4">
-            <div className="grid grid-cols-2 gap-2.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-3.5">
+            <div className="grid grid-cols-2 gap-2.5 text-xs rounded-xl bg-[var(--surface-muted)]/60 p-3.5">
               <span className="text-[var(--ink-muted)]">Modal Awal</span>
               <span className="text-right font-semibold tabular-nums">{formatRupiah(activeShift.opening_cash)}</span>
-              <span className="text-[var(--ink-muted)]">Penjualan Tunai ({activeShift.total_sales_count} nota)</span>
+              <span className="text-[var(--ink-muted)]">Total Penjualan ({activeShift.total_sales_count} nota)</span>
+              <span className="text-right font-bold text-[var(--ink)] tabular-nums">{formatRupiah(activeShift.total_sales_amount)}</span>
+              <span className="text-[var(--ink-muted)]">Penjualan Tunai</span>
               <span className="text-right font-semibold tabular-nums">{formatRupiah(activeShift.total_cash_sales)}</span>
               <span className="text-[var(--ink-muted)]">Non-Tunai (Transfer/QRIS)</span>
               <span className="text-right font-semibold tabular-nums">{formatRupiah(activeShift.total_non_cash_sales)}</span>
@@ -3500,15 +3575,35 @@ export default function PosPage({
                 -{formatRupiah(activeShift.total_returns_amount)}
               </span>
               <div className="col-span-2 border-t border-[var(--border)] pt-2 flex justify-between text-sm font-extrabold text-[var(--ink)]">
-                <span>Uang Fisik Diharapkan</span>
+                <span>Uang Diharapkan di Laci</span>
                 <span className="tabular-nums text-[var(--brand)]">
                   {formatRupiah(activeShift.expected_cash ?? activeShift.opening_cash)}
                 </span>
               </div>
             </div>
 
+            {onNavigate && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-xs">
+                <span className="text-[var(--ink-muted)]">
+                  Belum catat pengeluaran hari ini (plastik, listrik, bensin)?
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  leftIcon={<Wallet className="h-3.5 w-3.5" aria-hidden="true" />}
+                  onClick={() => {
+                    setCloseShiftModal(false);
+                    onNavigate('cash');
+                  }}
+                >
+                  Catat Pengeluaran
+                </Button>
+              </div>
+            )}
+
             <RupiahInput
-              label="Uang Fisik Aktual di Laci"
+              label="Uang Fisik di Laci"
               leftAddon="Rp"
               allowEmpty
               required
@@ -3553,16 +3648,28 @@ export default function PosPage({
               onChange={(e) => setClosingNotes(e.target.value)}
               placeholder="Misal: uang receh disetor ke brankas"
             />
+
+            {user?.role === 'OWNER' && (
+              <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/40 px-3.5 py-2.5 text-xs font-semibold text-[var(--ink)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={closeShiftBackupChecked}
+                  onChange={(e) => setCloseShiftBackupChecked(e.target.checked)}
+                  className="h-4 w-4 rounded"
+                />
+                <span>Sekalian buat backup data (.zip) saat tutup toko</span>
+              </label>
+            )}
           </form>
         ) : null}
       </Dialog>
 
-      {/* ===== DIALOG: HOLD / PARKIR NOTA ===== */}
+      {/* ===== DIALOG: TAHAN PESANAN (F4) ===== */}
       <Dialog
         open={holdModalOpen}
         onClose={() => setHoldModalOpen(false)}
-        title="Tahan / Parkir Nota"
-        description="Simpan sementara keranjang ini agar bisa melayani pembeli berikutnya."
+        title="Tahan Pesanan (F4)"
+        description="Simpan sementara keranjang ini agar bisa melayani pelanggan berikutnya."
         size="sm"
         footer={
           <>
@@ -3570,14 +3677,14 @@ export default function PosPage({
               Batal
             </Button>
             <Button type="submit" form="form-hold" loading={holding}>
-              Parkir Nota
+              Tahan Pesanan
             </Button>
           </>
         }
       >
         <form id="form-hold" onSubmit={handleHoldSale} className="space-y-3">
           <Input
-            label="Label / Nama Pembeli (opsional)"
+            label="Label / Nama Pelanggan (opsional)"
             value={holdLabel}
             onChange={(e) => setHoldLabel(e.target.value)}
             placeholder="Contoh: Ibu Ani, tunggu ambil uang"
@@ -3592,12 +3699,12 @@ export default function PosPage({
         </form>
       </Dialog>
 
-      {/* ===== DIALOG: DAFTAR HOLD (F6) ===== */}
+      {/* ===== DIALOG: PESANAN TERTAHAN (F6) ===== */}
       <Dialog
         open={heldListOpen}
         onClose={() => setHeldListOpen(false)}
-        title="Pesanan Parkir (F6)"
-        description="Pilih pesanan parkir atau kiriman dari HP untuk dilanjutkan ke keranjang kasir."
+        title="Pesanan Tertahan (F6)"
+        description="Pilih pesanan tertahan atau kiriman dari HP untuk dilanjutkan ke keranjang kasir."
         size="md"
       >
         {heldQuery.isLoading ? (
@@ -3607,8 +3714,8 @@ export default function PosPage({
         ) : (heldQuery.data ?? []).length === 0 ? (
           <EmptyState
             icon={<Archive className="h-6 w-6" />}
-            title="Tidak ada nota tertahan"
-            description="Tekan F4 saat keranjang terisi untuk memarkir nota sementara."
+            title="Tidak ada pesanan tertahan"
+            description="Tekan F4 saat keranjang terisi untuk menahan pesanan sementara."
           />
         ) : (
           <div className="space-y-2.5">
@@ -3657,8 +3764,8 @@ export default function PosPage({
         open={Boolean(deleteHoldTarget)}
         onClose={() => setDeleteHoldTarget(null)}
         onConfirm={handleConfirmDeleteHold}
-        title="Hapus nota tertahan?"
-        description={`Nota "${deleteHoldTarget?.hold_label || deleteHoldTarget?.invoice_no}" akan dihapus permanen.`}
+        title="Hapus pesanan tertahan?"
+        description={`Pesanan "${deleteHoldTarget?.hold_label || deleteHoldTarget?.invoice_no}" akan dihapus permanen.`}
         confirmLabel="Ya, Hapus"
       />
 
@@ -3894,7 +4001,7 @@ export default function PosPage({
                     leftIcon={<FileText className="h-3.5 w-3.5" />}
                     onClick={() => void handlePrintA4(historyDetailQuery.data.sale.id)}
                   >
-                    Invoice A4
+                    Nota A4
                   </Button>
                   {historyDetailQuery.data.sale.status !== 'VOID' &&
                     historyDetailQuery.data.sale.status !== 'RETURNED' && (
@@ -3937,8 +4044,8 @@ export default function PosPage({
         title="Batalkan Transaksi"
         description={
           isOwnerOrManager
-            ? `Nota ${voidTarget?.sale.invoice_no ?? ''}: stok barang dan saldo kas akan dikembalikan otomatis.`
-            : `Nota ${voidTarget?.sale.invoice_no ?? ''}: butuh PIN Pemilik/Manajer.`
+            ? `No. Nota ${voidTarget?.sale.invoice_no ?? ''}: stok barang dan saldo kas akan dikembalikan otomatis.`
+            : `No. Nota ${voidTarget?.sale.invoice_no ?? ''}: butuh PIN Pemilik atau Manajer.`
         }
         size="sm"
         footer={
@@ -3986,8 +4093,8 @@ export default function PosPage({
         title="Retur Barang Penjualan"
         description={
           isOwnerOrManager
-            ? `Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih item yang diretur.`
-            : `Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih item retur dan PIN.`
+            ? `No. Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih barang yang diretur.`
+            : `No. Nota ${returnTarget?.sale.invoice_no ?? ''}: pilih barang retur dan masukkan PIN.`
         }
         size="lg"
         footer={
@@ -4017,7 +4124,7 @@ export default function PosPage({
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <span className="text-[var(--ink-muted)]">Qty retur:</span>
+                          <span className="text-[var(--ink-muted)]">Jumlah retur:</span>
                           <input
                             type="number"
                             min="0"
@@ -4091,11 +4198,11 @@ export default function PosPage({
       <Dialog
         open={receiptOpen}
         onClose={() => setReceiptOpen(false)}
-        title={`Struk ${receiptInvoiceNo}`}
+        title={`Nota ${receiptInvoiceNo}`}
         description={
           lastSaleChange > 0
             ? `Kembalian pelanggan: ${formatRupiah(lastSaleChange)}`
-            : 'Pilih ukuran kertas thermal untuk preview & cetak.'
+            : 'Pilih ukuran kertas thermal untuk pratinjau dan cetak.'
         }
         size="lg"
         footer={
@@ -4139,7 +4246,7 @@ export default function PosPage({
                 leftIcon={<FileText className="h-3.5 w-3.5" />}
                 onClick={() => void handlePrintA4(receiptSaleId)}
               >
-                Invoice A4
+                Nota A4
               </Button>
             )}
             <Button

@@ -3319,4 +3319,321 @@ mod tests {
         assert_eq!(disp.receipt_qr_text, qris_payload);
         assert!(!disp.receipt_qr_text.contains("TOKO:"));
     }
+
+    #[test]
+    fn test_clear_demo_data_clears_transactional_and_catalog_preserves_config_and_audit() {
+        let (db, owner) = setup_owner_db();
+
+        // Buat Manajer, Kasir, Rekening Toko, Paired Device, dan pengaturan app_kv
+        let manager = auth::create_user(
+            &db,
+            &owner,
+            &CreateUserRequest {
+                username: "manajer_clr".to_string(),
+                full_name: "Manajer Clear".to_string(),
+                role: UserRole::Manager,
+                password: "password123".to_string(),
+                pin: Some("2222".to_string()),
+                phone: "08120001".to_string(),
+            },
+        )
+        .expect("create manager");
+        let manager_ctx = AuthContext {
+            user_id: manager.id.clone(),
+            username: manager.username.clone(),
+            full_name: manager.full_name.clone(),
+            role: UserRole::Manager,
+            device_id: None,
+            permissions: vec!["*".to_string()],
+        };
+
+        let cashier = auth::create_user(
+            &db,
+            &owner,
+            &CreateUserRequest {
+                username: "kasir_clr".to_string(),
+                full_name: "Kasir Clear".to_string(),
+                role: UserRole::Cashier,
+                password: "password123".to_string(),
+                pin: Some("3333".to_string()),
+                phone: "08120002".to_string(),
+            },
+        )
+        .expect("create cashier");
+        let cashier_ctx = AuthContext {
+            user_id: cashier.id.clone(),
+            username: cashier.username.clone(),
+            full_name: cashier.full_name.clone(),
+            role: UserRole::Cashier,
+            device_id: None,
+            permissions: vec!["*".to_string()],
+        };
+
+        store::create_bank_account(
+            &db,
+            &owner,
+            &UpsertBankAccountRequest {
+                bank_name: "BCA".to_string(),
+                account_number: "1234567890".to_string(),
+                account_holder: "Pak Bos".to_string(),
+                notes: String::new(),
+                is_default: true,
+                is_active: true,
+                sort_order: 0,
+            },
+        )
+        .expect("create bank account");
+
+        let exp_future = (chrono::Utc::now() + chrono::Duration::minutes(5))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        auth::create_pairing_code_record(
+            &db,
+            "hmac-clear-demo-test",
+            UserRole::Cashier,
+            &["mobile_pos".to_string()],
+            &owner.user_id,
+            &exp_future,
+        )
+        .expect("create pairing code");
+        auth::consume_pairing_code_and_register_device(
+            &db,
+            "hmac-clear-demo-test",
+            "HP Kasir Uji",
+            "token-hash-clear-demo",
+            "192.168.1.50",
+            "Mobile",
+        )
+        .expect("register device");
+        db.set_kv("custom_keep_key", "stay_intact")
+            .expect("set app_kv");
+
+        // Isi data demo + shift + opname + produk paket + retur + pembayaran kasbon
+        let seeded = auth::seed_demo_data(&db, &owner).expect("seed demo");
+        assert_eq!(seeded, 24);
+
+        let all_prods = products::list_products(&db, &ProductFilter::default()).expect("prods");
+        let comp_id = all_prods.items[0].product.id.clone();
+        let _bundle = products::create_product(
+            &db,
+            &owner,
+            &UpsertProductRequest {
+                sku: Some("BND-CLR".to_string()),
+                barcode: None,
+                name: "Paket Uji Bersih".to_string(),
+                category_id: None,
+                base_unit: "Paket".to_string(),
+                buy_price_avg: 10_000,
+                buy_price_last: None,
+                sell_price: 15_000,
+                stock_qty: 0.0,
+                min_stock: 0.0,
+                rack_location: String::new(),
+                description: String::new(),
+                image_path: None,
+                thumb_path: None,
+                expired_date: None,
+                is_bundle: true,
+                is_active: true,
+                units: None,
+                price_tiers: None,
+                bundle_items: Some(vec![UpsertBundleComponentInput {
+                    component_product_id: comp_id.clone(),
+                    qty: 1.0,
+                }]),
+            },
+        )
+        .expect("bundle");
+
+        let _shift = sales::open_shift(
+            &db,
+            &owner,
+            &OpenShiftRequest {
+                opening_cash: 100_000,
+                notes: "Shift demo".to_string(),
+            },
+        )
+        .expect("shift");
+
+        let custs = store::list_customers(&db, None, false).expect("custs");
+        let debt_cust = custs
+            .iter()
+            .find(|c| c.total_debt > 0)
+            .expect("demo customer with debt");
+        let sale = sales::checkout(
+            &db,
+            &owner,
+            &CheckoutRequest {
+                items: vec![CheckoutItemInput {
+                    product_id: comp_id.clone(),
+                    unit_name: None,
+                    qty: 2.0,
+                    unit_price: None,
+                    discount_amount: 0,
+                    notes: String::new(),
+                }],
+                payments: vec![CheckoutPaymentInput {
+                    method: PaymentMethod::Cash,
+                    amount: 50_000,
+                    reference: String::new(),
+                    bank_account_id: None,
+                }],
+                customer_id: Some(debt_cust.id.clone()),
+                cart_discount_type: DiscountType::Amount,
+                cart_discount_value: 0.0,
+                apply_tax: Some(false),
+                tax_percent: None,
+                due_date: None,
+                redeem_points: None,
+                hold_sale_id: None,
+                notes: String::new(),
+                supervisor_pin: None,
+            },
+        )
+        .expect("checkout");
+
+        sales::create_sale_return(
+            &db,
+            &owner,
+            &CreateSaleReturnRequest {
+                sale_id: sale.sale.id.clone(),
+                items: vec![SaleReturnItemInput {
+                    sale_item_id: sale.items[0].id.clone(),
+                    qty: 1.0,
+                    restock: true,
+                }],
+                refund_method: "CASH".to_string(),
+                reason: "Uji retur".to_string(),
+                supervisor_pin: String::new(),
+            },
+        )
+        .expect("return");
+
+        let opname = inventory::create_opname(
+            &db,
+            &owner,
+            &CreateOpnameRequest {
+                title: "Opname demo".to_string(),
+                notes: String::new(),
+            },
+        )
+        .expect("opname");
+        inventory::upsert_opname_count(
+            &db,
+            &owner,
+            &opname.opname.id,
+            &UpsertOpnameCountRequest {
+                product_id: comp_id,
+                counted_qty: 10.0,
+                notes: String::new(),
+            },
+        )
+        .expect("opname count");
+
+        inventory::create_debt_payment(
+            &db,
+            &owner,
+            &CreateDebtPaymentRequest {
+                party_type: "CUSTOMER".to_string(),
+                party_id: debt_cust.id.clone(),
+                sale_id: None,
+                purchase_id: None,
+                method: "CASH".to_string(),
+                amount: 50_000,
+                notes: "Cicil".to_string(),
+            },
+        )
+        .expect("debt payment");
+
+        // RBAC: Kasir & Manajer DITOLAK (403 Forbidden)
+        assert!(matches!(
+            auth::clear_demo_data(&db, &cashier_ctx),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            auth::clear_demo_data(&db, &manager_ctx),
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Pemilik berhasil membersihkan seluruh data contoh dalam satu transaksi
+        auth::clear_demo_data(&db, &owner).expect("owner clears demo data");
+
+        // Semua 22 tabel transaksional & katalog harus kosong
+        const CLEARED_TABLES: &[&str] = &[
+            "sale_return_items",
+            "sale_returns",
+            "sale_payments",
+            "sale_items",
+            "sales",
+            "purchase_items",
+            "purchases",
+            "stock_opname_items",
+            "stock_opnames",
+            "stock_movements",
+            "debt_payments",
+            "cash_entries",
+            "point_transactions",
+            "cashier_shifts",
+            "product_bundles",
+            "price_tiers",
+            "product_units",
+            "products",
+            "categories",
+            "suppliers",
+            "customers",
+            "doc_sequences",
+        ];
+        db.with_conn(|conn| {
+            for table in CLEARED_TABLES {
+                let cnt: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(
+                    cnt, 0,
+                    "Tabel {table} seharusnya kosong setelah clear_demo_data"
+                );
+            }
+            let fts_cnt: i64 =
+                conn.query_row("SELECT COUNT(*) FROM products_fts", [], |r| r.get(0))?;
+            assert_eq!(fts_cnt, 0, "FTS index produk harus ikut bersih");
+            Ok(())
+        })
+        .expect("verify cleared tables");
+
+        // Profil toko, pengguna, rekening bank, perangkat HP, app_kv, dan audit_logs TETAP UTUH!
+        let profile = store::get_store_profile(&db).expect("store profile intact");
+        assert_eq!(profile.name, "Toko Uji Mandiri");
+        assert!(profile.onboarding_completed);
+        assert_eq!(auth::list_users(&db).expect("users").len(), 3);
+        assert_eq!(
+            store::list_bank_accounts(&db, true).expect("banks").len(),
+            1
+        );
+        assert_eq!(auth::list_paired_devices(&db).expect("devices").len(), 1);
+        assert_eq!(
+            db.get_kv("custom_keep_key").expect("kv").as_deref(),
+            Some("stay_intact")
+        );
+
+        let audits = auth::list_audit_logs(
+            &db,
+            &AuditFilter {
+                action: Some("CLEAR_DEMO_DATA".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("audit logs");
+        assert_eq!(audits.total, 1);
+
+        // Trigger anti-hapus stock_movements HARUS tetap aktif setelah clear_demo_data!
+        let reseeded = auth::seed_demo_data(&db, &owner).expect("can re-seed cleanly");
+        assert_eq!(reseeded, 24);
+        db.with_conn(|conn| {
+            assert!(
+                conn.execute("DELETE FROM stock_movements", []).is_err(),
+                "Trigger trg_stock_movements_no_delete wajib aktif kembali pasca clear_demo_data"
+            );
+            Ok(())
+        })
+        .expect("verify trigger restored");
+    }
 }

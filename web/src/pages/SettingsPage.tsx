@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Database,
   Download,
+  Edit3,
+  Eraser,
   Eye,
   Gift,
-  HardDrive,
   History,
   KeyRound,
   Landmark,
@@ -20,24 +24,22 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
-  Settings,
   ShieldCheck,
-  Sparkles,
   Star,
   Store,
   Trash2,
   Upload,
   Users,
-  Edit3,
-  AlertTriangle,
   Wrench,
 } from 'lucide-react';
 import { api, ApiError, downloadBlob, printHtmlDocument, resolveMediaUrl } from '../lib/api';
 import {
+  auditActionLabel,
   formatBytes,
   formatDateTimeIndo,
   formatNumber,
   formatRupiah,
+  paymentMethodLabel,
   roleLabel,
 } from '../lib/format';
 import { useAppStore } from '../lib/store';
@@ -49,7 +51,6 @@ import type {
   DbDiagnostics,
   HppMethod,
   LoyaltySettings,
-  MediaSaveResult,
   NavRoute,
   StorageStats,
   StoreBankAccount,
@@ -67,40 +68,65 @@ import {
   Dialog,
   EmptyState,
   Input,
+  MetricStrip,
   Pagination,
   RupiahInput,
   Select,
   Skeleton,
-  StatCard,
   TableContainer,
   Tabs,
-  ThemeToggle,
   Textarea,
+  ThemeToggle,
 } from '../components/ui';
 
 type SettingsTab = 'profile' | 'payment' | 'printer' | 'users' | 'audit' | 'backup';
 
 const RBAC_MATRIX = [
-  { feature: 'Transaksi Kasir & Parkir Nota', owner: true, manager: true, cashier: true },
-  { feature: 'Diskon Nota & Batal / Retur (PIN Manajer/Pemilik)', owner: true, manager: true, cashier: false },
-  { feature: 'Lihat Harga Beli (HPP), Margin & Laba Bersih', owner: true, manager: true, cashier: false },
-  { feature: 'Kelola Produk, Harga Grosir & Multi-Satuan', owner: true, manager: true, cashier: false },
-  { feature: 'Pembelian Restock, Stock Opname & Mutasi Kas', owner: true, manager: true, cashier: false },
+  { feature: 'Transaksi Kasir & Tahan Pesanan', owner: true, manager: true, cashier: true },
+  {
+    feature: 'Diskon Nota & Batalkan / Retur (PIN Pemilik/Manajer)',
+    owner: true,
+    manager: true,
+    cashier: false,
+  },
+  {
+    feature: 'Lihat Harga Modal, Untung & Laba Bersih',
+    owner: true,
+    manager: true,
+    cashier: false,
+  },
+  {
+    feature: 'Kelola Barang, Harga Grosir & Multi-Satuan',
+    owner: true,
+    manager: true,
+    cashier: false,
+  },
+  {
+    feature: 'Kulakan, Cek Stok Fisik & Kas Pengeluaran',
+    owner: true,
+    manager: true,
+    cashier: false,
+  },
   { feature: 'Import / Export Excel', owner: true, manager: true, cashier: false },
-  { feature: 'Kelola Pengguna, Riwayat Aktivitas & Backup', owner: true, manager: false, cashier: false },
+  {
+    feature: 'Kelola Pengguna, Riwayat Aktivitas & Backup',
+    owner: true,
+    manager: false,
+    cashier: false,
+  },
 ];
 
 const TABLE_LABELS: Record<string, string> = {
-  products: 'Produk',
+  products: 'Barang',
   sales: 'Transaksi Penjualan',
-  sale_items: 'Item Penjualan',
-  purchases: 'Pembelian / Restock',
+  sale_items: 'Rincian Penjualan',
+  purchases: 'Kulakan / Pembelian',
   customers: 'Pelanggan',
   suppliers: 'Suplier',
-  categories: 'Kategori',
+  categories: 'Kategori Barang',
   stock_movements: 'Kartu Stok',
-  stock_opnames: 'Stock Opname',
-  cash_entries: 'Buku Kas',
+  stock_opnames: 'Cek Stok Fisik',
+  cash_entries: 'Kas & Pengeluaran',
   cashier_shifts: 'Shift Kasir',
   users: 'Pengguna',
   audit_logs: 'Riwayat Aktivitas',
@@ -115,7 +141,185 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?: (route: NavRoute) => void }) {
+const AUDIT_FIELD_LABELS: Record<string, string> = {
+  invoice_no: 'No. Nota',
+  purchase_no: 'No. Kulakan',
+  return_no: 'No. Retur',
+  opname_no: 'No. Cek Stok',
+  receipt_no: 'No. Kwitansi',
+  sale_id: 'ID Transaksi',
+  product_id: 'ID Barang',
+  product_name: 'Nama Barang',
+  name: 'Nama',
+  sku: 'Kode Barang',
+  customer_name: 'Pelanggan',
+  supplier_name: 'Suplier',
+  grand_total: 'Total',
+  total: 'Total',
+  total_refund: 'Total Pengembalian',
+  refund_amount: 'Nominal Pengembalian',
+  amount: 'Nominal',
+  paid_total: 'Total Dibayar',
+  paid_amount: 'Dibayar',
+  debt_amount: 'Sisa Kasbon / Utang',
+  opening_cash: 'Modal Awal',
+  closing_cash: 'Uang Fisik Akhir',
+  expected_cash: 'Kas Seharusnya',
+  discrepancy: 'Selisih Kas',
+  sell_price: 'Harga Jual',
+  old_sell_price: 'Harga Jual Lama',
+  new_sell_price: 'Harga Jual Baru',
+  old_price: 'Harga Lama',
+  new_price: 'Harga Baru',
+  buy_price_avg: 'Harga Modal',
+  unit_cost: 'Harga Modal',
+  qty: 'Jumlah',
+  qty_delta: 'Perubahan Stok',
+  qty_before: 'Stok Sebelum',
+  qty_after: 'Stok Sesudah',
+  counted_qty: 'Stok Fisik',
+  total_items: 'Jumlah Barang',
+  inserted: 'Ditambahkan',
+  updated: 'Diperbarui',
+  skipped: 'Dilewati',
+  failed: 'Gagal',
+  categories_created: 'Kategori Baru',
+  method: 'Metode Bayar',
+  payment_method: 'Metode Bayar',
+  refund_method: 'Metode Pengembalian',
+  reason: 'Alasan',
+  notes: 'Catatan',
+  note: 'Catatan',
+  file_name: 'Nama File',
+  size_bytes: 'Ukuran File',
+  device_name: 'Perangkat HP',
+  role: 'Peran',
+  username: 'Username',
+  full_name: 'Nama Lengkap',
+  approved_by: 'Disetujui Oleh',
+  status: 'Status',
+  kind: 'Jenis Data',
+  category: 'Kategori',
+  entry_type: 'Jenis Kas',
+  bank_name: 'Nama Bank',
+  account_number: 'Nomor Rekening',
+  account_holder: 'Atas Nama',
+  party_name: 'Nama Pihak',
+  party_type: 'Tipe Pihak',
+  balance_before: 'Saldo Sebelum',
+  balance_after: 'Saldo Sesudah',
+};
+
+const RUPIAH_KEYS = new Set([
+  'grand_total',
+  'total',
+  'total_refund',
+  'refund_amount',
+  'amount',
+  'paid_total',
+  'paid_amount',
+  'debt_amount',
+  'opening_cash',
+  'closing_cash',
+  'expected_cash',
+  'discrepancy',
+  'sell_price',
+  'old_sell_price',
+  'new_sell_price',
+  'old_price',
+  'new_price',
+  'buy_price_avg',
+  'unit_cost',
+  'balance_before',
+  'balance_after',
+  'total_diff_value',
+]);
+
+function formatAuditValue(key: string, val: unknown): string {
+  if (val === null || val === undefined || val === '') return '-';
+  if (typeof val === 'boolean') return val ? 'Ya' : 'Tidak';
+  if (typeof val === 'number') {
+    if (key === 'size_bytes') return formatBytes(val);
+    if (RUPIAH_KEYS.has(key) || key.endsWith('_rp') || key.endsWith('_amount') || key.endsWith('_price')) {
+      return formatRupiah(val);
+    }
+    return formatNumber(val);
+  }
+  if (typeof val === 'string') {
+    if (key === 'method' || key === 'payment_method' || key === 'refund_method') {
+      return paymentMethodLabel(val);
+    }
+    if (key === 'role' || key === 'user_role') {
+      return roleLabel(val);
+    }
+    if (key === 'entry_type') {
+      return val === 'INCOME' ? 'Pemasukan' : val === 'EXPENSE' ? 'Pengeluaran' : val;
+    }
+    if (key === 'party_type') {
+      return val === 'CUSTOMER' ? 'Pelanggan' : val === 'SUPPLIER' ? 'Suplier' : val;
+    }
+    return val;
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '-';
+    return val
+      .map((item) =>
+        typeof item === 'object' && item !== null
+          ? Object.entries(item as Record<string, unknown>)
+              .map(([k, v]) => `${AUDIT_FIELD_LABELS[k] ?? k}: ${formatAuditValue(k, v)}`)
+              .join(', ')
+          : String(item),
+      )
+      .join(' | ');
+  }
+  if (typeof val === 'object') {
+    return Object.entries(val as Record<string, unknown>)
+      .map(([k, v]) => `${AUDIT_FIELD_LABELS[k] ?? k}: ${formatAuditValue(k, v)}`)
+      .join(', ');
+  }
+  return String(val);
+}
+
+function parseAuditDetailRows(detailsJson: string | null): { label: string; value: string }[] {
+  if (!detailsJson) return [];
+  try {
+    const parsed: unknown = JSON.parse(detailsJson);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.entries(parsed as Record<string, unknown>)
+        .filter(([, v]) => v !== null && v !== undefined && v !== '')
+        .map(([k, v]) => ({
+          label:
+            AUDIT_FIELD_LABELS[k] ??
+            k
+              .replace(/_/g, ' ')
+              .replace(/\b\w/g, (c) => c.toUpperCase()),
+          value: formatAuditValue(k, v),
+        }));
+    }
+    return [{ label: 'Rincian', value: String(parsed) }];
+  } catch {
+    return [{ label: 'Keterangan', value: detailsJson }];
+  }
+}
+
+function auditBadgeTone(
+  action: string,
+): 'danger' | 'info' | 'warning' | 'success' | 'brand' | 'neutral' {
+  const up = action.toUpperCase();
+  if (up.includes('VOID') || up.includes('DELETE') || up.includes('CLEAR') || up.includes('REVOKE')) {
+    return 'danger';
+  }
+  if (up.includes('BACKUP') || up.includes('RESTORE')) return 'info';
+  if (up.includes('RETURN') || up.includes('ADJUST')) return 'warning';
+  if (up.includes('CREATE') || up.includes('FINALIZE') || up.includes('PAIR')) return 'success';
+  return 'brand';
+}
+
+export default function SettingsPage({
+  onNavigate: _onNavigate,
+}: {
+  onNavigate?: (route: NavRoute) => void;
+}) {
   const queryClient = useQueryClient();
   const currentUser = useAppStore((s) => s.user);
   const setStoreGlobal = useAppStore((s) => s.setStore);
@@ -141,12 +345,10 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
 
   // Store & Printer Form State
   const [form, setForm] = useState<Partial<StoreProfile>>({});
-  const [logoUploadStats, setLogoUploadStats] = useState<MediaSaveResult | null>(null);
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Rekening & QRIS State
-  const [qrisUploadStats, setQrisUploadStats] = useState<MediaSaveResult | null>(null);
   const [uploadingQris, setUploadingQris] = useState(false);
   const [deletingQris, setDeletingQris] = useState(false);
   const [confirmDeleteQris, setConfirmDeleteQris] = useState(false);
@@ -214,13 +416,19 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   const [backupNote, setBackupNote] = useState('');
   const [creatingBackup, setCreatingBackup] = useState(false);
   const [cleaningMedia, setCleaningMedia] = useState(false);
-  const [verifyResult, setVerifyResult] = useState<{ fileName: string; manifest: BackupManifest } | null>(null);
+  const [verifyResult, setVerifyResult] = useState<{
+    fileName: string;
+    manifest: BackupManifest;
+  } | null>(null);
   const [verifyingFile, setVerifyingFile] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<BackupInfo | null>(null);
   const [uploadRestoreFile, setUploadRestoreFile] = useState<File | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [dbDiag, setDbDiag] = useState<DbDiagnostics | null>(null);
   const [optimizingDb, setOptimizingDb] = useState(false);
+  const [maintenanceOpen, setMaintenanceOpen] = useState(false);
+  const [clearDemoConfirmOpen, setClearDemoConfirmOpen] = useState(false);
+  const [clearingDemo, setClearingDemo] = useState(false);
   const uploadBackupInputRef = useRef<HTMLInputElement | null>(null);
 
   // Loyalty Points State
@@ -271,7 +479,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     try {
       setUsers(await api.users.list());
     } catch (err) {
-      addToast({ title: 'Gagal memuat pengguna', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({
+        title: 'Gagal memuat pengguna',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
     } finally {
       setUsersLoading(false);
     }
@@ -293,7 +505,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       setAuditTotal(res.total);
     } catch (err) {
       if (auditReqSeqRef.current !== reqId) return;
-      addToast({ title: 'Gagal memuat riwayat aktivitas', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({
+        title: 'Gagal memuat riwayat aktivitas',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
     } finally {
       if (auditReqSeqRef.current === reqId) setAuditLoading(false);
     }
@@ -312,7 +528,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       setBackups(list);
       setBackupHealth(health);
     } catch (err) {
-      addToast({ title: 'Gagal memuat data backup', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({
+        title: 'Gagal memuat data backup',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
     } finally {
       setBackupLoading(false);
     }
@@ -330,7 +550,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       });
       setLoyalty(updated);
       void queryClient.invalidateQueries({ queryKey: ['loyalty-settings'] });
-      addToast({ title: 'Pengaturan Poin Member disimpan', tone: 'success' });
+      addToast({ title: 'Pengaturan Poin Pelanggan disimpan', tone: 'success' });
     } catch (err) {
       addToast({
         title: 'Gagal menyimpan pengaturan poin',
@@ -348,23 +568,23 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       const mm = form.receipt_paper_width === '58mm' ? 58 : 80;
       const res = await api.printer.escposTestPage(mm);
       if (res.blob) {
-        downloadBlob(res.blob, `escpos_test_${mm}mm.bin`);
+        downloadBlob(res.blob, `tes_thermal_${mm}mm.bin`);
         addToast({
-          title: `File tes ESC/POS (${mm}mm) diunduh`,
-          description: `${res.bytes_len ?? res.blob.size} byte siap dikirim ke printer thermal.`,
+          title: `File tes printer thermal (${mm}mm) diunduh`,
           tone: 'success',
         });
       } else {
         addToast({
-          title: 'Halaman tes thermal terkirim!',
-          description: res.message || `Printer: ${res.printer_name || 'Utama'} (${res.bytes_len ?? 0} byte).`,
+          title: 'Halaman tes thermal terkirim',
+          description: res.message || `Printer: ${res.printer_name || 'Utama'}.`,
           tone: 'success',
         });
       }
     } catch (err) {
       addToast({
         title: 'Gagal mencetak halaman tes thermal',
-        description: err instanceof ApiError ? err.message : 'Pastikan printer thermal ESC/POS terhubung.',
+        description:
+          err instanceof ApiError ? err.message : 'Pastikan printer thermal terhubung.',
         tone: 'error',
       });
     } finally {
@@ -377,15 +597,15 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     try {
       const res = await api.printer.drawerKick();
       if (res.blob) {
-        downloadBlob(res.blob, 'escpos_drawer_kick.bin');
+        downloadBlob(res.blob, 'buka_laci_kas.bin');
         addToast({
-          title: 'Pulsa buka laci kas (.bin) diunduh',
-          description: 'Kirim file ESC p 0 25 250 ke printer thermal (mode desktop mengirim otomatis).',
+          title: 'Perintah buka laci kas diunduh',
+          description: 'Pada aplikasi desktop Windows, perintah dikirim langsung ke printer.',
           tone: 'info',
         });
       } else {
         addToast({
-          title: 'Sinyal buka laci kas terkirim!',
+          title: 'Sinyal buka laci kas terkirim',
           description: res.message || `Printer: ${res.printer_name || 'Utama'}.`,
           tone: 'success',
         });
@@ -393,7 +613,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     } catch (err) {
       addToast({
         title: 'Gagal mengirim sinyal laci kas',
-        description: err instanceof ApiError ? err.message : 'Pastikan kabel RJ11 & printer terhubung.',
+        description:
+          err instanceof ApiError ? err.message : 'Pastikan kabel RJ11 & printer terhubung.',
         tone: 'error',
       });
     } finally {
@@ -408,19 +629,43 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       setDbDiag(diag);
       const saved = Math.max(0, diag.size_before_bytes - diag.size_after_bytes);
       addToast({
-        title: 'Optimasi database selesai!',
-        description: `Status: ${diag.integrity_status}${saved > 0 ? ` • Hemat ${formatBytes(saved)}` : ''}`,
+        title: 'Perawatan data selesai',
+        description: `Status: ${diag.integrity_status.toLowerCase() === 'ok' ? 'Sehat' : diag.integrity_status}${saved > 0 ? ` · Hemat ${formatBytes(saved)}` : ''}`,
         tone: diag.integrity_status.toLowerCase() === 'ok' ? 'success' : 'warning',
       });
       void loadBackups();
     } catch (err) {
       addToast({
-        title: 'Gagal mengoptimalkan database',
+        title: 'Gagal merapikan penyimpanan',
         description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
         tone: 'error',
       });
     } finally {
       setOptimizingDb(false);
+    }
+  };
+
+  const handleClearDemo = async () => {
+    setClearingDemo(true);
+    try {
+      await api.store.clearDemo();
+      setClearDemoConfirmOpen(false);
+      addToast({
+        title: 'Data contoh berhasil dibersihkan',
+        description: 'Toko Anda siap diisi barang dan transaksi asli.',
+        tone: 'success',
+      });
+      void queryClient.invalidateQueries();
+      void loadBackups();
+      void loadStore();
+    } catch (err) {
+      addToast({
+        title: 'Gagal membersihkan data contoh',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
+    } finally {
+      setClearingDemo(false);
     }
   };
 
@@ -517,17 +762,13 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     setUploadingLogo(true);
     try {
       const res = await api.store.uploadLogo(file);
-      setLogoUploadStats(res);
       setForm((prev) => ({ ...prev, logo_path: res.relative_path }));
-      addToast({
-        title: 'Logo tersimpan',
-        description: `Ukuran diperkecil ${res.saved_percent.toFixed(0)}%.`,
-        tone: 'success',
-      });
+      addToast({ title: 'Logo toko tersimpan', tone: 'success' });
     } catch (err) {
       addToast({
         title: 'Gagal mengunggah logo',
-        description: err instanceof ApiError ? err.message : 'Gunakan gambar JPG/PNG/WebP maks 10 MB.',
+        description:
+          err instanceof ApiError ? err.message : 'Gunakan gambar JPG/PNG/WebP maks 10 MB.',
         tone: 'error',
       });
     } finally {
@@ -541,7 +782,6 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     setUploadingQris(true);
     try {
       const res = await api.store.uploadQrisImage(file);
-      setQrisUploadStats(res);
       const refreshed = await api.store.get().catch(() => null);
       if (refreshed) {
         setForm(refreshed);
@@ -554,13 +794,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
       addToast({
         title: 'Gambar QRIS toko tersimpan',
-        description: `Ukuran diperkecil ${res.saved_percent.toFixed(0)}%. Siap digunakan di kasir & layar pembeli.`,
+        description: 'Siap tampil di Kasir dan Layar Pembeli.',
         tone: 'success',
       });
     } catch (err) {
       addToast({
         title: 'Gagal mengunggah gambar QRIS',
-        description: err instanceof ApiError ? err.message : 'Gunakan gambar JPG/PNG/WebP maks 10 MB.',
+        description:
+          err instanceof ApiError ? err.message : 'Gunakan gambar JPG/PNG/WebP maks 10 MB.',
         tone: 'error',
       });
     } finally {
@@ -575,7 +816,6 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       const updated = await api.store.deleteQrisImage();
       setForm(updated);
       setStoreGlobal(updated);
-      setQrisUploadStats(null);
       setConfirmDeleteQris(false);
       void queryClient.invalidateQueries({ queryKey: ['store-profile'] });
       addToast({ title: 'Gambar QRIS toko dihapus', tone: 'success' });
@@ -745,7 +985,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       await navigator.clipboard.writeText(acc.account_number);
       setCopiedBankId(acc.id);
       setTimeout(() => setCopiedBankId((cur) => (cur === acc.id ? null : cur)), 1800);
-      addToast({ title: 'Nomor rekening disalin', description: `${acc.bank_name} ${acc.account_number}`, tone: 'info' });
+      addToast({
+        title: 'Nomor rekening disalin',
+        description: `${acc.bank_name} ${acc.account_number}`,
+        tone: 'info',
+      });
     } catch {
       addToast({ title: 'Gagal menyalin nomor rekening', tone: 'warning' });
     }
@@ -866,7 +1110,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       const info = await api.backups.create(backupNote.trim() || 'Backup manual dari Pengaturan');
       setBackupNote('');
       addToast({
-        title: 'Backup berhasil dibuat!',
+        title: 'Backup berhasil dibuat',
         description: `${info.file_name} (${formatBytes(info.size_bytes)})`,
         tone: 'success',
       });
@@ -886,9 +1130,17 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     try {
       const blob = await api.backups.download(info.file_name);
       downloadBlob(blob, info.file_name);
-      addToast({ title: 'File backup diunduh', description: 'Simpan salinan ke flashdisk atau Google Drive Anda.', tone: 'success' });
+      addToast({
+        title: 'File backup diunduh',
+        description: 'Simpan salinan ke flashdisk atau Google Drive Anda.',
+        tone: 'success',
+      });
     } catch (err) {
-      addToast({ title: 'Gagal mengunduh backup', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({
+        title: 'Gagal mengunduh backup',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
     }
   };
 
@@ -897,10 +1149,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
     try {
       const manifest = await api.backups.verify(fileName);
       setVerifyResult({ fileName, manifest });
-      addToast({ title: 'Backup valid', description: 'Semua file backup lengkap dan utuh.', tone: 'success' });
+      addToast({
+        title: 'Backup valid',
+        description: 'Semua file backup lengkap dan utuh.',
+        tone: 'success',
+      });
     } catch (err) {
       addToast({
-        title: 'Verifikasi backup gagal!',
+        title: 'Verifikasi backup gagal',
         description: err instanceof ApiError ? err.message : 'File backup mungkin rusak.',
         tone: 'error',
       });
@@ -920,7 +1176,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       }
       addToast({
         title: 'Pemulihan berhasil',
-        description: 'Cadangan pengaman sudah disimpan otomatis. Data toko sekarang mengikuti file backup yang dipilih.',
+        description:
+          'Cadangan pengaman sudah disimpan otomatis. Data toko sekarang mengikuti file backup yang dipilih.',
         tone: 'success',
       });
       setRestoreTarget(null);
@@ -950,7 +1207,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       });
       void loadBackups();
     } catch (err) {
-      addToast({ title: 'Gagal membersihkan media', description: err instanceof ApiError ? err.message : 'Error.', tone: 'error' });
+      addToast({
+        title: 'Gagal membersihkan foto',
+        description: err instanceof ApiError ? err.message : 'Terjadi kesalahan.',
+        tone: 'error',
+      });
     } finally {
       setCleaningMedia(false);
     }
@@ -959,269 +1220,316 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
   const logoUrl = resolveMediaUrl(form.logo_path);
   const qrisImageUrl = resolveMediaUrl(form.qris_image_path);
   const paperWidth = form.receipt_paper_width === '58mm' ? '58mm' : '80mm';
-  const taxSample = form.tax_enabled ? Math.round((142000 * Number(form.tax_percent ?? 0)) / 100) : 0;
+  const taxSample = form.tax_enabled
+    ? Math.round((142000 * Number(form.tax_percent ?? 0)) / 100)
+    : 0;
+  const auditDetailRows = parseAuditDetailRows(selectedAudit?.details_json ?? null);
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-extrabold tracking-tight text-[var(--ink)] flex items-center gap-2.5">
-          <Settings className="h-7 w-7 text-[var(--brand)]" aria-hidden="true" />
-          Pengaturan
-        </h1>
-        <p className="mt-1 text-sm text-[var(--ink-muted)]">
-          Profil toko, rekening &amp; QRIS, tema, printer, akun pengguna, dan backup data.
-        </p>
-      </div>
-
+    <div className="space-y-5 max-w-[1400px] mx-auto">
+      {/* Compact Tabs Bar (no duplicate h1) */}
       <Tabs<SettingsTab>
         ariaLabel="Menu pengaturan"
         value={tab}
         onChange={setTab}
         tabs={[
-          { id: 'profile', label: 'Profil Toko', icon: <Store className="h-4 w-4" aria-hidden="true" /> },
-          { id: 'payment', label: 'Rekening & QRIS', icon: <Landmark className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
-          { id: 'printer', label: 'Struk & Printer', icon: <Printer className="h-4 w-4" aria-hidden="true" /> },
-          { id: 'users', label: 'Pengguna & Hak Akses', icon: <Users className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
-          { id: 'audit', label: 'Riwayat Aktivitas', icon: <History className="h-4 w-4" aria-hidden="true" />, disabled: isCashier },
-          { id: 'backup', label: 'Backup & Pulihkan', icon: <Database className="h-4 w-4" aria-hidden="true" />, disabled: !isOwner },
+          {
+            id: 'profile',
+            label: 'Profil Toko',
+            icon: <Store className="h-4 w-4" aria-hidden="true" />,
+          },
+          {
+            id: 'payment',
+            label: 'Rekening & QRIS',
+            icon: <Landmark className="h-4 w-4" aria-hidden="true" />,
+            disabled: isCashier,
+          },
+          {
+            id: 'printer',
+            label: 'Struk & Printer',
+            icon: <Printer className="h-4 w-4" aria-hidden="true" />,
+          },
+          {
+            id: 'users',
+            label: 'Pengguna & Hak Akses',
+            icon: <Users className="h-4 w-4" aria-hidden="true" />,
+            disabled: !isOwner,
+          },
+          {
+            id: 'audit',
+            label: 'Riwayat Aktivitas',
+            icon: <History className="h-4 w-4" aria-hidden="true" />,
+            disabled: isCashier,
+          },
+          {
+            id: 'backup',
+            label: 'Backup & Pulihkan',
+            icon: <Database className="h-4 w-4" aria-hidden="true" />,
+            disabled: !isOwner,
+          },
         ]}
       />
 
-      {/* TAB 1: PROFIL TOKO */}
-      {tab === 'profile' && (
-        profileLoading ? <Skeleton className="h-64" /> : (
+      {/* ===== TAB 1: PROFIL TOKO (Tampilan & Tema + Profil + PPN + Poin Pelanggan) ===== */}
+      {tab === 'profile' &&
+        (profileLoading ? (
+          <Skeleton className="h-64 rounded-2xl" />
+        ) : (
           <div className="space-y-5">
-          <Card>
-            <CardHeader
-              title="Tampilan &amp; Tema"
-              subtitle="Pilih warna tema dan mode terang atau gelap"
-              action={<ThemeToggle variant="segmented" />}
-            />
-            <ColorThemePicker variant="cards" />
-          </Card>
+            <Card>
+              <CardHeader
+                title="Tampilan &amp; Tema"
+                subtitle="Pilih warna tema dan mode terang, gelap, atau ikuti sistem"
+                action={<ThemeToggle variant="segmented" />}
+              />
+              <ColorThemePicker variant="cards" />
+            </Card>
 
-          <Card>
-            <CardHeader
-              title="Profil Toko"
-              subtitle="Ditampilkan pada struk dan faktur"
-            />
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-              {/* Logo Upload */}
-              <div className="space-y-3">
-                <p className="text-sm font-medium text-[var(--ink)]">Logo Toko</p>
-                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/50 p-6 text-center gap-3">
-                  {logoUrl ? (
-                    <img
-                      src={logoUrl}
-                      alt="Logo toko"
-                      className="h-28 w-28 rounded-xl object-contain bg-white p-2 border border-[var(--border)]"
+            <Card>
+              <CardHeader title="Profil Toko &amp; Pajak (PPN)" subtitle="Ditampilkan pada struk dan faktur" />
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+                {/* Logo Upload */}
+                <div className="space-y-3">
+                  <p className="text-sm font-medium text-[var(--ink)]">Logo Toko</p>
+                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-muted)]/50 p-6 text-center gap-3">
+                    {logoUrl ? (
+                      <img
+                        src={logoUrl}
+                        alt="Logo toko"
+                        className="h-28 w-28 rounded-xl object-contain bg-white p-2 border border-[var(--border)]"
+                      />
+                    ) : (
+                      <div className="flex h-24 w-24 items-center justify-center rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)]">
+                        <Store className="h-10 w-10" aria-hidden="true" />
+                      </div>
+                    )}
+                    <input
+                      ref={logoInputRef}
+                      type="file"
+                      accept="image/*"
+                      className="sr-only"
+                      onChange={(e) => void handleUploadLogo(e.target.files?.[0])}
                     />
-                  ) : (
-                    <div className="flex h-24 w-24 items-center justify-center rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)]">
-                      <Store className="h-10 w-10" aria-hidden="true" />
-                    </div>
-                  )}
-                  <input
-                    ref={logoInputRef}
-                    type="file"
-                    accept="image/*"
-                    className="sr-only"
-                    onChange={(e) => void handleUploadLogo(e.target.files?.[0])}
-                  />
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    loading={uploadingLogo}
-                    disabled={isCashier}
-                    leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
-                    onClick={() => logoInputRef.current?.click()}
-                  >
-                    Unggah Logo Baru
-                  </Button>
-                  {logoUploadStats && (
-                    <Badge tone="success">
-                      Hemat {logoUploadStats.saved_percent.toFixed(0)}%: {formatBytes(logoUploadStats.original_bytes)} → {formatBytes(logoUploadStats.compressed_bytes)}
-                    </Badge>
-                  )}
-                  <p className="text-[11px] text-[var(--ink-subtle)]">
-                    Ukuran logo otomatis diperkecil.
-                  </p>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      loading={uploadingLogo}
+                      disabled={isCashier}
+                      leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
+                      onClick={() => logoInputRef.current?.click()}
+                    >
+                      Unggah Logo
+                    </Button>
+                    <p className="text-[11px] text-[var(--ink-subtle)]">
+                      Format JPG, PNG, atau WebP (maks. 10 MB).
+                    </p>
+                  </div>
                 </div>
-              </div>
 
-              {/* Form Fields */}
-              <div className="lg:col-span-2 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Input
-                  label="Nama Toko"
-                  required
-                  disabled={isCashier}
-                  value={form.name ?? ''}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                />
-                <Input
-                  label="Tagline / Slogan"
-                  disabled={isCashier}
-                  value={form.tagline ?? ''}
-                  onChange={(e) => setForm({ ...form, tagline: e.target.value })}
-                  placeholder="Contoh: Lengkap, Murah & Terpercaya"
-                />
-                <Input
-                  label="No. Telepon / WhatsApp"
-                  disabled={isCashier}
-                  value={form.phone ?? ''}
-                  onChange={(e) => setForm({ ...form, phone: e.target.value })}
-                />
-                <Input
-                  label="NPWP (Opsional)"
-                  disabled={isCashier}
-                  value={form.npwp ?? ''}
-                  onChange={(e) => setForm({ ...form, npwp: e.target.value })}
-                />
-                <div className="sm:col-span-2">
-                  <Textarea
-                    label="Alamat Toko"
-                    disabled={isCashier}
-                    rows={2}
-                    value={form.address ?? ''}
-                    onChange={(e) => setForm({ ...form, address: e.target.value })}
-                  />
-                </div>
-                <Select
-                  label="Metode Hitung HPP"
-                  disabled={isCashier}
-                  value={form.hpp_method ?? 'AVERAGE'}
-                  onChange={(e) => setForm({ ...form, hpp_method: e.target.value as HppMethod })}
-                  options={[
-                    { value: 'AVERAGE', label: 'Rata-rata Bergerak (Disarankan)' },
-                    { value: 'LAST', label: 'Harga Beli Terakhir' },
-                  ]}
-                />
-                <div className="grid grid-cols-2 gap-2.5">
+                {/* Form Fields */}
+                <div className="lg:col-span-2 grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <Input
-                    label="Awalan Nomor Nota"
+                    label="Nama Toko"
+                    required
                     disabled={isCashier}
-                    value={form.invoice_prefix ?? 'INV'}
-                    onChange={(e) => setForm({ ...form, invoice_prefix: e.target.value })}
+                    value={form.name ?? ''}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
                   />
                   <Input
-                    label="Awalan Nomor Beli"
+                    label="Tagline / Slogan"
                     disabled={isCashier}
-                    value={form.purchase_prefix ?? 'PO'}
-                    onChange={(e) => setForm({ ...form, purchase_prefix: e.target.value })}
+                    value={form.tagline ?? ''}
+                    onChange={(e) => setForm({ ...form, tagline: e.target.value })}
+                    placeholder="Contoh: Lengkap, Murah & Terpercaya"
                   />
+                  <Input
+                    label="No. Telepon / WhatsApp"
+                    disabled={isCashier}
+                    value={form.phone ?? ''}
+                    onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                  />
+                  <Input
+                    label="NPWP (Opsional)"
+                    disabled={isCashier}
+                    value={form.npwp ?? ''}
+                    onChange={(e) => setForm({ ...form, npwp: e.target.value })}
+                  />
+                  <div className="sm:col-span-2">
+                    <Textarea
+                      label="Alamat Toko"
+                      disabled={isCashier}
+                      rows={2}
+                      value={form.address ?? ''}
+                      onChange={(e) => setForm({ ...form, address: e.target.value })}
+                    />
+                  </div>
+                  <Select
+                    label="Metode Hitung Harga Modal"
+                    disabled={isCashier}
+                    value={form.hpp_method ?? 'AVERAGE'}
+                    onChange={(e) => setForm({ ...form, hpp_method: e.target.value as HppMethod })}
+                    options={[
+                      { value: 'AVERAGE', label: 'Rata-rata Bergerak (Disarankan)' },
+                      { value: 'LAST', label: 'Harga Beli Terakhir' },
+                    ]}
+                  />
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <Input
+                      label="Awalan No. Nota"
+                      disabled={isCashier}
+                      value={form.invoice_prefix ?? 'INV'}
+                      onChange={(e) => setForm({ ...form, invoice_prefix: e.target.value })}
+                    />
+                    <Input
+                      label="Awalan Kulakan"
+                      disabled={isCashier}
+                      value={form.purchase_prefix ?? 'PO'}
+                      onChange={(e) => setForm({ ...form, purchase_prefix: e.target.value })}
+                    />
+                  </div>
+
+                  {/* PPN / Pajak cleanly placed in Profil Toko */}
+                  <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 items-end rounded-xl bg-[var(--surface-muted)]/55 p-3.5">
+                    <label className="flex min-h-10 items-center gap-2.5 text-sm font-semibold text-[var(--ink)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={isCashier}
+                        checked={Boolean(form.tax_enabled)}
+                        onChange={(e) => setForm({ ...form, tax_enabled: e.target.checked })}
+                        className="h-4 w-4"
+                      />
+                      Aktifkan PPN / Pajak di Kasir
+                    </label>
+                    <Input
+                      label="Tarif PPN (%)"
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      max="100"
+                      disabled={isCashier || !form.tax_enabled}
+                      value={form.tax_percent ?? 11}
+                      onChange={(e) => setForm({ ...form, tax_percent: Number(e.target.value) })}
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
-            {!isCashier && (
-              <div className="mt-6 flex justify-end border-t border-[var(--border)] pt-4">
-                <Button
-                  variant="primary"
-                  size="lg"
-                  loading={savingStore}
-                  leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
-                  onClick={() => void handleSaveStore('Profil toko')}
-                >
-                  Simpan Profil Toko
-                </Button>
-              </div>
-            )}
-          </Card>
-
-          <Card>
-            <CardHeader
-              title="Program Poin Member (Loyalty)"
-              subtitle="Berikan poin belanja otomatis bagi pelanggan terdaftar untuk ditukar potongan harga di kasir"
-              action={
-                <Badge tone={loyalty.enabled ? 'success' : 'neutral'} dot>
-                  {loyalty.enabled ? 'Aktif' : 'Nonaktif'}
-                </Badge>
-              }
-            />
-            <div className="space-y-4">
-              <label className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  disabled={isCashier}
-                  checked={loyalty.enabled}
-                  onChange={(e) => setLoyalty((prev) => ({ ...prev, enabled: e.target.checked }))}
-                  className="h-4 w-4"
-                />
-                <div>
-                  <p className="text-sm font-semibold text-[var(--ink)] flex items-center gap-1.5">
-                    <Gift className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
-                    Aktifkan Program Poin Member
-                  </p>
-                  <p className="text-xs text-[var(--ink-muted)]">
-                    Pelanggan yang dipilih saat checkout akan mendapat poin otomatis dan bisa menukarnya jadi diskon nota.
-                  </p>
-                </div>
-              </label>
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <RupiahInput
-                  label="Belanja per 1 Poin"
-                  leftAddon="Rp"
-                  disabled={isCashier || !loyalty.enabled}
-                  value={loyalty.earn_per_rp}
-                  onValueChange={(val) =>
-                    setLoyalty((prev) => ({ ...prev, earn_per_rp: val }))
-                  }
-                  hint="Misal 10.000 = belanja Rp 50.000 dapat 5 poin"
-                />
-                <RupiahInput
-                  label="Nilai Tukar 1 Poin"
-                  leftAddon="Rp"
-                  disabled={isCashier || !loyalty.enabled}
-                  value={loyalty.point_value_rp}
-                  onValueChange={(val) =>
-                    setLoyalty((prev) => ({ ...prev, point_value_rp: val }))
-                  }
-                  hint="Misal 100 = 10 poin memotong tagihan Rp 1.000"
-                />
-              </div>
-
-              {loyalty.enabled && loyalty.earn_per_rp > 0 && loyalty.point_value_rp > 0 && (
-                <div className="rounded-xl border border-[var(--brand)]/25 bg-[var(--brand-soft)] px-4 py-2.5 text-xs text-[var(--ink)] flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-[var(--brand)] shrink-0" aria-hidden="true" />
-                  <span>
-                    Simulasi: Belanja <strong>{formatRupiah(100000)}</strong> → dapat{' '}
-                    <strong>{Math.floor(100000 / loyalty.earn_per_rp)} poin</strong> senilai{' '}
-                    <strong>{formatRupiah(Math.floor(100000 / loyalty.earn_per_rp) * loyalty.point_value_rp)}</strong>{' '}
-                    ({((loyalty.point_value_rp / loyalty.earn_per_rp) * 100).toFixed(2)}% cashback poin).
-                  </span>
-                </div>
-              )}
-
               {!isCashier && (
-                <div className="flex justify-end pt-1">
+                <div className="mt-6 flex justify-end border-t border-[var(--border)] pt-4">
                   <Button
                     variant="primary"
-                    loading={savingLoyalty}
+                    size="lg"
+                    loading={savingStore}
                     leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
-                    onClick={() => void handleSaveLoyalty()}
+                    onClick={() => void handleSaveStore('Profil toko')}
                   >
-                    Simpan Poin Member
+                    Simpan Profil Toko
                   </Button>
                 </div>
               )}
-            </div>
-          </Card>
-          </div>
-        )
-      )}
+            </Card>
 
-      {/* TAB 2: REKENING & QRIS */}
-      {tab === 'payment' && !isCashier && (
-        profileLoading ? <Skeleton className="h-64" /> : (
+            <Card>
+              <CardHeader
+                title="Poin Pelanggan"
+                subtitle="Berikan poin belanja otomatis bagi pelanggan terdaftar untuk ditukar potongan di kasir"
+                action={
+                  <Badge tone={loyalty.enabled ? 'success' : 'neutral'} dot>
+                    {loyalty.enabled ? 'Aktif' : 'Nonaktif'}
+                  </Badge>
+                }
+              />
+              <div className="space-y-4">
+                <label className="flex items-center gap-3 rounded-xl bg-[var(--surface-muted)]/60 p-3.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={isCashier}
+                    checked={loyalty.enabled}
+                    onChange={(e) =>
+                      setLoyalty((prev) => ({ ...prev, enabled: e.target.checked }))
+                    }
+                    className="h-4 w-4"
+                  />
+                  <div>
+                    <p className="text-sm font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                      <Gift className="h-4 w-4 text-[var(--brand)]" aria-hidden="true" />
+                      Aktifkan Poin Pelanggan
+                    </p>
+                    <p className="text-xs text-[var(--ink-muted)]">
+                      Pelanggan yang dipilih saat pembayaran akan otomatis mengumpulkan poin.
+                    </p>
+                  </div>
+                </label>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <RupiahInput
+                    label="Belanja per 1 Poin"
+                    leftAddon="Rp"
+                    disabled={isCashier || !loyalty.enabled}
+                    value={loyalty.earn_per_rp}
+                    onValueChange={(val) =>
+                      setLoyalty((prev) => ({ ...prev, earn_per_rp: val }))
+                    }
+                    hint="Misal 10.000 = belanja Rp 50.000 dapat 5 poin"
+                  />
+                  <RupiahInput
+                    label="Nilai Tukar 1 Poin"
+                    leftAddon="Rp"
+                    disabled={isCashier || !loyalty.enabled}
+                    value={loyalty.point_value_rp}
+                    onValueChange={(val) =>
+                      setLoyalty((prev) => ({ ...prev, point_value_rp: val }))
+                    }
+                    hint="Misal 100 = 10 poin memotong tagihan Rp 1.000"
+                  />
+                </div>
+
+                {loyalty.enabled && loyalty.earn_per_rp > 0 && loyalty.point_value_rp > 0 && (
+                  <div className="rounded-xl bg-[var(--brand-soft)] px-4 py-2.5 text-xs text-[var(--ink)] flex items-center gap-2">
+                    <Gift className="h-4 w-4 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                    <span>
+                      Simulasi: Belanja <strong>{formatRupiah(100000)}</strong> mendapat{' '}
+                      <strong>{Math.floor(100000 / loyalty.earn_per_rp)} poin</strong> senilai{' '}
+                      <strong>
+                        {formatRupiah(
+                          Math.floor(100000 / loyalty.earn_per_rp) * loyalty.point_value_rp,
+                        )}
+                      </strong>
+                      .
+                    </span>
+                  </div>
+                )}
+
+                {!isCashier && (
+                  <div className="flex justify-end pt-1">
+                    <Button
+                      variant="primary"
+                      loading={savingLoyalty}
+                      leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
+                      onClick={() => void handleSaveLoyalty()}
+                    >
+                      Simpan Poin Pelanggan
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </Card>
+          </div>
+        ))}
+
+      {/* ===== TAB 2: REKENING & QRIS ===== */}
+      {tab === 'payment' &&
+        !isCashier &&
+        (profileLoading ? (
+          <Skeleton className="h-64 rounded-2xl" />
+        ) : (
           <div className="space-y-5">
-            {/* Card 1: Gambar QRIS Toko */}
             <Card>
               <CardHeader
                 title="Gambar QRIS Toko"
-                subtitle="Unggah gambar QRIS resmi toko Anda agar langsung tampil saat kasir memilih metode QRIS maupun di Layar Pembeli"
+                subtitle="Langsung tampil saat kasir memilih QRIS dan di Layar Pembeli"
                 action={
                   <Badge tone={qrisImageUrl ? 'success' : 'neutral'} dot>
-                    {qrisImageUrl ? 'Gambar Terpasang' : 'Belum Unggah Gambar'}
+                    {qrisImageUrl ? 'Gambar Terpasang' : 'Belum Diunggah'}
                   </Badge>
                 }
               />
@@ -1250,9 +1558,12 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                       <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)]">
                         <QrCode className="h-10 w-10" aria-hidden="true" />
                       </div>
-                      <p className="text-sm font-semibold text-[var(--ink)]">Belum ada gambar QRIS toko</p>
+                      <p className="text-sm font-semibold text-[var(--ink)]">
+                        Belum ada gambar QRIS toko
+                      </p>
                       <p className="text-xs text-[var(--ink-muted)] max-w-xs">
-                        Unggah foto atau tangkapan layar QRIS resmi dari bank / e-wallet toko agar pelanggan bisa langsung scan.
+                        Unggah gambar QRIS resmi toko agar pelanggan bisa langsung memindai saat
+                        bayar.
                       </p>
                     </div>
                   )}
@@ -1292,30 +1603,25 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                           leftIcon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
                           onClick={() => setConfirmDeleteQris(true)}
                         >
-                          Hapus Gambar
+                          Hapus
                         </Button>
                       </>
                     )}
                   </div>
 
-                  {qrisUploadStats && (
-                    <Badge tone="success">
-                      Hemat {qrisUploadStats.saved_percent.toFixed(0)}%: {formatBytes(qrisUploadStats.original_bytes)} → {formatBytes(qrisUploadStats.compressed_bytes)}
-                    </Badge>
-                  )}
                   <p className="text-[11px] text-[var(--ink-subtle)]">
-                    Mendukung JPG, PNG, WebP (maks 10 MB). Kualitas tetap tajam untuk scan kamera.
+                    Format JPG, PNG, atau WebP (maks. 10 MB).
                   </p>
                 </div>
 
                 <div className="lg:col-span-7 space-y-4">
-                  <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-4 space-y-3">
+                  <div className="rounded-xl bg-[var(--surface-muted)]/55 p-4 space-y-3">
                     <Input
-                      label="Kode / Teks QRIS (Cadangan jika belum unggah gambar)"
+                      label="Kode / Teks QRIS Cadangan (Opsional)"
                       placeholder="Contoh: 00020101021126... atau tautan pembayaran toko"
                       value={form.qris_text ?? ''}
                       onChange={(e) => setForm({ ...form, qris_text: e.target.value })}
-                      hint="Opsional. Jika belum mengunggah gambar QRIS di samping, teks ini otomatis diubah menjadi QR code saat pembayaran di Kasir Desktop, Kasir HP, dan Layar Pembeli."
+                      hint="Dipakai jika gambar QRIS belum diunggah."
                     />
                     <div className="flex justify-end">
                       <Button
@@ -1329,20 +1635,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                       </Button>
                     </div>
                   </div>
-
-                  <div className="rounded-xl border border-[var(--info)]/30 bg-[var(--info-soft)]/50 p-3.5 text-xs text-[var(--ink-muted)] space-y-1">
-                    <p className="font-bold text-[var(--ink)]">Tips agar QRIS mudah discan pelanggan:</p>
-                    <p>Gunakan gambar QRIS resmi yang bersih, tidak buram, dan memiliki tepi putih. Saat kasir memilih metode QRIS, gambar ini langsung muncul di modal bayar dan Layar Pembeli.</p>
-                  </div>
                 </div>
               </div>
             </Card>
 
-            {/* Card 2: Rekening Bank & E-Wallet Toko */}
             <Card>
               <CardHeader
                 title="Rekening Bank &amp; E-Wallet Toko"
-                subtitle="Rekening milik toko untuk menerima transfer pelanggan. Kasir cukup memilih rekening tujuan tanpa mengetik ulang nomor rekening."
+                subtitle="Kasir cukup memilih rekening tujuan saat transaksi Transfer"
                 action={
                   <Button
                     variant="primary"
@@ -1361,7 +1661,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 <EmptyState
                   icon={<Landmark className="h-8 w-8" aria-hidden="true" />}
                   title="Belum ada rekening toko"
-                  description="Tambahkan rekening bank atau e-wallet milik toko (BCA, BRI, Mandiri, Dana, dll.) agar langsung bisa dipilih saat transaksi Transfer dan tampil di Layar Pembeli."
+                  description="Tambahkan rekening bank atau e-wallet milik toko (BCA, BRI, Mandiri, Dana, dll.)."
                   action={
                     <Button
                       variant="primary"
@@ -1380,59 +1680,60 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                     return (
                       <div
                         key={acc.id}
-                        className={`rounded-2xl border p-4 transition-colors ${
+                        className={`rounded-xl p-4 transition-colors ${
                           acc.is_active
                             ? acc.is_default
-                              ? 'border-[var(--brand)] bg-[var(--brand-soft)]/35'
-                              : 'border-[var(--border)] bg-[var(--surface)]'
-                            : 'border-[var(--border)] bg-[var(--surface-muted)]/60 opacity-75'
+                              ? 'bg-[var(--brand-soft)]/50'
+                              : 'bg-[var(--surface-muted)]/55'
+                            : 'bg-[var(--surface-muted)]/35 opacity-70'
                         }`}
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-base font-extrabold text-[var(--ink)]">
-                                {acc.bank_name}
-                              </span>
-                              {acc.is_default && (
-                                <Badge tone="brand" dot>
-                                  Rekening Utama
-                                </Badge>
-                              )}
-                              <Badge tone={acc.is_active ? 'success' : 'neutral'}>
-                                {acc.is_active ? 'Aktif' : 'Nonaktif'}
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-base font-extrabold text-[var(--ink)]">
+                              {acc.bank_name}
+                            </span>
+                            {acc.is_default && (
+                              <Badge tone="brand" dot>
+                                Utama
                               </Badge>
-                            </div>
-                            <div className="mt-2 flex items-center gap-2">
-                              <span className="font-mono text-base font-extrabold tracking-wider text-[var(--ink)] select-all">
-                                {acc.account_number}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyAccountNumber(acc)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
-                                title="Salin nomor rekening"
-                              >
-                                {copiedBankId === acc.id ? (
-                                  <>
-                                    <Check className="h-3 w-3 text-[var(--success)]" aria-hidden="true" />
-                                    Tersalin
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3 w-3" aria-hidden="true" />
-                                    Salin
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                            <p className="mt-1 text-xs font-medium text-[var(--ink-muted)]">
-                              a.n. <strong className="text-[var(--ink)]">{acc.account_holder}</strong>
-                            </p>
-                            {acc.notes && (
-                              <p className="mt-1 text-xs text-[var(--ink-subtle)]">{acc.notes}</p>
                             )}
+                            <Badge tone={acc.is_active ? 'success' : 'neutral'}>
+                              {acc.is_active ? 'Aktif' : 'Nonaktif'}
+                            </Badge>
                           </div>
+                          <div className="mt-2 flex items-center gap-2">
+                            <span className="font-mono text-base font-extrabold tracking-wider text-[var(--ink)] select-all">
+                              {acc.account_number}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyAccountNumber(acc)}
+                              className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-[var(--surface)] px-2.5 text-[11px] font-semibold text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                              title="Salin nomor rekening"
+                            >
+                              {copiedBankId === acc.id ? (
+                                <>
+                                  <Check
+                                    className="h-3 w-3 text-[var(--success)]"
+                                    aria-hidden="true"
+                                  />
+                                  Tersalin
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" aria-hidden="true" />
+                                  Salin
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <p className="mt-1 text-xs font-medium text-[var(--ink-muted)]">
+                            a.n. <strong className="text-[var(--ink)]">{acc.account_holder}</strong>
+                          </p>
+                          {acc.notes && (
+                            <p className="mt-1 text-xs text-[var(--ink-subtle)]">{acc.notes}</p>
+                          )}
                         </div>
 
                         <div className="mt-3 pt-3 border-t border-[var(--border)] flex flex-wrap items-center gap-1.5">
@@ -1483,15 +1784,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               )}
             </Card>
           </div>
-        )
-      )}
+        ))}
 
-      {/* TAB 3: STRUK & PRINTER */}
+      {/* ===== TAB 3: STRUK & PRINTER (purely receipt layout & Windows printer auto-list) ===== */}
       {tab === 'printer' && (
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-5">
           <Card className="xl:col-span-3 space-y-5">
             <CardHeader
-              title="Pengaturan Struk & Printer Thermal"
+              title="Layout Struk &amp; Printer"
               subtitle="Perubahan langsung terlihat pada pratinjau struk di samping"
             />
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1505,7 +1805,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 ]}
               />
               <Select
-                label="Mode Printer"
+                label="Mode Cetak"
                 value={form.printer_mode ?? 'browser'}
                 onChange={(e) => setForm({ ...form, printer_mode: e.target.value })}
                 options={[
@@ -1518,10 +1818,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   <>
                     <div className="flex items-end gap-1.5">
                       <Select
-                        label="Nama Printer"
+                        label="Printer Windows"
                         value={
                           manualPrinterMode ||
-                          (Boolean(form.printer_name) && !availablePrinters.includes(form.printer_name ?? ''))
+                          (Boolean(form.printer_name) &&
+                            !availablePrinters.includes(form.printer_name ?? ''))
                             ? '__manual__'
                             : (form.printer_name ?? '')
                         }
@@ -1542,7 +1843,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                             {p}
                           </option>
                         ))}
-                        <option value="__manual__">Ketik manual...</option>
+                        <option value="__manual__">Ketik nama printer manual...</option>
                       </Select>
                       <Button
                         variant="outline"
@@ -1613,27 +1914,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-4">
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(form.tax_enabled)}
-                  onChange={(e) => setForm({ ...form, tax_enabled: e.target.checked })}
-                  className="h-4 w-4"
-                />
-                Aktifkan Pajak / PPN di Kasir
-              </label>
-              <Input
-                label="Persentase PPN (%)"
-                type="number"
-                step="0.5"
-                min="0"
-                max="100"
-                disabled={!form.tax_enabled}
-                value={form.tax_percent ?? 11}
-                onChange={(e) => setForm({ ...form, tax_percent: Number(e.target.value) })}
-              />
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-xl bg-[var(--surface-muted)]/55 p-4">
+              <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
                   checked={Boolean(form.receipt_show_logo)}
@@ -1642,7 +1924,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 />
                 Tampilkan Logo Toko
               </label>
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+              <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
                   checked={Boolean(form.receipt_show_cashier)}
@@ -1651,7 +1933,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 />
                 Tampilkan Nama Kasir
               </label>
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+              <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
                   checked={Boolean(form.receipt_show_barcode)}
@@ -1660,7 +1942,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 />
                 Tampilkan Barcode Nota
               </label>
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+              <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
                   checked={Boolean(form.receipt_show_qr)}
@@ -1669,7 +1951,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 />
                 Tampilkan QR Footer
               </label>
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer sm:col-span-2">
+              <label className="flex min-h-10 items-center gap-2.5 text-sm cursor-pointer sm:col-span-2">
                 <input
                   type="checkbox"
                   checked={Boolean(form.open_cash_drawer)}
@@ -1688,7 +1970,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
                   onClick={handleTestPrint}
                 >
-                  Tes Cetak Struk (Browser)
+                  Tes Cetak Browser
                 </Button>
                 <Button
                   variant="outline"
@@ -1697,7 +1979,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   leftIcon={<Printer className="h-4 w-4" aria-hidden="true" />}
                   onClick={() => void handleEscposTestPage()}
                 >
-                  Cetak Halaman Tes Thermal
+                  Tes Thermal USB
                 </Button>
                 <Button
                   variant="outline"
@@ -1706,7 +1988,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                   leftIcon={<KeyRound className="h-4 w-4" aria-hidden="true" />}
                   onClick={() => void handleDrawerKick()}
                 >
-                  Tes Buka Laci Kas
+                  Tes Laci Kas
                 </Button>
               </div>
               {!isCashier && (
@@ -1725,7 +2007,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           {/* Live Thermal Preview */}
           <Card className="xl:col-span-2 flex flex-col items-center bg-[var(--surface-muted)]/60">
             <div className="w-full flex items-center justify-between mb-3">
-              <p className="text-sm font-bold text-[var(--ink)]">Pratinjau Langsung</p>
+              <p className="text-sm font-bold text-[var(--ink)]">Pratinjau Struk</p>
               <Badge tone="brand">{paperWidth}</Badge>
             </div>
             <div
@@ -1735,7 +2017,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             >
               <div className="text-center space-y-0.5">
                 {form.receipt_show_logo && logoUrl && (
-                  <img src={logoUrl} alt="Pratinjau logo" className="mx-auto mb-1 h-11 w-11 object-contain grayscale" />
+                  <img
+                    src={logoUrl}
+                    alt="Pratinjau logo"
+                    className="mx-auto mb-1 h-11 w-11 object-contain grayscale"
+                  />
                 )}
                 <p className="font-bold text-sm">{form.name || 'Nama Toko Anda'}</p>
                 {form.tagline && <p className="text-[10px] text-slate-500">{form.tagline}</p>}
@@ -1747,8 +2033,8 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </div>
               <div className="my-2 border-t border-dashed border-slate-400" />
               <div className="flex justify-between text-[10px]">
-                <span>INV-20261231-001</span>
-                <span>31/12/2026 15:00</span>
+                <span>No. Nota: INV-001</span>
+                <span>15:00</span>
               </div>
               {form.receipt_show_cashier && (
                 <div className="flex justify-between text-[10px]">
@@ -1808,12 +2094,20 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               {form.receipt_show_qr && (
                 <div className="my-2 flex flex-col items-center">
                   <div className="h-14 w-14 border-2 border-slate-900 grid grid-cols-3 gap-0.5 p-1">
-                    <span className="bg-slate-900" /><span /><span className="bg-slate-900" />
-                    <span /><span className="bg-slate-900" /><span />
-                    <span className="bg-slate-900" /><span className="bg-slate-900" /><span />
+                    <span className="bg-slate-900" />
+                    <span />
+                    <span className="bg-slate-900" />
+                    <span />
+                    <span className="bg-slate-900" />
+                    <span />
+                    <span className="bg-slate-900" />
+                    <span className="bg-slate-900" />
+                    <span />
                   </div>
                   {form.receipt_qr_text && (
-                    <span className="mt-1 text-[9px] text-slate-600 text-center">{form.receipt_qr_text}</span>
+                    <span className="mt-1 text-[9px] text-slate-600 text-center">
+                      {form.receipt_qr_text}
+                    </span>
                   )}
                 </div>
               )}
@@ -1825,13 +2119,13 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         </div>
       )}
 
-      {/* TAB 3: PENGGUNA & HAK AKSES */}
+      {/* ===== TAB 4: PENGGUNA & HAK AKSES ===== */}
       {tab === 'users' && (
         <div className="space-y-5">
           <Card>
             <CardHeader
-              title="Manajemen Pengguna & PIN Kasir"
-              subtitle="Buat akun untuk Pemilik, Manajer, dan Kasir dengan password & PIN 6 digit"
+              title="Daftar Pengguna &amp; PIN Kasir"
+              subtitle="Kelola akun Pemilik, Manajer, dan Kasir dengan password dan PIN 4-6 digit"
               action={
                 <Button
                   variant="primary"
@@ -1846,14 +2140,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             {usersLoading ? (
               <Skeleton className="h-40" />
             ) : (
-              <TableContainer caption="Daftar pengguna SakuToko">
+              <TableContainer caption="Daftar pengguna SakuToko" className="border-0 rounded-none">
                 <thead>
                   <tr>
                     <th>Nama Lengkap</th>
                     <th>Username</th>
                     <th>Peran</th>
                     <th>Telepon</th>
-                    <th>PIN 6 Digit</th>
+                    <th>PIN</th>
                     <th>Status</th>
                     <th className="text-right">Aksi</th>
                   </tr>
@@ -1864,7 +2158,15 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                       <th className="font-semibold text-[var(--ink)]">{u.full_name}</th>
                       <td className="font-mono text-xs">{u.username}</td>
                       <td>
-                        <Badge tone={u.role === 'OWNER' ? 'brand' : u.role === 'MANAGER' ? 'info' : 'neutral'}>
+                        <Badge
+                          tone={
+                            u.role === 'OWNER'
+                              ? 'brand'
+                              : u.role === 'MANAGER'
+                                ? 'info'
+                                : 'neutral'
+                          }
+                        >
                           {roleLabel(u.role)}
                         </Badge>
                       </td>
@@ -1897,10 +2199,11 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           </Card>
 
           <Card>
-            <CardHeader
-              title="Hak Akses per Peran"
-            />
-            <TableContainer caption="Matriks hak akses berdasarkan peran">
+            <CardHeader title="Hak Akses per Peran" />
+            <TableContainer
+              caption="Matriks hak akses berdasarkan peran"
+              className="border-0 rounded-none"
+            >
               <thead>
                 <tr>
                   <th>Fitur / Aksi</th>
@@ -1913,9 +2216,23 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 {RBAC_MATRIX.map((row) => (
                   <tr key={row.feature}>
                     <td className="font-medium text-[var(--ink)]">{row.feature}</td>
-                    <td className="text-center">{row.owner ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">-</Badge>}</td>
-                    <td className="text-center">{row.manager ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">-</Badge>}</td>
-                    <td className="text-center">{row.cashier ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">-</Badge>}</td>
+                    <td className="text-center">
+                      {row.owner ? <Badge tone="success">Ya</Badge> : <Badge tone="neutral">-</Badge>}
+                    </td>
+                    <td className="text-center">
+                      {row.manager ? (
+                        <Badge tone="success">Ya</Badge>
+                      ) : (
+                        <Badge tone="neutral">-</Badge>
+                      )}
+                    </td>
+                    <td className="text-center">
+                      {row.cashier ? (
+                        <Badge tone="success">Ya</Badge>
+                      ) : (
+                        <Badge tone="neutral">-</Badge>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1924,16 +2241,16 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         </div>
       )}
 
-      {/* TAB 4: AUDIT LOG */}
+      {/* ===== TAB 5: RIWAYAT AKTIVITAS (auditActionLabel + human-readable detail rows) ===== */}
       {tab === 'audit' && (
         <Card className="space-y-4">
           <CardHeader
             title="Riwayat Aktivitas Toko"
-            subtitle="Merekam otomatis pembatalan nota, retur, ubah stok, ubah harga, masuk akun, dan backup"
+            subtitle="Rekaman otomatis pembatalan nota, retur, ubah stok, ubah harga, masuk akun, dan backup"
           />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Input
-              placeholder="Cari ringkasan / user / referensi..."
+              placeholder="Cari ringkasan / pengguna / no. nota..."
               value={auditSearch}
               onChange={(e) => {
                 setAuditSearch(e.target.value);
@@ -1947,17 +2264,20 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 setAuditPage(1);
               }}
               options={[
-                { value: '', label: 'Semua Jenis Aksi' },
-                { value: 'LOGIN', label: 'Login' },
-                { value: 'SALE_VOID', label: 'Pembatalan Transaksi' },
-                { value: 'SALE_RETURN', label: 'Retur Penjualan' },
-                { value: 'STOCK_ADJUST', label: 'Penyesuaian Stok' },
-                { value: 'OPNAME_FINALIZE', label: 'Finalisasi Opname' },
-                { value: 'PRODUCT_UPDATE', label: 'Ubah Produk / Harga' },
+                { value: '', label: 'Semua Jenis Aktivitas' },
+                { value: 'LOGIN', label: 'Masuk Akun' },
+                { value: 'SALE_CREATE', label: 'Transaksi' },
+                { value: 'SALE_VOID', label: 'Batalkan Transaksi' },
+                { value: 'SALE_RETURN', label: 'Retur Barang' },
+                { value: 'STOCK_ADJUST', label: 'Sesuaikan Stok' },
+                { value: 'OPNAME_FINALIZE', label: 'Selesai Cek Stok Fisik' },
+                { value: 'PRODUCT_UPDATE', label: 'Ubah Barang' },
+                { value: 'CASH_ENTRY_CREATE', label: 'Catat Kas / Pengeluaran' },
                 { value: 'EXCEL_IMPORT', label: 'Import Excel' },
                 { value: 'BACKUP_CREATE', label: 'Buat Backup' },
-                { value: 'BACKUP_RESTORE', label: 'Pemulihan Backup' },
-                { value: 'USER_CREATE', label: 'Tambah Pengguna' },
+                { value: 'BACKUP_RESTORE', label: 'Pulihkan Backup' },
+                { value: 'CLEAR_DEMO_DATA', label: 'Bersihkan Data Contoh' },
+                { value: 'USER_CREATE', label: 'Tambah Staf' },
               ]}
             />
             <div className="flex items-end">
@@ -1966,7 +2286,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
                 onClick={() => void loadAudit()}
               >
-                Segarkan Log
+                Segarkan
               </Button>
             </div>
           </div>
@@ -1974,15 +2294,19 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
           {auditLoading ? (
             <Skeleton className="h-48" />
           ) : auditLogs.length === 0 ? (
-            <EmptyState icon={<History className="h-6 w-6" />} title="Belum ada log sesuai filter" />
+            <EmptyState icon={<History className="h-6 w-6" />} title="Belum ada aktivitas sesuai filter" />
           ) : (
             <>
-              <TableContainer caption="Tabel audit log SakuToko" maxHeightClass="max-h-[480px]">
+              <TableContainer
+                caption="Tabel riwayat aktivitas toko"
+                maxHeightClass="max-h-[480px]"
+                className="border-0 rounded-none"
+              >
                 <thead>
                   <tr>
                     <th>Waktu</th>
                     <th>Pengguna</th>
-                    <th>Aksi</th>
+                    <th>Aktivitas</th>
                     <th>Ringkasan</th>
                     <th className="text-right">Detail</th>
                   </tr>
@@ -1994,12 +2318,16 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                         {formatDateTimeIndo(log.created_at)}
                       </td>
                       <td>
-                        <p className="text-xs font-semibold text-[var(--ink)]">{log.username || '-'}</p>
-                        <p className="text-[11px] text-[var(--ink-subtle)]">{roleLabel(log.user_role)}</p>
+                        <p className="text-xs font-semibold text-[var(--ink)]">
+                          {log.username || '-'}
+                        </p>
+                        <p className="text-[11px] text-[var(--ink-subtle)]">
+                          {roleLabel(log.user_role)}
+                        </p>
                       </td>
                       <td>
-                        <Badge tone={log.action.includes('VOID') || log.action.includes('DELETE') ? 'danger' : log.action.includes('BACKUP') ? 'info' : 'brand'}>
-                          {log.action}
+                        <Badge tone={auditBadgeTone(log.action)}>
+                          {auditActionLabel(log.action)}
                         </Badge>
                       </td>
                       <td className="text-sm text-[var(--ink)]">{log.summary}</td>
@@ -2011,7 +2339,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                             leftIcon={<Eye className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => setSelectedAudit(log)}
                           >
-                            Detail
+                            Lihat
                           </Button>
                         )}
                       </td>
@@ -2030,266 +2358,133 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         </Card>
       )}
 
-      {/* TAB 5: BACKUP & RESTORE */}
+      {/* ===== TAB 6: BACKUP & PULIHKAN ===== */}
       {tab === 'backup' && (
         <div className="space-y-5">
-          {backupHealth && (
-            <div
-              className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
-                backupHealth.needs_backup
-                  ? 'border-[var(--warning)]/45 bg-[var(--warning-soft)]'
-                  : 'border-[var(--success)]/35 bg-[var(--success-soft)]'
-              }`}
-              role="status"
-            >
-              <div className="flex items-start gap-3">
-                {backupHealth.needs_backup ? (
-                  <AlertTriangle className="h-5 w-5 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
+          {/* Clean Status Card + Primary Actions */}
+          <Card className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                {backupHealth?.needs_backup ? (
+                  <AlertTriangle
+                    className="h-5 w-5 text-[var(--warning)] shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
                 ) : (
-                  <ShieldCheck className="h-5 w-5 text-[var(--success)] shrink-0 mt-0.5" aria-hidden="true" />
+                  <ShieldCheck
+                    className="h-5 w-5 text-[var(--success)] shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
                 )}
-                <div>
-                  <p className="text-sm font-bold text-[var(--ink)]">
-                    {backupHealth.needs_backup
-                      ? backupHealth.total_backups === 0
-                        ? 'Belum ada backup. Buat cadangan pertama sekarang.'
-                        : `Backup terakhir lebih dari 24 jam lalu (${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : '-'})`
-                      : `Backup aman, terakhir ${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : 'baru saja'}`}
+                <div className="min-w-0">
+                  <p className="text-sm font-extrabold text-[var(--ink)]">
+                    {!backupHealth || backupHealth.total_backups === 0
+                      ? 'Belum ada file backup'
+                      : backupHealth.needs_backup
+                        ? `Backup terakhir ${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : 'sudah lama'}`
+                        : `Backup aman (${backupHealth.age_hours !== null ? `${backupHealth.age_hours.toFixed(1)} jam lalu` : 'baru saja'})`}
                   </p>
-                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                    {backupHealth.latest_file_name
-                      ? `${backupHealth.latest_file_name} • Total ${formatNumber(backupHealth.total_backups)} file (${formatBytes(backupHealth.total_bytes)})`
-                      : 'Backup otomatis harian melindungi seluruh transaksi & stok toko Anda.'}
+                  <p className="text-xs text-[var(--ink-muted)] mt-0.5 truncate">
+                    {backupHealth?.latest_file_name
+                      ? `${backupHealth.latest_file_name} · ${formatNumber(backupHealth.total_backups, 0)} file (${formatBytes(backupHealth.total_bytes)})`
+                      : 'Cadangkan seluruh barang, transaksi, dan foto toko ke file .zip.'}
                   </p>
                 </div>
               </div>
-            </div>
-          )}
 
-          {storageStats && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <StatCard
-                label="Database"
-                value={formatBytes(storageStats.db_bytes)}
-                sublabel={`Sementara: ${formatBytes(storageStats.wal_bytes)}`}
-                icon={<Database className="h-5 w-5" />}
-                tone="brand"
-              />
-              <StatCard
-                label="Foto & Logo"
-                value={formatBytes(storageStats.media_bytes)}
-                sublabel={`${formatNumber(storageStats.media_files)} file`}
-                icon={<HardDrive className="h-5 w-5" />}
-                tone="info"
-              />
-              <StatCard
-                label="File Backup"
-                value={formatNumber(storageStats.backup_files)}
-                sublabel={formatBytes(storageStats.backup_bytes)}
-                icon={<ShieldCheck className="h-5 w-5" />}
-                tone="success"
-              />
-              <StatCard
-                label="Penyimpanan"
-                value={storageStats.portable_mode ? 'Portable' : 'Lokal'}
-                sublabel={storageStats.data_dir}
-                icon={<HardDrive className="h-5 w-5" />}
-                tone="warning"
-              />
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            {/* Manual 1-Click Backup */}
-            <Card className="space-y-4">
-              <CardHeader
-                title="Backup Data (.zip)"
-                subtitle="Salin database dan foto ke file cadangan"
-              />
-              <Input
-                label="Catatan Backup (Opsional)"
-                placeholder="Contoh: Sebelum tutup buku akhir bulan"
-                value={backupNote}
-                onChange={(e) => setBackupNote(e.target.value)}
-              />
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={uploadBackupInputRef}
+                  type="file"
+                  accept=".zip,application/zip"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      setRestoreTarget(null);
+                      setUploadRestoreFile(f);
+                    }
+                    if (uploadBackupInputRef.current) uploadBackupInputRef.current.value = '';
+                  }}
+                />
+                <Button
+                  variant="outline"
+                  leftIcon={<Upload className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => uploadBackupInputRef.current?.click()}
+                >
+                  Pulihkan dari File (.zip)
+                </Button>
                 <Button
                   variant="primary"
-                  size="lg"
                   loading={creatingBackup}
-                  leftIcon={<Database className="h-5 w-5" aria-hidden="true" />}
+                  leftIcon={<Database className="h-4 w-4" aria-hidden="true" />}
                   onClick={() => void handleCreateBackup()}
                 >
                   Backup Sekarang
                 </Button>
-                <Button
-                  variant="outline"
-                  loading={cleaningMedia}
-                  leftIcon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
-                  onClick={() => void handleCleanupMedia()}
-                >
-                  Hapus Foto Tidak Terpakai
-                </Button>
               </div>
-            </Card>
+            </div>
 
-            {/* Auto-Backup Settings */}
-            <Card className="space-y-4">
-              <CardHeader
-                title="Auto-Backup Harian"
-                subtitle="Cadangkan otomatis setiap hari dan hapus backup terlama agar disk tetap lega"
-              />
-              <label className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/60 p-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(form.auto_backup_enabled)}
-                  onChange={(e) => setForm({ ...form, auto_backup_enabled: e.target.checked })}
-                  className="h-4 w-4"
-                />
-                <div>
-                  <p className="text-sm font-semibold text-[var(--ink)]">Aktifkan Backup Otomatis Harian</p>
-                  <p className="text-xs text-[var(--ink-muted)]">
-                    Terakhir jalan: {form.last_auto_backup_at ? formatDateTimeIndo(form.last_auto_backup_at) : 'Belum pernah'}
-                  </p>
-                </div>
-              </label>
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 border-t border-[var(--border)] pt-4">
               <Input
-                label="Jumlah File Backup Disimpan"
-                type="number"
-                min={3}
-                max={90}
-                value={form.auto_backup_keep ?? 14}
-                onChange={(e) => setForm({ ...form, auto_backup_keep: Number(e.target.value) })}
+                label="Catatan Backup Manual (Opsional)"
+                placeholder="Contoh: Sebelum tutup buku akhir bulan"
+                value={backupNote}
+                onChange={(e) => setBackupNote(e.target.value)}
               />
-              <Button
-                variant="secondary"
-                loading={savingStore}
-                leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
-                onClick={() => void handleSaveStore('Pengaturan auto-backup')}
-              >
-                Simpan Jadwal Auto-Backup
-              </Button>
-            </Card>
-          </div>
-
-          <Card className="space-y-4">
-            <CardHeader
-              title="Rapikan Penyimpanan Data"
-              subtitle="Cek kesehatan data dan rapikan ukuran penyimpanan"
-              action={
-                <Button
-                  variant="outline"
-                  loading={optimizingDb}
-                  leftIcon={<Wrench className="h-4 w-4" aria-hidden="true" />}
-                  onClick={() => void handleOptimizeDb()}
-                >
-                  Rapikan &amp; Cek Data
-                </Button>
-              }
-            />
-            {dbDiag ? (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone={dbDiag.integrity_status.toLowerCase() === 'ok' ? 'success' : 'danger'} dot>
-                    Status Data: {dbDiag.integrity_status.toLowerCase() === 'ok' ? 'Sehat' : dbDiag.integrity_status}
-                  </Badge>
-                  <Badge tone="info">Versi data {dbDiag.schema_version}</Badge>
-                  <Badge tone="neutral">{formatNumber(dbDiag.index_count)} pencarian cepat</Badge>
-                  <span className="text-xs text-[var(--ink-subtle)] ml-auto">
-                    Dicek: {formatDateTimeIndo(dbDiag.optimized_at)}
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="flex min-h-10 flex-1 items-center gap-2.5 rounded-xl bg-[var(--surface-muted)]/60 px-3 py-2 text-xs font-semibold text-[var(--ink)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.auto_backup_enabled)}
+                    onChange={(e) => setForm({ ...form, auto_backup_enabled: e.target.checked })}
+                    className="h-4 w-4 shrink-0"
+                  />
+                  <span>
+                    Backup Otomatis Harian
+                    <span className="block font-normal text-[var(--ink-muted)]">
+                      Terakhir:{' '}
+                      {form.last_auto_backup_at
+                        ? formatDateTimeIndo(form.last_auto_backup_at)
+                        : 'Belum pernah'}
+                    </span>
                   </span>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                  <StatCard
-                    label="Ukuran Sebelum"
-                    value={formatBytes(dbDiag.size_before_bytes)}
-                    sublabel={`Ruang kosong: ${formatNumber(dbDiag.freelist_before)} bagian`}
-                    tone="neutral"
-                  />
-                  <StatCard
-                    label="Ukuran Sesudah"
-                    value={formatBytes(dbDiag.size_after_bytes)}
-                    sublabel={`Ruang kosong: ${formatNumber(dbDiag.freelist_after)} bagian`}
-                    tone="success"
-                  />
-                  <StatCard
-                    label="Ruang Dihemat"
-                    value={formatBytes(Math.max(0, dbDiag.size_before_bytes - dbDiag.size_after_bytes))}
-                    sublabel={`${formatNumber(dbDiag.page_count)} bagian data`}
-                    tone="brand"
-                  />
-                  <StatCard
-                    label="Pencarian Cepat"
-                    value={formatNumber(dbDiag.index_count)}
-                    sublabel="Aktif"
-                    tone="info"
-                  />
-                </div>
-
-                {dbDiag.table_counts.length > 0 && (
-                  <div>
-                    <p className="text-xs font-bold uppercase tracking-wide text-[var(--ink-subtle)] mb-2">
-                      Jumlah Baris Tabel Utama
-                    </p>
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 text-xs">
-                      {dbDiag.table_counts.map((tc) => (
-                        <div
-                          key={tc.table}
-                          className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 px-3 py-2"
-                        >
-                          <span className="text-[var(--ink-muted)] truncate">{friendlyTableName(tc.table)}</span>
-                          <strong className="tabular-nums text-[var(--ink)] ml-2">{formatNumber(tc.rows)}</strong>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                </label>
+                <Input
+                  label="Simpan (file)"
+                  type="number"
+                  min={3}
+                  max={90}
+                  value={form.auto_backup_keep ?? 14}
+                  onChange={(e) => setForm({ ...form, auto_backup_keep: Number(e.target.value) })}
+                  wrapperClassName="w-24"
+                />
+                <Button
+                  variant="secondary"
+                  loading={savingStore}
+                  leftIcon={<Save className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void handleSaveStore('Jadwal backup otomatis')}
+                >
+                  Simpan
+                </Button>
               </div>
-            ) : (
-              <p className="text-xs text-[var(--ink-muted)]">
-                Klik <strong>Rapikan &amp; Cek Data</strong> untuk mengecek kondisi data dan merapikan ukuran penyimpanan.
-              </p>
-            )}
+            </div>
           </Card>
 
+          {/* Clean Backup List (zero horizontal overflow) */}
           <Card>
             <CardHeader
               title="Daftar File Backup"
-              subtitle="Simpan salinan ke flashdisk secara berkala atau pulihkan dari file .zip luar"
+              subtitle="Unduh salinan ke flashdisk secara berkala untuk keamanan ganda"
               action={
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    ref={uploadBackupInputRef}
-                    type="file"
-                    accept=".zip,application/zip"
-                    className="sr-only"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) {
-                        setRestoreTarget(null);
-                        setUploadRestoreFile(f);
-                      }
-                      if (uploadBackupInputRef.current) uploadBackupInputRef.current.value = '';
-                    }}
-                  />
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    leftIcon={<Upload className="h-3.5 w-3.5" aria-hidden="true" />}
-                    onClick={() => uploadBackupInputRef.current?.click()}
-                  >
-                    Pulihkan dari File (.zip)
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    leftIcon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                    onClick={() => void loadBackups()}
-                  >
-                    Segarkan
-                  </Button>
-                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                  onClick={() => void loadBackups()}
+                >
+                  Segarkan
+                </Button>
               }
             />
             {backupLoading ? (
@@ -2298,31 +2493,30 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               <EmptyState
                 icon={<Database className="h-6 w-6" />}
                 title="Belum ada file backup"
-                description="Klik tombol 'Backup Sekarang' di atas untuk membuat cadangan aman pertama Anda."
+                description="Klik 'Backup Sekarang' di atas untuk membuat cadangan aman pertama Anda."
               />
             ) : (
-              <TableContainer caption="Daftar file backup SakuToko">
+              <TableContainer caption="Daftar file backup SakuToko" className="border-0 rounded-none">
                 <thead>
                   <tr>
                     <th>Nama File</th>
                     <th>Waktu</th>
                     <th>Tipe</th>
-                    <th>Ukuran</th>
-                    <th>Catatan</th>
+                    <th className="text-right">Ukuran</th>
                     <th className="text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody>
                   {backups.map((b) => (
                     <tr key={b.file_name}>
-                      <th>
-                        <p className="font-mono text-xs text-[var(--ink)]">{b.file_name}</p>
-                        {b.sha256 && (
-                          <p className="font-mono text-[10px] text-[var(--ink-subtle)]">
-                            SHA-256: {b.sha256.slice(0, 14)}...
-                          </p>
+                      <td className="max-w-[260px]">
+                        <p className="font-mono text-xs font-semibold text-[var(--ink)] truncate" title={b.file_name}>
+                          {b.file_name}
+                        </p>
+                        {b.note && (
+                          <p className="text-[11px] text-[var(--ink-muted)] truncate">{b.note}</p>
                         )}
-                      </th>
+                      </td>
                       <td className="whitespace-nowrap text-xs text-[var(--ink-muted)]">
                         {formatDateTimeIndo(b.created_at)}
                       </td>
@@ -2331,18 +2525,18 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                           {b.is_auto ? 'Otomatis' : 'Manual'}
                         </Badge>
                       </td>
-                      <td className="whitespace-nowrap text-xs tabular-nums">{formatBytes(b.size_bytes)}</td>
-                      <td className="text-xs text-[var(--ink-muted)]">{b.note || '-'}</td>
+                      <td className="whitespace-nowrap text-right text-xs tabular-nums">
+                        {formatBytes(b.size_bytes)}
+                      </td>
                       <td className="text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
+                        <div className="inline-flex items-center gap-1">
                           <Button
                             variant="outline"
                             size="sm"
                             loading={verifyingFile === b.file_name}
-                            leftIcon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => void handleVerifyBackup(b.file_name)}
                           >
-                            Verifikasi
+                            Cek
                           </Button>
                           <Button
                             variant="outline"
@@ -2350,7 +2544,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                             leftIcon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
                             onClick={() => void handleDownloadBackup(b)}
                           >
-                            Simpan (.zip)
+                            Unduh
                           </Button>
                           <Button
                             variant="danger"
@@ -2368,10 +2562,154 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </TableContainer>
             )}
           </Card>
+
+          {/* Bersihkan Data Contoh Card */}
+          <Card className="border-[var(--danger)]/30">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h3 className="text-sm font-extrabold text-[var(--ink)]">Bersihkan Data Contoh</h3>
+                <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                  Hapus seluruh barang, transaksi, kasbon, utang, dan riwayat stok untuk mulai dari
+                  nol. Profil toko, akun pengguna, rekening &amp; QRIS tetap disimpan.
+                </p>
+              </div>
+              <Button
+                variant="danger"
+                leftIcon={<Eraser className="h-4 w-4" aria-hidden="true" />}
+                onClick={() => setClearDemoConfirmOpen(true)}
+                className="shrink-0"
+              >
+                Bersihkan Data Contoh
+              </Button>
+            </div>
+          </Card>
+
+          {/* Collapsed Perawatan Lanjutan Accordion */}
+          <Card padding="none" className="overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={maintenanceOpen}
+              onClick={() => setMaintenanceOpen((v) => !v)}
+              className="flex w-full min-h-12 items-center justify-between gap-3 px-5 py-3.5 text-left hover:bg-[var(--surface-muted)]/50 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Wrench className="h-4 w-4 text-[var(--brand)] shrink-0" aria-hidden="true" />
+                <div>
+                  <p className="text-sm font-bold text-[var(--ink)]">Perawatan Lanjutan</p>
+                  <p className="text-xs text-[var(--ink-muted)]">
+                    Rapikan &amp; cek data, hapus foto tidak terpakai, dan ukuran penyimpanan
+                  </p>
+                </div>
+              </div>
+              {maintenanceOpen ? (
+                <ChevronUp className="h-4 w-4 text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
+              )}
+            </button>
+
+            {maintenanceOpen && (
+              <div className="border-t border-[var(--border)] p-5 space-y-5">
+                {storageStats && (
+                  <MetricStrip
+                    items={[
+                      {
+                        label: 'Data Utama',
+                        value: formatBytes(storageStats.db_bytes),
+                        sub: `Sementara ${formatBytes(storageStats.wal_bytes)}`,
+                        tone: 'brand',
+                      },
+                      {
+                        label: 'Foto & Logo',
+                        value: formatBytes(storageStats.media_bytes),
+                        sub: `${formatNumber(storageStats.media_files, 0)} file`,
+                      },
+                      {
+                        label: 'File Backup',
+                        value: formatNumber(storageStats.backup_files, 0),
+                        sub: formatBytes(storageStats.backup_bytes),
+                        tone: 'success',
+                      },
+                      {
+                        label: 'Mode Penyimpanan',
+                        value: storageStats.portable_mode ? 'Portable' : 'Lokal',
+                      },
+                    ]}
+                  />
+                )}
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <Button
+                    variant="outline"
+                    loading={optimizingDb}
+                    leftIcon={<Wrench className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => void handleOptimizeDb()}
+                  >
+                    Rapikan &amp; Cek Data
+                  </Button>
+                  <Button
+                    variant="outline"
+                    loading={cleaningMedia}
+                    leftIcon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => void handleCleanupMedia()}
+                  >
+                    Hapus Foto Tidak Terpakai
+                  </Button>
+                </div>
+
+                {dbDiag && (
+                  <div className="space-y-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <Badge
+                        tone={dbDiag.integrity_status.toLowerCase() === 'ok' ? 'success' : 'danger'}
+                        dot
+                      >
+                        Kondisi Data:{' '}
+                        {dbDiag.integrity_status.toLowerCase() === 'ok'
+                          ? 'Sehat'
+                          : dbDiag.integrity_status}
+                      </Badge>
+                      <span className="text-[var(--ink-muted)] tabular-nums">
+                        Sebelum {formatBytes(dbDiag.size_before_bytes)} → Sesudah{' '}
+                        {formatBytes(dbDiag.size_after_bytes)}
+                      </span>
+                      <span className="text-[var(--ink-subtle)] ml-auto">
+                        Dicek: {formatDateTimeIndo(dbDiag.optimized_at)}
+                      </span>
+                    </div>
+
+                    {dbDiag.table_counts.length > 0 && (
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 text-xs">
+                        {dbDiag.table_counts.map((tc) => (
+                          <div
+                            key={tc.table}
+                            className="flex items-center justify-between rounded-lg bg-[var(--surface-muted)]/60 px-3 py-2"
+                          >
+                            <span className="text-[var(--ink-muted)] truncate">
+                              {friendlyTableName(tc.table)}
+                            </span>
+                            <strong className="tabular-nums text-[var(--ink)] ml-2">
+                              {formatNumber(tc.rows, 0)}
+                            </strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {storageStats?.data_dir && (
+                  <p className="text-[11px] text-[var(--ink-subtle)] break-all">
+                    Lokasi folder data: <span className="font-mono">{storageStats.data_dir}</span>
+                  </p>
+                )}
+              </div>
+            )}
+          </Card>
         </div>
       )}
 
-      {/* User Create/Edit Dialog */}
+      {/* ===== DIALOG: USER CREATE / EDIT ===== */}
       <Dialog
         open={userDialogOpen}
         onClose={() => setUserDialogOpen(false)}
@@ -2379,7 +2717,9 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         size="md"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setUserDialogOpen(false)}>Batal</Button>
+            <Button variant="secondary" onClick={() => setUserDialogOpen(false)}>
+              Batal
+            </Button>
             <Button variant="primary" loading={savingUser} onClick={() => void handleSaveUser()}>
               Simpan
             </Button>
@@ -2410,7 +2750,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             options={[
               { value: 'CASHIER', label: 'Kasir' },
               { value: 'MANAGER', label: 'Manajer' },
-              { value: 'OWNER', label: 'Pemilik (Owner)' },
+              { value: 'OWNER', label: 'Pemilik' },
             ]}
           />
           <Input
@@ -2430,12 +2770,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             inputMode="numeric"
             maxLength={6}
             value={userForm.pin}
-            onChange={(e) => setUserForm({ ...userForm, pin: e.target.value.replace(/\D/g, '').slice(0, 6) })}
+            onChange={(e) =>
+              setUserForm({ ...userForm, pin: e.target.value.replace(/\D/g, '').slice(0, 6) })
+            }
             placeholder="Contoh: 123456"
           />
           {editingUser && (
             <div className="sm:col-span-2 flex flex-wrap gap-4 pt-1">
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <label className="flex min-h-10 items-center gap-2 text-sm cursor-pointer">
                 <input
                   type="checkbox"
                   checked={userForm.is_active}
@@ -2444,7 +2786,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
                 />
                 Akun Aktif
               </label>
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <label className="flex min-h-10 items-center gap-2 text-sm cursor-pointer">
                 <input
                   type="checkbox"
                   checked={userForm.clear_pin}
@@ -2458,28 +2800,50 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         </div>
       </Dialog>
 
-      {/* Audit Detail JSON Dialog */}
+      {/* ===== DIALOG: HUMAN-READABLE AUDIT DETAIL (NO RAW JSON) ===== */}
       <Dialog
         open={Boolean(selectedAudit)}
         onClose={() => setSelectedAudit(null)}
-        title={`Detail Log #${selectedAudit?.id ?? ''}`}
-        description={selectedAudit?.summary}
+        title={selectedAudit ? auditActionLabel(selectedAudit.action) : 'Detail Aktivitas'}
+        description={
+          selectedAudit
+            ? `${formatDateTimeIndo(selectedAudit.created_at)} · ${selectedAudit.username || '-'} (${roleLabel(selectedAudit.user_role)})`
+            : undefined
+        }
         size="md"
+        footer={
+          <Button variant="primary" onClick={() => setSelectedAudit(null)}>
+            Tutup
+          </Button>
+        }
       >
-        {selectedAudit?.details_json && (
-          <pre className="overflow-x-auto rounded-xl bg-[var(--surface-muted)] p-4 text-xs font-mono text-[var(--ink)]">
-            {(() => {
-              try {
-                return JSON.stringify(JSON.parse(selectedAudit.details_json), null, 2);
-              } catch {
-                return selectedAudit.details_json;
-              }
-            })()}
-          </pre>
+        {selectedAudit && (
+          <div className="space-y-3">
+            <p className="rounded-xl bg-[var(--surface-muted)]/60 px-3.5 py-2.5 text-sm font-medium text-[var(--ink)]">
+              {selectedAudit.summary}
+            </p>
+            {auditDetailRows.length > 0 && (
+              <dl className="divide-y divide-[var(--border)] text-sm">
+                {auditDetailRows.map((row, idx) => (
+                  <div
+                    key={`${row.label}-${idx}`}
+                    className="flex items-start justify-between gap-4 py-2"
+                  >
+                    <dt className="text-xs font-semibold text-[var(--ink-muted)] shrink-0">
+                      {row.label}
+                    </dt>
+                    <dd className="text-xs font-semibold text-[var(--ink)] text-right tabular-nums break-words">
+                      {row.value}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+          </div>
         )}
       </Dialog>
 
-      {/* Verify Backup Result Dialog */}
+      {/* ===== DIALOG: VERIFY BACKUP RESULT ===== */}
       <Dialog
         open={Boolean(verifyResult)}
         onClose={() => setVerifyResult(null)}
@@ -2489,25 +2853,35 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
       >
         {verifyResult && (
           <div className="space-y-4">
-            <div className="flex items-center gap-3 rounded-xl border border-[var(--success)]/35 bg-[var(--success-soft)] p-4">
-              <CheckCircle2 className="h-6 w-6 text-[var(--success)] shrink-0" aria-hidden="true" />
+            <div className="flex items-center gap-3 rounded-xl bg-[var(--success-soft)] p-4">
+              <CheckCircle2
+                className="h-6 w-6 text-[var(--success)] shrink-0"
+                aria-hidden="true"
+              />
               <div>
-                <p className="font-bold text-[var(--ink)]">File Backup Sehat &amp; Utuh!</p>
+                <p className="font-bold text-[var(--ink)]">File Backup Sehat &amp; Utuh</p>
                 <p className="text-xs text-[var(--ink-muted)]">
-                  Versi {verifyResult.manifest.app_version} •{' '}
+                  Versi {verifyResult.manifest.app_version} ·{' '}
                   {formatDateTimeIndo(verifyResult.manifest.created_at)}
                 </p>
               </div>
             </div>
             <div>
               <p className="text-xs font-bold uppercase tracking-wide text-[var(--ink-subtle)] mb-2">
-                Jumlah Baris Data dalam Backup
+                Ringkasan Isi Backup
               </p>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs">
                 {Object.entries(verifyResult.manifest.row_counts).map(([tbl, count]) => (
-                  <div key={tbl} className="flex items-center justify-between rounded-lg bg-[var(--surface-muted)] px-3 py-2">
-                    <span className="text-[var(--ink-muted)] truncate">{friendlyTableName(tbl)}</span>
-                    <strong className="tabular-nums text-[var(--ink)]">{formatNumber(count)}</strong>
+                  <div
+                    key={tbl}
+                    className="flex items-center justify-between rounded-lg bg-[var(--surface-muted)] px-3 py-2"
+                  >
+                    <span className="text-[var(--ink-muted)] truncate">
+                      {friendlyTableName(tbl)}
+                    </span>
+                    <strong className="tabular-nums text-[var(--ink)]">
+                      {formatNumber(count, 0)}
+                    </strong>
                   </div>
                 ))}
               </div>
@@ -2519,7 +2893,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         )}
       </Dialog>
 
-      {/* Zoom Gambar QRIS Dialog */}
+      {/* ===== DIALOG: ZOOM QRIS ===== */}
       <Dialog
         open={qrisZoomOpen}
         onClose={() => setQrisZoomOpen(false)}
@@ -2548,16 +2922,20 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         </div>
       </Dialog>
 
-      {/* Tambah / Edit Rekening Toko Dialog */}
+      {/* ===== DIALOG: TAMBAH / EDIT REKENING TOKO ===== */}
       <Dialog
         open={bankDialogOpen}
         onClose={() => setBankDialogOpen(false)}
         title={editingBank ? 'Edit Rekening Toko' : 'Tambah Rekening Toko'}
-        description="Masukkan detail rekening bank atau e-wallet milik toko untuk menerima transfer dari pelanggan."
+        description="Masukkan detail rekening bank atau e-wallet milik toko untuk menerima transfer pelanggan."
         size="md"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setBankDialogOpen(false)} disabled={savingBank}>
+            <Button
+              variant="secondary"
+              onClick={() => setBankDialogOpen(false)}
+              disabled={savingBank}
+            >
               Batal
             </Button>
             <Button
@@ -2601,7 +2979,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
             onChange={(e) => setBankForm((prev) => ({ ...prev, notes: e.target.value }))}
           />
           <div className="space-y-2 pt-1">
-            <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3 cursor-pointer">
+            <label className="flex items-center gap-2.5 rounded-xl bg-[var(--surface-muted)]/60 p-3 cursor-pointer">
               <input
                 type="checkbox"
                 checked={bankForm.is_default}
@@ -2622,7 +3000,7 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
               </div>
             </label>
             {editingBank && (
-              <label className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/50 p-3 cursor-pointer">
+              <label className="flex items-center gap-2.5 rounded-xl bg-[var(--surface-muted)]/60 p-3 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={bankForm.is_active}
@@ -2665,11 +3043,35 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         onClose={() => setDeleteBankTarget(null)}
         onConfirm={() => void handleDeleteBankAccount()}
         title="Hapus Rekening Toko?"
-        description={`Rekening ${deleteBankTarget?.bank_name ?? ''} (${deleteBankTarget?.account_number ?? ''}) akan dihapus dari daftar pilihan kasir. Riwayat transaksi lama tetap tersimpan.`}
+        description={`Rekening ${deleteBankTarget?.bank_name ?? ''} (${deleteBankTarget?.account_number ?? ''}) akan dihapus dari pilihan kasir. Riwayat transaksi lama tetap tersimpan.`}
         confirmLabel="Ya, Hapus Rekening"
         tone="danger"
         loading={deletingBank}
       />
+
+      {/* Confirm Bersihkan Data Contoh */}
+      <ConfirmDialog
+        open={clearDemoConfirmOpen}
+        onClose={() => setClearDemoConfirmOpen(false)}
+        onConfirm={() => void handleClearDemo()}
+        title="Bersihkan Semua Data Contoh?"
+        description="Tindakan ini akan mengosongkan seluruh daftar barang, kategori, suplier, pelanggan, transaksi, kulakan, stok, kasbon, dan kas operasional."
+        confirmLabel="Ya, Bersihkan Data"
+        tone="danger"
+        loading={clearingDemo}
+      >
+        <div className="flex items-start gap-2.5 rounded-xl bg-[var(--danger-soft)] p-3 text-xs text-[var(--ink)]">
+          <AlertTriangle
+            className="h-4 w-4 text-[var(--danger)] shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
+          <p>
+            <strong>Perhatian:</strong> Data yang sudah dibersihkan tidak dapat dikembalikan kecuali
+            Anda sudah membuat file backup (.zip). Profil toko, akun pengguna, rekening &amp; QRIS,
+            serta perangkat HP tetap dipertahankan.
+          </p>
+        </div>
+      </ConfirmDialog>
 
       {/* Restore Aman Confirm Dialog */}
       <ConfirmDialog
@@ -2685,10 +3087,14 @@ export default function SettingsPage({ onNavigate: _onNavigate }: { onNavigate?:
         tone="danger"
         loading={restoring}
       >
-        <div className="flex items-start gap-2.5 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--ink)]">
-          <AlertTriangle className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5" aria-hidden="true" />
+        <div className="flex items-start gap-2.5 rounded-xl bg-[var(--warning-soft)] p-3 text-xs text-[var(--ink)]">
+          <AlertTriangle
+            className="h-4 w-4 text-[var(--warning)] shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
           <p>
-            <strong>Cadangan Pengaman:</strong> Sebelum memulihkan data, SakuToko otomatis menyimpan salinan data saat ini (<code>before_restore_*.zip</code>) agar data tetap aman.
+            <strong>Cadangan Pengaman:</strong> Sebelum memulihkan data, SakuToko otomatis menyimpan
+            salinan data saat ini agar data tetap aman.
           </p>
         </div>
       </ConfirmDialog>

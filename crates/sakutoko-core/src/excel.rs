@@ -291,16 +291,16 @@ pub fn generate_template(kind: TemplateKind) -> AppResult<Vec<u8>> {
     match kind {
         TemplateKind::Products => {
             let ws = wb.add_worksheet();
-            ws.set_name("Produk").map_err(map_xlsx_err)?;
+            ws.set_name("Barang").map_err(map_xlsx_err)?;
             let headers = [
-                ("SKU", 16.0),
+                ("Kode Barang", 16.0),
                 ("Barcode", 18.0),
-                ("Nama Produk *", 32.0),
+                ("Nama Barang *", 32.0),
                 ("Kategori", 20.0),
                 ("Satuan *", 12.0),
-                ("Harga Beli (HPP)", 18.0),
+                ("Harga Modal", 18.0),
                 ("Harga Jual *", 18.0),
-                ("Stok Awal", 14.0),
+                ("Stok", 14.0),
                 ("Stok Minimum", 14.0),
                 ("Lokasi Rak", 14.0),
                 ("Kedaluwarsa (YYYY-MM-DD)", 24.0),
@@ -413,26 +413,26 @@ pub fn generate_template(kind: TemplateKind) -> AppResult<Vec<u8>> {
             write_guide_sheet(
                 &mut wb,
                 &styles,
-                "Panduan Import Master Produk & Stok Awal",
+                "Panduan Import Daftar Barang & Stok Awal",
                 &[
-                    ("SKU", "Opsional", "Kode unik produk (mis. SMB-001). Jika kosong, sistem membuat otomatis."),
+                    ("Kode Barang", "Opsional", "Kode unik barang (mis. SMB-001). Jika kosong, sistem membuat otomatis."),
                     ("Barcode", "Opsional", "EAN-13 atau kode batang kemasan. Jangan pakai tanda kutip atau spasi."),
-                    ("Nama Produk *", "Wajib", "Nama lengkap produk yang muncul di kasir dan struk."),
+                    ("Nama Barang *", "Wajib", "Nama lengkap barang yang muncul di kasir dan struk."),
                     ("Kategori", "Opsional", "Contoh: Sembako, Minuman, Pupuk. Kategori baru dapat dibuat otomatis."),
                     ("Satuan *", "Wajib", "Satuan dasar stok: Pcs, Kg, Liter, Zak, Dus, Botol, Pouch."),
-                    ("Harga Beli (HPP)", "Opsional", "Angka Rupiah bulat tanpa 'Rp' (mis. 68000). Default 0 jika kosong."),
+                    ("Harga Modal", "Opsional", "Angka Rupiah bulat tanpa 'Rp' (mis. 68000). Default 0 jika kosong."),
                     ("Harga Jual *", "Wajib", "Angka Rupiah bulat tanpa 'Rp' (mis. 75000). Tidak boleh negatif."),
-                    ("Stok Awal", "Opsional", "Mendukung desimal (mis. 12.5 untuk Kg/Liter). Tidak boleh negatif."),
-                    ("Stok Minimum", "Opsional", "Batas peringatan stok menipis di dashboard."),
+                    ("Stok", "Opsional", "Stok awal barang; mendukung desimal (mis. 12.5 untuk Kg/Liter). Tidak boleh negatif."),
+                    ("Stok Minimum", "Opsional", "Batas peringatan stok menipis di beranda."),
                     ("Lokasi Rak", "Opsional", "Contoh: A-01, Etalase Depan, Gudang 2."),
                     ("Kedaluwarsa", "Opsional", "Format YYYY-MM-DD (contoh: 2027-06-30). Kosongkan jika tidak ada."),
-                    ("Keterangan", "Opsional", "Catatan tambahan produk."),
+                    ("Keterangan", "Opsional", "Catatan tambahan barang."),
                 ],
                 &[
-                    "• Hapus atau ganti 3 baris contoh di sheet 'Produk' sebelum mengunggah data asli toko Anda.",
+                    "• Hapus atau ganti 3 baris contoh di sheet 'Barang' sebelum mengunggah data asli toko Anda.",
                     "• Simpan berkas dalam format .xlsx, .xls, .ods, atau .csv (UTF-8).",
-                    "• Stok awal hanya dicatat sebagai saldo pembuka (OPENING) untuk produk baru.",
-                    "• Pada mode 'Update', harga & info produk diperbarui tanpa menimpa stok berjalan agar transaksi kasir tetap aman.",
+                    "• Stok awal hanya dicatat sebagai saldo pembuka untuk barang baru.",
+                    "• Pada mode 'Perbarui', harga & info barang diperbarui tanpa menimpa stok berjalan agar transaksi kasir tetap aman.",
                 ],
             )?;
         }
@@ -641,10 +641,10 @@ pub fn generate_template(kind: TemplateKind) -> AppResult<Vec<u8>> {
         }
         TemplateKind::StockOpname => {
             let ws = wb.add_worksheet();
-            ws.set_name("Stock Opname").map_err(map_xlsx_err)?;
+            ws.set_name("Cek Stok Fisik").map_err(map_xlsx_err)?;
             let headers = [
-                ("SKU / Barcode *", 22.0),
-                ("Nama Produk (Referensi)", 32.0),
+                ("Kode Barang / Barcode *", 24.0),
+                ("Nama Barang (Referensi)", 32.0),
                 ("Stok Sistem (Referensi)", 20.0),
                 ("Stok Fisik *", 16.0),
                 ("Catatan", 30.0),
@@ -700,17 +700,17 @@ pub fn generate_template(kind: TemplateKind) -> AppResult<Vec<u8>> {
             write_guide_sheet(
                 &mut wb,
                 &styles,
-                "Panduan Import Stock Opname",
+                "Panduan Import Cek Stok Fisik",
                 &[
-                    ("SKU / Barcode *", "Wajib", "Isi dengan SKU atau Barcode produk yang sudah terdaftar di SakuToko."),
-                    ("Nama Produk (Referensi)", "Opsional", "Hanya sebagai bantuan baca; sistem mencocokkan lewat SKU / Barcode."),
-                    ("Stok Sistem (Referensi)", "Opsional", "Sistem otomatis membaca stok aktual database saat preview & commit."),
+                    ("Kode Barang / Barcode *", "Wajib", "Isi dengan Kode Barang atau Barcode yang sudah terdaftar di SakuToko."),
+                    ("Nama Barang (Referensi)", "Opsional", "Hanya sebagai bantuan baca; sistem mencocokkan lewat Kode Barang / Barcode."),
+                    ("Stok Sistem (Referensi)", "Opsional", "Sistem otomatis membaca stok aktual saat pratinjau & simpan."),
                     ("Stok Fisik *", "Wajib", "Jumlah fisik hasil hitung ulang (mendukung desimal, minimal 0)."),
                     ("Catatan", "Opsional", "Alasan selisih, mis. barang rusak, kedaluwarsa, atau salah hitung."),
                 ],
                 &[
-                    "• Saat di-commit, SakuToko membuat sesi Stock Opname FINAL dan mencatat seluruh selisih ke Kartu Stok.",
-                    "• Pastikan semua kasir selesai memproses transaksi sebelum menjalankan opname massal.",
+                    "• Saat disimpan, SakuToko membuat sesi Cek Stok Fisik selesai dan mencatat seluruh selisih ke Kartu Stok.",
+                    "• Pastikan semua kasir selesai memproses transaksi sebelum menjalankan cek stok fisik massal.",
                 ],
             )?;
         }
@@ -976,17 +976,29 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
 
     match kind {
         ImportKind::Products => {
-            let (_name, sheet_rows) =
-                pick_data_sheet(&sheets, &["produk", "product", "master produk"]);
+            let (_name, sheet_rows) = pick_data_sheet(
+                &sheets,
+                &[
+                    "barang",
+                    "daftar barang",
+                    "katalog",
+                    "produk",
+                    "product",
+                    "master produk",
+                ],
+            );
             if sheet_rows.len() < 2 {
                 return Err(AppError::Validation(
-                    "Sheet produk tidak memiliki baris data di bawah baris judul.".to_string(),
+                    "Sheet barang tidak memiliki baris data di bawah baris judul.".to_string(),
                 ));
             }
             let hmap = build_header_map(&sheet_rows[0]);
-            if !has_any_header(&hmap, &["nama produk", "nama", "name", "product name"]) {
+            if !has_any_header(
+                &hmap,
+                &["nama barang", "nama produk", "nama", "name", "product name"],
+            ) {
                 return Err(AppError::Validation(
-                    "Kolom wajib 'Nama Produk' tidak ditemukan pada baris judul. Gunakan template resmi SakuToko."
+                    "Kolom wajib 'Nama Barang' tidak ditemukan pada baris judul. Gunakan template resmi SakuToko."
                         .to_string(),
                 ));
             }
@@ -1012,13 +1024,29 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                 let mut row_errs = Vec::new();
                 let mut is_dup = false;
 
-                let sku =
-                    get_cell(row, &hmap, &["sku", "kode sku", "kode produk", "kode"]).to_string();
+                let sku = get_cell(
+                    row,
+                    &hmap,
+                    &[
+                        "kode barang",
+                        "sku",
+                        "kode sku",
+                        "kode produk",
+                        "kode",
+                        "product code",
+                    ],
+                )
+                .to_string();
                 let barcode =
                     get_cell(row, &hmap, &["barcode", "kode batang", "ean", "ean13"]).to_string();
-                let name = get_cell(row, &hmap, &["nama produk", "nama", "name", "product name"])
-                    .to_string();
-                let category = get_cell(row, &hmap, &["kategori", "category"]).to_string();
+                let name = get_cell(
+                    row,
+                    &hmap,
+                    &["nama barang", "nama produk", "nama", "name", "product name"],
+                )
+                .to_string();
+                let category =
+                    get_cell(row, &hmap, &["kategori", "kategori barang", "category"]).to_string();
                 let base_unit_raw =
                     get_cell(row, &hmap, &["satuan", "satuan dasar", "unit", "base unit"]);
                 let base_unit = if base_unit_raw.is_empty() {
@@ -1029,10 +1057,27 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                 let buy_raw = get_cell(
                     row,
                     &hmap,
-                    &["harga beli hpp", "harga beli", "hpp", "buy price", "modal"],
+                    &[
+                        "harga modal",
+                        "harga beli hpp",
+                        "harga beli",
+                        "hpp rata rata",
+                        "hpp",
+                        "buy price avg",
+                        "buy price",
+                        "buy price last",
+                        "modal",
+                        "cost",
+                        "cost price",
+                    ],
                 );
-                let sell_raw = get_cell(row, &hmap, &["harga jual", "sell price", "harga"]);
-                let stock_raw = get_cell(row, &hmap, &["stok awal", "stok", "stock", "stock qty"]);
+                let sell_raw =
+                    get_cell(row, &hmap, &["harga jual", "sell price", "harga", "price"]);
+                let stock_raw = get_cell(
+                    row,
+                    &hmap,
+                    &["stok", "stok awal", "stock", "stock qty", "qty", "jumlah"],
+                );
                 let min_raw = get_cell(row, &hmap, &["stok minimum", "stok min", "min stock"]);
                 let rack = get_cell(row, &hmap, &["lokasi rak", "rak", "rack", "rack location"])
                     .to_string();
@@ -1042,6 +1087,7 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                     &[
                         "kedaluwarsa yyyy mm dd",
                         "kedaluwarsa",
+                        "kadaluarsa",
                         "expired",
                         "expired date",
                         "exp",
@@ -1059,8 +1105,8 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                         &mut row_errs,
                         &mut errors_out,
                         excel_row,
-                        "Nama Produk",
-                        "Nama produk wajib diisi.",
+                        "Nama Barang",
+                        "Nama barang wajib diisi.",
                     );
                 }
 
@@ -1070,8 +1116,8 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                             &mut row_errs,
                             &mut errors_out,
                             excel_row,
-                            "Harga Beli",
-                            "Harga beli tidak boleh negatif.",
+                            "Harga Modal",
+                            "Harga modal tidak boleh negatif.",
                         );
                         0
                     }
@@ -1081,7 +1127,7 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                             &mut row_errs,
                             &mut errors_out,
                             excel_row,
-                            "Harga Beli",
+                            "Harga Modal",
                             &msg,
                         );
                         0
@@ -1186,8 +1232,8 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                             &mut row_errs,
                             &mut errors_out,
                             excel_row,
-                            "SKU",
-                            &format!("SKU '{sku}' duplikat di dalam berkas import."),
+                            "Kode Barang",
+                            &format!("Kode barang '{sku}' duplikat di dalam berkas import."),
                         );
                     } else if existing_skus.contains(&up) {
                         is_dup = true;
@@ -1513,17 +1559,33 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
             }
         }
         ImportKind::StockOpname => {
-            let (_name, sheet_rows) = pick_data_sheet(&sheets, &["opname", "stock", "stok"]);
+            let (_name, sheet_rows) = pick_data_sheet(
+                &sheets,
+                &["cek stok fisik", "cek stok", "opname", "stock", "stok"],
+            );
             if sheet_rows.len() < 2 {
                 return Err(AppError::Validation(
-                    "Sheet stock opname tidak memiliki baris data di bawah baris judul."
+                    "Sheet cek stok fisik tidak memiliki baris data di bawah baris judul."
                         .to_string(),
                 ));
             }
             let hmap = build_header_map(&sheet_rows[0]);
-            if !has_any_header(&hmap, &["sku barcode", "sku", "barcode", "kode"]) {
+            if !has_any_header(
+                &hmap,
+                &[
+                    "kode barang barcode",
+                    "kode barcode",
+                    "sku barcode",
+                    "kode barang",
+                    "kode produk",
+                    "sku",
+                    "barcode",
+                    "kode",
+                ],
+            ) {
                 return Err(AppError::Validation(
-                    "Kolom wajib 'SKU / Barcode' tidak ditemukan pada baris judul.".to_string(),
+                    "Kolom wajib 'Kode Barang / Barcode' tidak ditemukan pada baris judul."
+                        .to_string(),
                 ));
             }
 
@@ -1584,7 +1646,16 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                 let key = get_cell(
                     row,
                     &hmap,
-                    &["sku barcode", "sku", "barcode", "kode produk", "kode"],
+                    &[
+                        "kode barang barcode",
+                        "kode barcode",
+                        "sku barcode",
+                        "kode barang",
+                        "kode produk",
+                        "sku",
+                        "barcode",
+                        "kode",
+                    ],
                 )
                 .to_string();
                 let counted_raw = get_cell(
@@ -1595,6 +1666,7 @@ pub fn preview_import(db: &Database, kind: ImportKind, bytes: &[u8]) -> AppResul
                         "fisik",
                         "counted qty",
                         "qty fisik",
+                        "jml fisik",
                         "hasil hitung",
                     ],
                 );
@@ -2460,19 +2532,19 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
     match kind {
         ExportKind::Products => {
             let ws = wb.add_worksheet();
-            ws.set_name("Katalog Produk").map_err(map_xlsx_err)?;
+            ws.set_name("Daftar Barang").map_err(map_xlsx_err)?;
             let headers = [
-                ("SKU", 16.0),
+                ("Kode Barang", 16.0),
                 ("Barcode", 18.0),
-                ("Nama Produk", 32.0),
+                ("Nama Barang", 32.0),
                 ("Kategori", 20.0),
                 ("Satuan", 10.0),
-                ("HPP Rata-rata", 16.0),
-                ("HPP Terakhir", 16.0),
+                ("Harga Modal", 16.0),
+                ("Harga Beli Terakhir", 18.0),
                 ("Harga Jual", 16.0),
                 ("Stok", 12.0),
-                ("Stok Min", 12.0),
-                ("Nilai Stok (HPP)", 18.0),
+                ("Stok Minimum", 14.0),
+                ("Nilai Stok (Modal)", 18.0),
                 ("Lokasi Rak", 14.0),
                 ("Kedaluwarsa", 14.0),
                 ("Status", 12.0),
@@ -2570,17 +2642,17 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
             let ws = wb.add_worksheet();
             ws.set_name("Ringkasan Penjualan").map_err(map_xlsx_err)?;
             let headers = [
-                ("No. Faktur", 20.0),
+                ("No. Nota", 20.0),
                 ("Tanggal", 20.0),
                 ("Kasir", 18.0),
                 ("Pelanggan", 22.0),
                 ("Status", 16.0),
                 ("Subtotal", 16.0),
-                ("Diskon Item", 14.0),
+                ("Diskon Barang", 14.0),
                 ("Diskon Nota", 14.0),
                 ("Pajak", 14.0),
                 ("Total", 16.0),
-                ("HPP", 16.0),
+                ("Harga Modal", 16.0),
                 ("Laba Kotor", 16.0),
                 ("Dibayar", 16.0),
                 ("Kasbon", 16.0),
@@ -2689,18 +2761,18 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
             let ws = wb.add_worksheet();
             ws.set_name("Detail Penjualan").map_err(map_xlsx_err)?;
             let headers = [
-                ("No. Faktur", 20.0),
+                ("No. Nota", 20.0),
                 ("Tanggal", 20.0),
                 ("Pelanggan", 22.0),
-                ("SKU", 14.0),
-                ("Nama Produk", 30.0),
+                ("Kode Barang", 16.0),
+                ("Nama Barang", 30.0),
                 ("Satuan", 10.0),
-                ("Qty", 10.0),
+                ("Jml", 10.0),
                 ("Harga Satuan", 16.0),
                 ("Diskon", 14.0),
                 ("Total Baris", 16.0),
-                ("HPP Satuan", 14.0),
-                ("Total HPP", 16.0),
+                ("Modal Satuan", 14.0),
+                ("Total Modal", 16.0),
                 ("Laba Kotor", 16.0),
             ];
             apply_header_row(ws, &headers, &styles)?;
@@ -2865,14 +2937,14 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
             ws.set_name("Kartu Stok").map_err(map_xlsx_err)?;
             let headers = [
                 ("Waktu", 20.0),
-                ("SKU", 14.0),
-                ("Nama Produk", 30.0),
+                ("Kode Barang", 16.0),
+                ("Nama Barang", 30.0),
                 ("Satuan", 10.0),
                 ("Jenis Mutasi", 16.0),
                 ("Stok Sebelum", 13.0),
                 ("Perubahan", 13.0),
                 ("Stok Sesudah", 13.0),
-                ("HPP Satuan", 14.0),
+                ("Harga Modal", 14.0),
                 ("No. Referensi", 20.0),
                 ("Catatan", 30.0),
                 ("Petugas", 18.0),
@@ -2942,14 +3014,14 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
         ExportKind::Debts => {
             let today = today_ymd();
             let ws_rec = wb.add_worksheet();
-            ws_rec.set_name("Piutang Pelanggan").map_err(map_xlsx_err)?;
+            ws_rec.set_name("Kasbon Pelanggan").map_err(map_xlsx_err)?;
             let headers_rec = [
                 ("Pelanggan", 26.0),
-                ("No. Faktur", 20.0),
+                ("No. Nota", 20.0),
                 ("Tanggal", 20.0),
                 ("Jatuh Tempo", 14.0),
-                ("Total Faktur", 16.0),
-                ("Sisa Piutang", 16.0),
+                ("Total Nota", 16.0),
+                ("Sisa Kasbon", 16.0),
                 ("Status", 20.0),
             ];
             apply_header_row(ws_rec, &headers_rec, &styles)?;
@@ -3012,14 +3084,14 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
             write_sum_row(ws_rec, &styles, row, 3, &[4, 5], &[], 7)?;
 
             let ws_pay = wb.add_worksheet();
-            ws_pay.set_name("Hutang Suplier").map_err(map_xlsx_err)?;
+            ws_pay.set_name("Utang Suplier").map_err(map_xlsx_err)?;
             let headers_pay = [
                 ("Suplier", 26.0),
                 ("No. Pembelian", 20.0),
                 ("Tanggal", 20.0),
                 ("Jatuh Tempo", 14.0),
                 ("Total Pembelian", 16.0),
-                ("Sisa Hutang", 16.0),
+                ("Sisa Utang", 16.0),
                 ("Status", 20.0),
             ];
             apply_header_row(ws_pay, &headers_pay, &styles)?;
@@ -3253,7 +3325,7 @@ pub fn export_excel(db: &Database, kind: ExportKind, filter: &ReportFilter) -> A
             r += 1;
             write_line(ws, r, "Penjualan Bersih", net_sales, "100.0%", true)?;
             r += 1;
-            write_line(ws, r, "(-) Harga Pokok Penjualan (HPP)", -hpp, "", false)?;
+            write_line(ws, r, "(-) Harga Modal Terjual", -hpp, "", false)?;
             r += 1;
             write_line(
                 ws,
@@ -3560,7 +3632,7 @@ pub fn export_reorder_po_excel(
             ("No", 6.0),
             ("Suplier", 30.0),
             ("Telepon / WA", 18.0),
-            ("Jumlah SKU", 14.0),
+            ("Jumlah Barang", 14.0),
             ("Estimasi Total (Rp)", 20.0),
             ("Sheet Detail", 24.0),
         ];
@@ -3675,13 +3747,13 @@ pub fn export_reorder_po_excel(
 
                 let cols = [
                     ("No", 6.0),
-                    ("SKU", 16.0),
+                    ("Kode Barang", 16.0),
                     ("Nama Barang", 32.0),
                     ("Satuan", 10.0),
                     ("Stok Saat Ini", 13.0),
-                    ("Stok Min", 11.0),
-                    ("Qty Order", 12.0),
-                    ("Est. Harga Beli", 16.0),
+                    ("Stok Minimum", 13.0),
+                    ("Jml Pesan", 12.0),
+                    ("Est. Harga Modal", 16.0),
                     ("Est. Subtotal", 18.0),
                     ("Catatan", 22.0),
                 ];
@@ -4159,7 +4231,7 @@ BRS-1;;Duplikat Dalam File;Sembako;Zak;60000;70000;2;1;;;;\n";
         let bytes =
             export_excel(&db, ExportKind::Products, &ReportFilter::default()).expect("export");
         let mut wb = open_workbook_auto_from_rs(Cursor::new(&bytes)).expect("open xlsx");
-        let range = wb.worksheet_range("Katalog Produk").expect("range");
+        let range = wb.worksheet_range("Daftar Barang").expect("range");
         let row1 = range.rows().nth(1).expect("row 1");
         assert_eq!(data_to_string(&row1[0]), "'=SKU1");
         assert_eq!(
@@ -4167,5 +4239,107 @@ BRS-1;;Duplikat Dalam File;Sembako;Zak;60000;70000;2;1;;;;\n";
             "'=HYPERLINK(\"http://evil\",\"Klik\")"
         );
         assert_eq!(data_to_string(&row1[11]), "'+A1");
+    }
+
+    #[test]
+    fn import_accepts_canonical_and_legacy_column_aliases() {
+        let db = setup_db();
+        let actor = owner_actor();
+
+        // 1. Template resmi baru memakai header Kamus Istilah Kanonik
+        let tpl = generate_template(TemplateKind::Products).expect("tpl");
+        let mut tpl_wb = open_workbook_auto_from_rs(Cursor::new(&tpl)).expect("open tpl");
+        let tpl_range = tpl_wb.worksheet_range("Barang").expect("sheet Barang");
+        let tpl_headers: Vec<String> = tpl_range
+            .rows()
+            .next()
+            .expect("header row")
+            .iter()
+            .map(data_to_string)
+            .collect();
+        assert_eq!(tpl_headers[0], "Kode Barang");
+        assert_eq!(tpl_headers[2], "Nama Barang *");
+        assert_eq!(tpl_headers[4], "Satuan *");
+        assert_eq!(tpl_headers[5], "Harga Modal");
+        assert_eq!(tpl_headers[6], "Harga Jual *");
+        assert_eq!(tpl_headers[7], "Stok");
+
+        // 2. Import dengan header lama Inggris/teknis (SKU, BASE UNIT, BUY PRICE AVG, SELL PRICE, STOCK QTY)
+        let legacy_en_csv = "SKU,Barcode,NAME,CATEGORY,BASE UNIT,BUY PRICE AVG,SELL PRICE,STOCK QTY,MIN STOCK,RACK LOCATION,EXPIRED DATE,DESCRIPTION\n\
+LEG-EN-1,8991234000011,Gula Aren Lama,Sembako,Kg,18000,22000,12.5,3,B-01,2028-01-15,Dari template lama\n";
+        let prev_en = preview_import(&db, ImportKind::Products, legacy_en_csv.as_bytes())
+            .expect("preview legacy EN");
+        assert_eq!(prev_en.valid_rows, 1);
+        assert_eq!(prev_en.error_rows, 0);
+        let row_en = &prev_en.rows[0].data;
+        assert_eq!(row_en["sku"], "LEG-EN-1");
+        assert_eq!(row_en["name"], "Gula Aren Lama");
+        assert_eq!(row_en["base_unit"], "Kg");
+        assert_eq!(row_en["buy_price_avg"], 18000);
+        assert_eq!(row_en["sell_price"], 22000);
+        assert_eq!(row_en["stock_qty"], 12.5);
+
+        // 3. Import dengan header lama Indonesia (SKU, Nama Produk *, Harga Beli (HPP), Stok Awal)
+        let legacy_id_csv =
+            "SKU;Barcode;Nama Produk *;Kategori;Satuan *;HPP;Harga Jual *;Stok Awal;Stok Min\n\
+LEG-ID-1;8991234000028;Minyak Lama 1L;Sembako;Botol;14000;16500;20;5\n";
+        let prev_id = preview_import(&db, ImportKind::Products, legacy_id_csv.as_bytes())
+            .expect("preview legacy ID");
+        assert_eq!(prev_id.valid_rows, 1);
+        assert_eq!(prev_id.rows[0].data["buy_price_avg"], 14000);
+        assert_eq!(prev_id.rows[0].data["stock_qty"], 20.0);
+
+        // 4. Import dengan header Kamus Istilah baru (Kode Barang, Nama Barang, Harga Modal, Harga Jual, Satuan, Stok)
+        let canonical_csv =
+            "Kode Barang,Barcode,Nama Barang,Kategori,Satuan,Harga Modal,Harga Jual,Stok\n\
+KAN-01,8991234000035,Kopi Bubuk Baru,Minuman,Bungkus,9500,12000,30\n";
+        let prev_kan = preview_import(&db, ImportKind::Products, canonical_csv.as_bytes())
+            .expect("preview canonical");
+        assert_eq!(prev_kan.valid_rows, 1);
+        assert_eq!(prev_kan.rows[0].data["sku"], "KAN-01");
+        assert_eq!(prev_kan.rows[0].data["buy_price_avg"], 9500);
+        assert_eq!(prev_kan.rows[0].data["sell_price"], 12000);
+
+        // Commit ketiganya lalu uji opname import dengan alias header lama & baru
+        let all_rows: Vec<Value> = prev_en
+            .rows
+            .into_iter()
+            .chain(prev_id.rows)
+            .chain(prev_kan.rows)
+            .map(|r| r.data)
+            .collect();
+        let res = commit_import(
+            &db,
+            &actor,
+            ImportCommitRequest {
+                kind: ImportKind::Products,
+                rows: all_rows,
+                duplicate_strategy: DuplicateStrategy::Skip,
+                auto_create_categories: true,
+                note: None,
+            },
+        )
+        .expect("commit mixed");
+        assert_eq!(res.inserted, 3);
+
+        // Export produk baru harus bisa langsung dibaca ulang oleh preview_import!
+        let exported =
+            export_excel(&db, ExportKind::Products, &ReportFilter::default()).expect("export");
+        let reimport = preview_import(&db, ImportKind::Products, &exported).expect("reimport");
+        assert_eq!(reimport.valid_rows, 3);
+        assert_eq!(reimport.duplicate_rows, 3);
+
+        // Opname alias lama ("SKU / Barcode *") dan baru ("Kode Barang / Barcode *")
+        let op_legacy = "SKU / Barcode *,Stok Fisik *\nLEG-EN-1,11\n";
+        let op_prev_legacy =
+            preview_import(&db, ImportKind::StockOpname, op_legacy.as_bytes()).expect("op legacy");
+        assert_eq!(op_prev_legacy.valid_rows, 1);
+        assert_eq!(op_prev_legacy.rows[0].data["sku"], "LEG-EN-1");
+
+        let op_new = "Kode Barang / Barcode *,Stok Fisik *\nKAN-01,28\n";
+        let op_prev_new =
+            preview_import(&db, ImportKind::StockOpname, op_new.as_bytes()).expect("op new");
+        assert_eq!(op_prev_new.valid_rows, 1);
+        assert_eq!(op_prev_new.rows[0].data["sku"], "KAN-01");
     }
 }

@@ -1,13 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowDownLeft,
-  ArrowUpRight,
-  Banknote,
   Boxes,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   ClipboardCheck,
   Download,
   Eye,
@@ -16,8 +11,8 @@ import {
   ScanLine,
   ScrollText,
   Search,
+  ShoppingBasket,
   Smartphone,
-  Sparkles,
   Trash2,
   Truck,
   X,
@@ -31,7 +26,6 @@ import {
   formatNumber,
   formatRupiah,
   parseCurrencyInput,
-  paymentMethodLabel,
   playBeep,
   toIsoDateInput,
 } from '../lib/format';
@@ -45,17 +39,17 @@ import {
   Dialog,
   EmptyState,
   Input,
+  MetricStrip,
   Pagination,
   RupiahInput,
   Select,
   Skeleton,
   Spinner,
-  StatCard,
   TableContainer,
   Tabs,
 } from '../components/ui';
+import type { MetricStripItem } from '../components/ui';
 import type {
-  CashEntry,
   HppMethod,
   NavRoute,
   Product,
@@ -66,28 +60,26 @@ import type {
   SupplierReorderGroup,
 } from '../types';
 
-type InvTab = 'purchases' | 'ledger' | 'opname' | 'cash';
+type InvTab = 'purchases' | 'ledger' | 'opname' | 'reorder';
 
-const EXPENSE_CATEGORIES = [
-  'Listrik & Air',
-  'Gaji Karyawan',
-  'Plastik & Kemasan',
-  'Sewa Tempat',
-  'Transport / BBM',
-  'Internet & Telepon',
-  'Perawatan & Kebersihan',
-  'Lain-lain',
-];
+function readInventoryHashTab(canManage: boolean): InvTab {
+  if (typeof window !== 'undefined') {
+    const qIdx = window.location.hash.indexOf('?');
+    if (qIdx !== -1) {
+      const t = new URLSearchParams(window.location.hash.slice(qIdx + 1)).get('tab');
+      if (t === 'ledger' || t === 'opname') return t;
+      if (canManage && (t === 'purchases' || t === 'reorder')) return t;
+    }
+  }
+  return canManage ? 'purchases' : 'ledger';
+}
 
-const INCOME_CATEGORIES = [
-  'Pendapatan Jasa',
-  'Bonus Suplier',
-  'Setoran Modal',
-  'Bunga / Cashback',
-  'Lain-lain',
-];
-
-function movementBadge(type: string): { label: string; tone: 'success' | 'danger' | 'warning' | 'info' | 'brand' | 'neutral' } {
+function movementBadge(
+  type: string,
+): {
+  label: string;
+  tone: 'success' | 'danger' | 'warning' | 'info' | 'brand' | 'neutral';
+} {
   switch (type.toUpperCase()) {
     case 'OPENING':
       return { label: 'Stok Awal', tone: 'info' };
@@ -100,11 +92,11 @@ function movementBadge(type: string): { label: string; tone: 'success' | 'danger
     case 'SALE_RETURN':
       return { label: 'Retur Jual', tone: 'brand' };
     case 'PURCHASE':
-      return { label: 'Pembelian / Restock', tone: 'success' };
+      return { label: 'Kulakan', tone: 'success' };
     case 'PURCHASE_VOID':
       return { label: 'Batal Beli', tone: 'warning' };
     case 'OPNAME':
-      return { label: 'Stock Opname', tone: 'info' };
+      return { label: 'Cek Stok Fisik', tone: 'info' };
     case 'ADJUSTMENT_IN':
       return { label: 'Penyesuaian (+)', tone: 'success' };
     case 'ADJUSTMENT_OUT':
@@ -141,7 +133,7 @@ interface ProductSearchPickerProps {
 
 function ProductSearchPicker({
   label,
-  placeholder = 'Ketik nama barang, SKU, atau barcode...',
+  placeholder = 'Ketik nama barang, kode barang, atau barcode...',
   selectedProduct,
   onSelect,
   allowClear = false,
@@ -238,7 +230,7 @@ function ProductSearchPicker({
                   setOpen(false);
                   if (clearOnSelect) setQuery('');
                 }}
-                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[var(--surface-muted)] cursor-pointer"
+                className="flex w-full min-h-10 items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[var(--surface-muted)] cursor-pointer"
               >
                 <div className="min-w-0">
                   <p className="font-bold text-[var(--ink)] truncate">{p.name}</p>
@@ -267,11 +259,23 @@ export default function InventoryPage({
   const wsConnected = useAppStore((s) => s.wsConnected);
   const addToast = useAppStore((s) => s.addToast);
 
-  // RBAC: hide HPP/buy cost & financial diff columns from CASHIER
+  // RBAC: hide Harga Modal & financial diff columns from CASHIER
   const canSeeCost = user?.role !== 'CASHIER';
   const canManage = user?.role !== 'CASHIER';
 
-  const [tab, setTab] = useState<InvTab>(canManage ? 'purchases' : 'ledger');
+  const [tab, setTab] = useState<InvTab>(() => readInventoryHashTab(canManage));
+
+  useEffect(() => {
+    const syncTab = () => {
+      const qIdx = window.location.hash.indexOf('?');
+      if (qIdx === -1) return;
+      const t = new URLSearchParams(window.location.hash.slice(qIdx + 1)).get('tab');
+      if (t === 'ledger' || t === 'opname') setTab(t);
+      else if (canManage && (t === 'purchases' || t === 'reorder')) setTab(t);
+    };
+    window.addEventListener('hashchange', syncTab);
+    return () => window.removeEventListener('hashchange', syncTab);
+  }, [canManage]);
 
   // ===== PURCHASES STATE =====
   const [purSupplierId, setPurSupplierId] = useState('');
@@ -292,7 +296,6 @@ export default function InventoryPage({
   const [purNotes, setPurNotes] = useState('');
   const [purRows, setPurRows] = useState<PurchaseDraftRow[]>([]);
   const [purSaving, setPurSaving] = useState(false);
-  const [reorderOpen, setReorderOpen] = useState(false);
   const [poExporting, setPoExporting] = useState(false);
 
   // ===== LEDGER STATE =====
@@ -323,34 +326,11 @@ export default function InventoryPage({
   const [opCountVal, setOpCountVal] = useState('');
   const [opCountNote, setOpCountNote] = useState('');
   const [opEdits, setOpEdits] = useState<Record<string, string>>({});
+  const [opSavingRowId, setOpSavingRowId] = useState<string | null>(null);
   const [opSaving, setOpSaving] = useState(false);
   const [finalizeConfirmOpen, setFinalizeConfirmOpen] = useState(false);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const opCountInputRef = useRef<HTMLInputElement | null>(null);
-
-  // ===== CASH BOOK STATE =====
-  const [cashType, setCashType] = useState('');
-  const [cashCategory, setCashCategory] = useState('');
-  const [debouncedCashCategory, setDebouncedCashCategory] = useState('');
-  const [cashFrom, setCashFrom] = useState('');
-  const [cashTo, setCashTo] = useState('');
-  const [cashPage, setCashPage] = useState(1);
-
-  useEffect(() => {
-    const t = setTimeout(() => {
-      setDebouncedCashCategory(cashCategory.trim());
-    }, 250);
-    return () => clearTimeout(t);
-  }, [cashCategory]);
-  const [cashModalOpen, setCashModalOpen] = useState(false);
-  const [cashFormType, setCashFormType] = useState<'EXPENSE' | 'INCOME'>('EXPENSE');
-  const [cashFormCat, setCashFormCat] = useState(EXPENSE_CATEGORIES[0] ?? 'Lain-lain');
-  const [cashFormMethod, setCashFormMethod] = useState<'CASH' | 'TRANSFER' | 'QRIS'>('CASH');
-  const [cashFormAmount, setCashFormAmount] = useState('');
-  const [cashFormDate, setCashFormDate] = useState(toIsoDateInput());
-  const [cashFormDesc, setCashFormDesc] = useState('');
-  const [cashSaving, setCashSaving] = useState(false);
-  const [deleteCashTarget, setDeleteCashTarget] = useState<CashEntry | null>(null);
 
   // Shared lookup lists
   const suppliersQuery = useQuery({
@@ -377,18 +357,33 @@ export default function InventoryPage({
   const reorderQuery = useQuery({
     queryKey: ['reorder-suggestions'],
     queryFn: () => api.reports.reorderSuggestions(),
-    enabled: tab === 'purchases' && canManage,
+    enabled: canManage,
+    staleTime: 30_000,
   });
+
+  const reorderTotalItems = useMemo(
+    () => (reorderQuery.data ?? []).reduce((s, g) => s + g.total_items, 0),
+    [reorderQuery.data],
+  );
+
+  const reorderTotalCost = useMemo(
+    () => (reorderQuery.data ?? []).reduce((s, g) => s + g.total_estimated_cost, 0),
+    [reorderQuery.data],
+  );
 
   const handleExportReorderPo = async () => {
     setPoExporting(true);
     try {
       const blob = await api.excel.exportReorderPo();
       downloadBlob(blob, `draft_po_sakutoko_${toIsoDateInput()}.xlsx`);
-      addToast({ title: 'Draft PO Excel diunduh!', description: 'Siap dikirim ke suplier.', tone: 'success' });
+      addToast({
+        title: 'Draft PO Excel diunduh',
+        description: 'Siap dikirim ke suplier.',
+        tone: 'success',
+      });
     } catch (err) {
       addToast({
-        title: 'Gagal export Draft PO',
+        title: 'Gagal mengunduh Draft PO',
         description: err instanceof ApiError ? err.message : undefined,
         tone: 'error',
       });
@@ -420,10 +415,11 @@ export default function InventoryPage({
         expired_date: '',
       })),
     );
-    setPurNotes(`Draft PO otomatis (${group.items.length} item menipis)`);
+    setPurNotes(`Draft kulakan (${group.items.length} barang menipis)`);
+    setTab('purchases');
     setCreatePurOpen(true);
     addToast({
-      title: `Dimuat dari saran restock`,
+      title: 'Dimuat ke form kulakan',
       description: `${group.items.length} barang untuk ${group.supplier_name}.`,
       tone: 'info',
     });
@@ -439,7 +435,7 @@ export default function InventoryPage({
           `${i + 1}. ${it.name} (${it.sku}): *${formatNumber(it.suggested_qty)} ${it.base_unit}*`,
       ),
       '',
-      `Estimasi total: ${formatRupiah(group.total_estimated_cost)}`,
+      `Perkiraan total: ${formatRupiah(group.total_estimated_cost)}`,
       'Mohon konfirmasi ketersediaan & jadwal pengiriman. Terima kasih!',
     ];
     return lines.join('\n');
@@ -472,25 +468,19 @@ export default function InventoryPage({
     enabled: tab === 'opname',
   });
 
+  // Auto-select most recent DRAFT (or first) opname session to prevent blank right pane
+  useEffect(() => {
+    if (tab !== 'opname' || activeOpnameId) return;
+    const list = opnamesQuery.data ?? [];
+    if (list.length === 0) return;
+    const draft = list.find((op) => op.status === 'DRAFT');
+    setActiveOpnameId((draft ?? list[0]).id);
+  }, [tab, activeOpnameId, opnamesQuery.data]);
+
   const activeOpnameQuery = useQuery({
     queryKey: ['opname-detail', activeOpnameId],
     queryFn: () => api.inventory.getOpname(activeOpnameId!),
     enabled: Boolean(activeOpnameId && tab === 'opname'),
-  });
-
-  const cashQuery = useQuery({
-    queryKey: ['cash-entries', cashType, debouncedCashCategory, cashFrom, cashTo, cashPage],
-    queryFn: () =>
-      api.cashEntries.list({
-        entry_type: cashType || undefined,
-        category: debouncedCashCategory || undefined,
-        date_from: cashFrom || undefined,
-        date_to: cashTo || undefined,
-        page: cashPage,
-        page_size: 20,
-      }),
-    enabled: tab === 'cash',
-    placeholderData: keepPreviousData,
   });
 
   // Sync inline opname edits when detail loads
@@ -502,7 +492,7 @@ export default function InventoryPage({
     setOpEdits(map);
   }, [activeOpnameQuery.data?.items]);
 
-  // Realtime WiFi Phone listener during Stock Opname
+  // Realtime WiFi Phone listener during Cek Stok Fisik
   const handleOpnameRealtime = useCallback(
     (ev: RealtimeEvent) => {
       if (tab !== 'opname' || !activeOpnameId) return;
@@ -511,7 +501,7 @@ export default function InventoryPage({
         void queryClient.invalidateQueries({ queryKey: ['opname-detail', activeOpnameId] });
         void queryClient.invalidateQueries({ queryKey: ['opnames'] });
         addToast({
-          title: 'Hitungan opname masuk dari HP',
+          title: 'Hitungan cek stok masuk dari HP',
           description: ev.device_name ? `Dari ${ev.device_name}` : 'Data fisik diperbarui.',
           tone: 'success',
           durationMs: 2500,
@@ -521,11 +511,13 @@ export default function InventoryPage({
         const evProduct = ev.product as ProductDetail | undefined;
         if (evProduct?.id) {
           setOpPickProductId(evProduct.id);
-          setOpPickProductLabel(`${evProduct.name} (Sistem: ${formatNumber(evProduct.stock_qty)} ${evProduct.base_unit})`);
+          setOpPickProductLabel(
+            `${evProduct.name} (Sistem: ${formatNumber(evProduct.stock_qty)} ${evProduct.base_unit})`,
+          );
           setOpCountVal(String(evProduct.stock_qty));
           opCountInputRef.current?.focus();
           addToast({
-            title: `Scan opname dari HP ${ev.device_name || ''}`,
+            title: `Scan dari HP ${ev.device_name || ''}`,
             description: evProduct.name,
             tone: 'info',
             durationMs: 2400,
@@ -535,7 +527,9 @@ export default function InventoryPage({
             .lookupBarcode(ev.barcode)
             .then((res) => {
               setOpPickProductId(res.product.id);
-              setOpPickProductLabel(`${res.product.name} (Sistem: ${formatNumber(res.product.stock_qty)} ${res.product.base_unit})`);
+              setOpPickProductLabel(
+                `${res.product.name} (Sistem: ${formatNumber(res.product.stock_qty)} ${res.product.base_unit})`,
+              );
               setOpCountVal(String(res.product.stock_qty));
               opCountInputRef.current?.focus();
             })
@@ -558,13 +552,31 @@ export default function InventoryPage({
     return { subtotal, disc, tax, grand, paid, debt };
   }, [purRows, purDiscount, purTax, purPayMethod, purPaidInput]);
 
-  // Cash book summary
-  const cashSummary = useMemo(() => {
-    const items = cashQuery.data?.items ?? [];
-    const income = items.filter((e) => e.entry_type === 'INCOME').reduce((s, e) => s + e.amount, 0);
-    const expense = items.filter((e) => e.entry_type === 'EXPENSE').reduce((s, e) => s + e.amount, 0);
-    return { income, expense, net: income - expense };
-  }, [cashQuery.data?.items]);
+  // Purchases page summary for MetricStrip
+  const purchasePageMetrics: MetricStripItem[] = useMemo(() => {
+    const rows = purchasesQuery.data?.items ?? [];
+    const totalVal = rows.reduce((s, r) => s + r.grand_total, 0);
+    const totalDebt = rows.reduce((s, r) => s + r.debt_amount, 0);
+    return [
+      {
+        label: 'Faktur Kulakan',
+        value: formatNumber(purchasesQuery.data?.total ?? 0, 0),
+        sub: `${rows.length} tampil di halaman ini`,
+      },
+      {
+        label: 'Total Kulakan',
+        value: formatRupiah(totalVal),
+        sub: 'Pada halaman ini',
+        tone: 'brand',
+      },
+      {
+        label: 'Sisa Utang Suplier',
+        value: formatRupiah(totalDebt),
+        sub: totalDebt > 0 ? 'Belum lunas pada halaman ini' : 'Lunas semua',
+        tone: totalDebt > 0 ? 'warning' : 'success',
+      },
+    ];
+  }, [purchasesQuery.data]);
 
   // Purchase row builder
   const handleAddPurchaseProduct = async (productId: string) => {
@@ -590,22 +602,22 @@ export default function InventoryPage({
         },
       ]);
     } catch {
-      addToast({ title: 'Gagal memuat detail produk', tone: 'error' });
+      addToast({ title: 'Gagal memuat detail barang', tone: 'error' });
     }
   };
 
   const handleSavePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (purRows.length === 0) {
-      addToast({ title: 'Tambahkan minimal 1 barang pembelian', tone: 'warning' });
+      addToast({ title: 'Tambahkan minimal 1 barang kulakan', tone: 'warning' });
       return;
     }
     if (purRows.some((r) => !Number.isFinite(r.qty) || r.qty <= 0)) {
-      addToast({ title: 'Jumlah (Qty) setiap barang harus lebih dari 0', tone: 'warning' });
+      addToast({ title: 'Jumlah setiap barang harus lebih dari 0', tone: 'warning' });
       return;
     }
     if (purPayMethod === 'DEBT' && !purFormSupId) {
-      addToast({ title: 'Pilih suplier untuk pembelian tempo / hutang', tone: 'warning' });
+      addToast({ title: 'Pilih suplier untuk pembelian tempo / utang', tone: 'warning' });
       return;
     }
     const items: PurchaseItemInput[] = purRows.map((r) => ({
@@ -639,8 +651,8 @@ export default function InventoryPage({
       setPurPaidInput('');
       setPurNotes('');
       addToast({
-        title: `Pembelian ${detail.purchase.purchase_no} tersimpan!`,
-        description: `Stok & HPP (${purHppMethod === 'AVERAGE' ? 'Rata-rata' : 'Terakhir'}) telah diperbarui.`,
+        title: `Kulakan ${detail.purchase.purchase_no} tersimpan`,
+        description: `Stok & Harga Modal (${purHppMethod === 'AVERAGE' ? 'Rata-rata' : 'Terakhir'}) telah diperbarui.`,
         tone: 'success',
       });
       void queryClient.invalidateQueries({ queryKey: ['purchases'] });
@@ -653,7 +665,7 @@ export default function InventoryPage({
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (err) {
       addToast({
-        title: 'Gagal menyimpan pembelian',
+        title: 'Gagal menyimpan kulakan',
         description: err instanceof ApiError ? err.message : undefined,
         tone: 'error',
       });
@@ -666,7 +678,7 @@ export default function InventoryPage({
   const handleAdjustStock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjProductId) {
-      addToast({ title: 'Pilih produk terlebih dahulu', tone: 'warning' });
+      addToast({ title: 'Pilih barang terlebih dahulu', tone: 'warning' });
       return;
     }
     const rawQty = parseFloat(adjQty) || 0;
@@ -723,11 +735,15 @@ export default function InventoryPage({
       setNewOpnameOpen(false);
       setOpTitle('');
       setOpNotes('');
-      addToast({ title: 'Sesi stock opname dibuka', description: detail.opname.opname_no, tone: 'success' });
+      addToast({
+        title: 'Sesi cek stok fisik dibuka',
+        description: detail.opname.opname_no,
+        tone: 'success',
+      });
       void queryClient.invalidateQueries({ queryKey: ['opnames'] });
     } catch (err) {
       addToast({
-        title: 'Gagal membuat opname',
+        title: 'Gagal membuat sesi cek stok',
         description: err instanceof ApiError ? err.message : undefined,
         tone: 'error',
       });
@@ -744,7 +760,9 @@ export default function InventoryPage({
       const res = await api.products.lookupBarcode(code);
       playBeep('scan');
       setOpPickProductId(res.product.id);
-      setOpPickProductLabel(`${res.product.name} (Sistem: ${formatNumber(res.product.stock_qty)} ${res.product.base_unit})`);
+      setOpPickProductLabel(
+        `${res.product.name} (Sistem: ${formatNumber(res.product.stock_qty)} ${res.product.base_unit})`,
+      );
       setOpCountVal(String(res.product.stock_qty));
       setOpScanInput('');
       opCountInputRef.current?.focus();
@@ -765,13 +783,19 @@ export default function InventoryPage({
     }
   };
 
-  const handleSaveOpnameCount = async (productId: string, countedQty: number, notes?: string) => {
+  const handleSaveOpnameCount = async (
+    productId: string,
+    countedQty: number,
+    notes?: string,
+    inlineRow = false,
+  ) => {
     if (!activeOpnameId || !productId) return;
     if (!Number.isFinite(countedQty) || countedQty < 0) {
       addToast({ title: 'Jumlah fisik tidak boleh negatif', tone: 'warning' });
       return;
     }
-    setOpSaving(true);
+    if (inlineRow) setOpSavingRowId(productId);
+    else setOpSaving(true);
     try {
       await api.inventory.upsertOpnameCount(activeOpnameId, {
         product_id: productId,
@@ -779,10 +803,12 @@ export default function InventoryPage({
         notes: notes?.trim() || undefined,
       });
       playBeep('click');
-      setOpCountNote('');
-      setOpCountVal('');
-      setOpPickProductId('');
-      setOpPickProductLabel('');
+      if (!inlineRow) {
+        setOpCountNote('');
+        setOpCountVal('');
+        setOpPickProductId('');
+        setOpPickProductLabel('');
+      }
       void queryClient.invalidateQueries({ queryKey: ['opname-detail', activeOpnameId] });
       void queryClient.invalidateQueries({ queryKey: ['opnames'] });
     } catch (err) {
@@ -792,7 +818,8 @@ export default function InventoryPage({
         tone: 'error',
       });
     } finally {
-      setOpSaving(false);
+      if (inlineRow) setOpSavingRowId(null);
+      else setOpSaving(false);
     }
   };
 
@@ -804,7 +831,7 @@ export default function InventoryPage({
       setFinalizeConfirmOpen(false);
       playBeep('success');
       addToast({
-        title: 'Stock Opname Difinalisasi!',
+        title: 'Cek Stok Fisik selesai',
         description: 'Seluruh selisih telah diterapkan ke stok & kartu stok.',
         tone: 'success',
       });
@@ -818,7 +845,7 @@ export default function InventoryPage({
       void queryClient.invalidateQueries({ queryKey: ['stock-movements'] });
     } catch (err) {
       addToast({
-        title: 'Gagal finalisasi opname',
+        title: 'Gagal menyelesaikan cek stok',
         description: err instanceof ApiError ? err.message : undefined,
         tone: 'error',
       });
@@ -833,12 +860,12 @@ export default function InventoryPage({
     try {
       await api.inventory.cancelOpname(activeOpnameId);
       setCancelConfirmOpen(false);
-      addToast({ title: 'Sesi opname dibatalkan', tone: 'info' });
+      addToast({ title: 'Sesi cek stok dibatalkan', tone: 'info' });
       void queryClient.invalidateQueries({ queryKey: ['opname-detail', activeOpnameId] });
       void queryClient.invalidateQueries({ queryKey: ['opnames'] });
     } catch (err) {
       addToast({
-        title: 'Gagal membatalkan opname',
+        title: 'Gagal membatalkan sesi cek stok',
         description: err instanceof ApiError ? err.message : undefined,
         tone: 'error',
       });
@@ -847,257 +874,71 @@ export default function InventoryPage({
     }
   };
 
-  // Cash entry handlers
-  const handleSaveCashEntry = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const amount = parseCurrencyInput(cashFormAmount);
-    if (amount <= 0) {
-      addToast({ title: 'Nominal harus lebih dari Rp 0', tone: 'warning' });
-      return;
-    }
-    setCashSaving(true);
-    try {
-      await api.cashEntries.create({
-        entry_type: cashFormType,
-        category: cashFormCat,
-        amount,
-        payment_method: cashFormMethod,
-        entry_date: cashFormDate || undefined,
-        description: cashFormDesc.trim() || undefined,
-      });
-      setCashModalOpen(false);
-      setCashFormAmount('');
-      setCashFormDesc('');
-      playBeep('success');
-      addToast({ title: 'Catatan kas disimpan', tone: 'success' });
-      void queryClient.invalidateQueries({ queryKey: ['cash-entries'] });
-      void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
-      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-    } catch (err) {
-      addToast({
-        title: 'Gagal menyimpan catatan kas',
-        description: err instanceof ApiError ? err.message : undefined,
-        tone: 'error',
-      });
-    } finally {
-      setCashSaving(false);
-    }
-  };
-
-  const handleConfirmDeleteCash = async () => {
-    if (!deleteCashTarget) return;
-    try {
-      await api.cashEntries.remove(deleteCashTarget.id);
-      setDeleteCashTarget(null);
-      addToast({ title: 'Catatan kas dihapus', tone: 'info' });
-      void queryClient.invalidateQueries({ queryKey: ['cash-entries'] });
-      void queryClient.invalidateQueries({ queryKey: ['active-shift'] });
-      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-    } catch (err) {
-      addToast({
-        title: 'Gagal menghapus catatan kas',
-        description: err instanceof ApiError ? err.message : undefined,
-        tone: 'error',
-      });
-    }
-  };
-
   const activeOpname = activeOpnameQuery.data;
+  const opnameList = opnamesQuery.data ?? [];
+
+  const reorderMetrics: MetricStripItem[] = useMemo(
+    () => [
+      {
+        label: 'Barang Menipis',
+        value: formatNumber(reorderTotalItems, 0),
+        sub: 'Di bawah stok minimum',
+        tone: reorderTotalItems > 0 ? 'warning' : 'success',
+      },
+      {
+        label: 'Suplier Terkait',
+        value: formatNumber((reorderQuery.data ?? []).length, 0),
+        sub: 'Kelompok pesanan kulakan',
+      },
+      {
+        label: 'Perkiraan Biaya Kulakan',
+        value: formatRupiah(reorderTotalCost),
+        sub: 'Berdasarkan harga beli terakhir',
+        tone: 'brand',
+      },
+    ],
+    [reorderTotalItems, reorderQuery.data, reorderTotalCost],
+  );
 
   return (
     <div className="space-y-4">
+      {/* Compact Tabs & Contextual Action Bar (no duplicate h1) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-[var(--ink)] tracking-tight">
-            Stok, Pembelian & Kas Operasional
-          </h1>
-          <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-            Pembelian suplier, kartu stok, stock opname, dan kas harian.
-          </p>
-        </div>
-        {onNavigate && tab === 'opname' && (
-          <Button variant="outline" size="sm" onClick={() => onNavigate('wifi')}>
-            <Smartphone className="h-4 w-4 mr-1" />
-            Hubungkan HP Opname
-          </Button>
-        )}
-      </div>
+        <Tabs<InvTab>
+          ariaLabel="Modul stok dan kulakan"
+          value={tab}
+          onChange={setTab}
+          tabs={[
+            ...(canManage
+              ? [
+                  {
+                    id: 'purchases' as const,
+                    label: 'Kulakan / Pembelian',
+                    icon: <Truck className="h-4 w-4" />,
+                  },
+                ]
+              : []),
+            { id: 'ledger', label: 'Kartu Stok', icon: <ScrollText className="h-4 w-4" /> },
+            {
+              id: 'opname',
+              label: 'Cek Stok Fisik (Opname)',
+              icon: <ClipboardCheck className="h-4 w-4" />,
+            },
+            ...(canManage
+              ? [
+                  {
+                    id: 'reorder' as const,
+                    label: 'Saran Belanja',
+                    icon: <ShoppingBasket className="h-4 w-4" />,
+                    badge: reorderTotalItems || undefined,
+                  },
+                ]
+              : []),
+          ]}
+        />
 
-      <Tabs<InvTab>
-        ariaLabel="Modul stok dan pembelian"
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          ...(canManage
-            ? [{ id: 'purchases' as const, label: 'Pembelian / Restock', icon: <Truck className="h-4 w-4" /> }]
-            : []),
-          { id: 'ledger', label: 'Kartu Stok', icon: <ScrollText className="h-4 w-4" /> },
-          { id: 'opname', label: 'Stock Opname', icon: <ClipboardCheck className="h-4 w-4" /> },
-          { id: 'cash', label: 'Buku Kas Operasional', icon: <Banknote className="h-4 w-4" /> },
-        ]}
-      />
-
-      {/* ===== TAB 1: PEMBELIAN / RESTOCK ===== */}
-      {tab === 'purchases' && canManage && (
-        <div className="space-y-3">
-          {/* Smart Reorder PO Suggestions Card */}
-          <Card padding="sm" className="border-[var(--brand)]/30 bg-[var(--brand-soft)]/25 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setReorderOpen((v) => !v)}
-                className="flex items-center gap-2 text-left cursor-pointer"
-              >
-                <Sparkles className="h-4.5 w-4.5 text-[var(--brand)] shrink-0" aria-hidden="true" />
-                <div>
-                  <span className="text-sm font-extrabold text-[var(--ink)]">
-                    Saran Restock Otomatis (Draft PO)
-                  </span>
-                  <span className="ml-2 inline-flex items-center rounded-full bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--brand)] tabular-nums">
-                    {(reorderQuery.data ?? []).reduce((s, g) => s + g.total_items, 0)} item menipis
-                  </span>
-                </div>
-                {reorderOpen ? (
-                  <ChevronUp className="h-4 w-4 text-[var(--ink-muted)]" aria-hidden="true" />
-                ) : (
-                  <ChevronDown className="h-4 w-4 text-[var(--ink-muted)]" aria-hidden="true" />
-                )}
-              </button>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  loading={poExporting}
-                  disabled={(reorderQuery.data ?? []).length === 0}
-                  leftIcon={<Download className="h-3.5 w-3.5" />}
-                  onClick={() => void handleExportReorderPo()}
-                >
-                  Export Draft PO (.xlsx)
-                </Button>
-              </div>
-            </div>
-
-            {reorderOpen && (
-              reorderQuery.isLoading ? (
-                <div className="py-4 flex justify-center">
-                  <Spinner size="sm" label="Menganalisis stok menipis..." />
-                </div>
-              ) : (reorderQuery.data ?? []).length === 0 ? (
-                <p className="text-xs text-[var(--ink-muted)] pb-1">
-                  Semua stok produk aman di atas batas minimum! Tidak ada saran restock saat ini.
-                </p>
-              ) : (
-                <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-                  {(reorderQuery.data ?? []).map((group) => (
-                    <div
-                      key={group.supplier_id ?? group.supplier_name}
-                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-sm font-extrabold text-[var(--ink)] truncate">
-                            {group.supplier_name}
-                          </p>
-                          <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
-                            {group.total_items} item · Est.{' '}
-                            <strong className="text-[var(--brand)]">
-                              {formatRupiah(group.total_estimated_cost)}
-                            </strong>
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {Boolean(group.supplier_id) && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              leftIcon={<MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />}
-                              onClick={() => {
-                                const url = buildWaShareUrl(
-                                  group.supplier_phone,
-                                  buildSupplierPoWaText(group),
-                                );
-                                window.open(url, '_blank', 'noopener,noreferrer');
-                              }}
-                            >
-                              Pesan WA
-                            </Button>
-                          )}
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            onClick={() => handleLoadSuggestionToPurchase(group)}
-                          >
-                            Muat ke Form Pembelian
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="max-h-72 overflow-y-auto divide-y divide-[var(--border)] text-xs border-t border-[var(--border)] pt-1">
-                        {group.items.map((it) => (
-                          <div key={it.product_id} className="py-1 flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <span className="font-semibold text-[var(--ink)] truncate block">{it.name}</span>
-                              <span className="text-[10px] text-[var(--ink-subtle)] tabular-nums">
-                                Sisa {formatNumber(it.stock_qty)} / Min {formatNumber(it.min_stock)} {it.base_unit}
-                              </span>
-                            </div>
-                            <div className="text-right shrink-0 tabular-nums">
-                              <span className="font-bold text-[var(--brand)]">
-                                +{formatNumber(it.suggested_qty)} {it.base_unit}
-                              </span>
-                              <span className="block text-[10px] text-[var(--ink-muted)]">
-                                {formatRupiah(it.estimated_cost)}
-                              </span>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )
-            )}
-          </Card>
-
-          <Card padding="sm" className="flex flex-wrap items-end justify-between gap-3">
-            <div className="flex flex-wrap items-end gap-2.5">
-              <Select
-                label="Filter Suplier"
-                value={purSupplierId}
-                onChange={(e) => {
-                  setPurSupplierId(e.target.value);
-                  setPurPage(1);
-                }}
-                wrapperClassName="w-52"
-              >
-                <option value="">Semua Suplier</option>
-                {(suppliersQuery.data ?? []).map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </Select>
-              <Input
-                label="Dari Tanggal"
-                type="date"
-                value={purFrom}
-                onChange={(e) => {
-                  setPurFrom(e.target.value);
-                  setPurPage(1);
-                }}
-                wrapperClassName="w-40"
-              />
-              <Input
-                label="Sampai Tanggal"
-                type="date"
-                value={purTo}
-                onChange={(e) => {
-                  setPurTo(e.target.value);
-                  setPurPage(1);
-                }}
-                wrapperClassName="w-40"
-              />
-            </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {tab === 'purchases' && canManage && (
             <Button
               leftIcon={<Plus className="h-4 w-4" />}
               onClick={() => {
@@ -1105,8 +946,83 @@ export default function InventoryPage({
                 setCreatePurOpen(true);
               }}
             >
-              Catat Pembelian Baru
+              Catat Kulakan
             </Button>
+          )}
+          {tab === 'ledger' && canManage && (
+            <Button
+              variant="outline"
+              leftIcon={<Boxes className="h-4 w-4" />}
+              onClick={() => setAdjustOpen(true)}
+            >
+              Sesuaikan Stok
+            </Button>
+          )}
+          {tab === 'opname' && onNavigate && (
+            <Button
+              variant="outline"
+              leftIcon={<Smartphone className="h-4 w-4" />}
+              onClick={() => onNavigate('wifi')}
+            >
+              Sambung HP
+            </Button>
+          )}
+          {tab === 'reorder' && canManage && (
+            <Button
+              variant="outline"
+              loading={poExporting}
+              disabled={(reorderQuery.data ?? []).length === 0}
+              leftIcon={<Download className="h-4 w-4" />}
+              onClick={() => void handleExportReorderPo()}
+            >
+              Unduh Draft PO (.xlsx)
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* ===== TAB 1: KULAKAN / PEMBELIAN ===== */}
+      {tab === 'purchases' && canManage && (
+        <div className="space-y-4">
+          <MetricStrip items={purchasePageMetrics} />
+
+          <Card padding="sm" className="flex flex-wrap items-end gap-2.5">
+            <Select
+              label="Filter Suplier"
+              value={purSupplierId}
+              onChange={(e) => {
+                setPurSupplierId(e.target.value);
+                setPurPage(1);
+              }}
+              wrapperClassName="w-52"
+            >
+              <option value="">Semua Suplier</option>
+              {(suppliersQuery.data ?? []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </Select>
+            <Input
+              label="Dari Tanggal"
+              type="date"
+              value={purFrom}
+              onChange={(e) => {
+                setPurFrom(e.target.value);
+                setPurPage(1);
+              }}
+              wrapperClassName="w-40"
+            />
+            <Input
+              label="Sampai Tanggal"
+              type="date"
+              value={purTo}
+              onChange={(e) => {
+                setPurTo(e.target.value);
+                setPurPage(1);
+              }}
+              wrapperClassName="w-40"
+            />
           </Card>
 
           <Card padding="none" className="overflow-hidden">
@@ -1114,7 +1030,7 @@ export default function InventoryPage({
               <div className="p-6">
                 <EmptyState
                   icon={<Truck className="h-6 w-6" />}
-                  title="Gagal memuat riwayat pembelian"
+                  title="Gagal memuat riwayat kulakan"
                   description={
                     purchasesQuery.error instanceof Error
                       ? purchasesQuery.error.message
@@ -1137,20 +1053,31 @@ export default function InventoryPage({
               <div className="p-6">
                 <EmptyState
                   icon={<Truck className="h-6 w-6" />}
-                  title="Belum ada riwayat pembelian"
-                  description="Catat faktur pembelian dari suplier agar stok bertambah dan HPP terhitung otomatis."
+                  title="Belum ada riwayat kulakan"
+                  description="Catat faktur pembelian dari suplier agar stok bertambah dan Harga Modal terhitung otomatis."
+                  action={
+                    <Button
+                      leftIcon={<Plus className="h-4 w-4" />}
+                      onClick={() => {
+                        setPurHppMethod(store?.hpp_method ?? 'AVERAGE');
+                        setCreatePurOpen(true);
+                      }}
+                    >
+                      Catat Kulakan Pertama
+                    </Button>
+                  }
                 />
               </div>
             ) : (
               <>
-                <TableContainer ariaLabel="Tabel riwayat pembelian" className="border-0 rounded-none">
+                <TableContainer ariaLabel="Tabel riwayat kulakan" className="border-0 rounded-none">
                   <thead>
                     <tr>
-                      <th>No. Pembelian / Ref</th>
+                      <th>No. Kulakan / Ref</th>
                       <th>Suplier</th>
-                      <th>HPP / Bayar</th>
+                      <th>Modal / Bayar</th>
                       <th className="text-right">Total</th>
-                      <th className="text-right">Sisa Hutang</th>
+                      <th className="text-right">Sisa Utang</th>
                       <th>Tanggal</th>
                       <th className="text-right">Detail</th>
                     </tr>
@@ -1161,13 +1088,19 @@ export default function InventoryPage({
                         <td>
                           <p className="font-mono text-xs font-bold">{p.purchase_no}</p>
                           {p.invoice_ref && (
-                            <p className="text-[11px] text-[var(--ink-subtle)]">Ref: {p.invoice_ref}</p>
+                            <p className="text-[11px] text-[var(--ink-subtle)]">
+                              Ref: {p.invoice_ref}
+                            </p>
                           )}
                         </td>
-                        <td className="text-xs font-semibold">{p.supplier_name || 'Tanpa Suplier'}</td>
+                        <td className="text-xs font-semibold">
+                          {p.supplier_name || 'Tanpa Suplier'}
+                        </td>
                         <td>
                           <div className="flex flex-wrap gap-1">
-                            <Badge tone="neutral">{p.hpp_method === 'AVERAGE' ? 'Rata-rata' : 'Terakhir'}</Badge>
+                            <Badge tone="neutral">
+                              {p.hpp_method === 'AVERAGE' ? 'Rata-rata' : 'Terakhir'}
+                            </Badge>
                             <Badge tone={p.payment_method === 'DEBT' ? 'warning' : 'success'}>
                               {p.payment_method === 'DEBT'
                                 ? 'Tempo'
@@ -1225,70 +1158,63 @@ export default function InventoryPage({
         </div>
       )}
 
-      {/* ===== TAB 2: KARTU STOK / LEDGER ===== */}
+      {/* ===== TAB 2: KARTU STOK ===== */}
       {tab === 'ledger' && (
-        <div className="space-y-3">
-          <Card padding="sm" className="flex flex-wrap items-end justify-between gap-3">
-            <div className="flex flex-wrap items-end gap-2.5">
-              <ProductSearchPicker
-                label="Filter Barang"
-                placeholder="Semua barang (ketik untuk cari...)"
-                allowClear
-                selectedProduct={ledProductId ? { id: ledProductId, label: ledProductLabel } : null}
-                onSelect={(p) => {
-                  setLedProductId(p?.id ?? '');
-                  setLedProductLabel(p ? `${p.name} (${p.sku})` : '');
-                  setLedPage(1);
-                }}
-                wrapperClassName="w-64"
-              />
-              <Select
-                label="Jenis Pergerakan"
-                value={ledType}
-                onChange={(e) => {
-                  setLedType(e.target.value);
-                  setLedPage(1);
-                }}
-                wrapperClassName="w-48"
-              >
-                <option value="">Semua Jenis</option>
-                <option value="OPENING">Stok Awal</option>
-                <option value="SALE">Penjualan</option>
-                <option value="SALE_BUNDLE">Paket Terjual</option>
-                <option value="SALE_VOID">Batal Penjualan</option>
-                <option value="SALE_RETURN">Retur Penjualan</option>
-                <option value="PURCHASE">Pembelian / Restock</option>
-                <option value="OPNAME">Stock Opname</option>
-                <option value="ADJUSTMENT_IN">Penyesuaian (+)</option>
-                <option value="ADJUSTMENT_OUT">Penyesuaian (-)</option>
-                <option value="IMPORT">Import Excel</option>
-              </Select>
-              <Input
-                label="Dari"
-                type="date"
-                value={ledFrom}
-                onChange={(e) => {
-                  setLedFrom(e.target.value);
-                  setLedPage(1);
-                }}
-                wrapperClassName="w-36"
-              />
-              <Input
-                label="Sampai"
-                type="date"
-                value={ledTo}
-                onChange={(e) => {
-                  setLedTo(e.target.value);
-                  setLedPage(1);
-                }}
-                wrapperClassName="w-36"
-              />
-            </div>
-            {canManage && (
-              <Button variant="outline" leftIcon={<Boxes className="h-4 w-4" />} onClick={() => setAdjustOpen(true)}>
-                Penyesuaian Manual
-              </Button>
-            )}
+        <div className="space-y-4">
+          <Card padding="sm" className="flex flex-wrap items-end gap-2.5">
+            <ProductSearchPicker
+              label="Filter Barang"
+              placeholder="Semua barang (ketik untuk cari...)"
+              allowClear
+              selectedProduct={ledProductId ? { id: ledProductId, label: ledProductLabel } : null}
+              onSelect={(p) => {
+                setLedProductId(p?.id ?? '');
+                setLedProductLabel(p ? `${p.name} (${p.sku})` : '');
+                setLedPage(1);
+              }}
+              wrapperClassName="w-64"
+            />
+            <Select
+              label="Jenis Pergerakan"
+              value={ledType}
+              onChange={(e) => {
+                setLedType(e.target.value);
+                setLedPage(1);
+              }}
+              wrapperClassName="w-48"
+            >
+              <option value="">Semua Jenis</option>
+              <option value="OPENING">Stok Awal</option>
+              <option value="SALE">Penjualan</option>
+              <option value="SALE_BUNDLE">Paket Terjual</option>
+              <option value="SALE_VOID">Batal Jual</option>
+              <option value="SALE_RETURN">Retur Jual</option>
+              <option value="PURCHASE">Kulakan</option>
+              <option value="OPNAME">Cek Stok Fisik</option>
+              <option value="ADJUSTMENT_IN">Penyesuaian (+)</option>
+              <option value="ADJUSTMENT_OUT">Penyesuaian (-)</option>
+              <option value="IMPORT">Import Excel</option>
+            </Select>
+            <Input
+              label="Dari"
+              type="date"
+              value={ledFrom}
+              onChange={(e) => {
+                setLedFrom(e.target.value);
+                setLedPage(1);
+              }}
+              wrapperClassName="w-36"
+            />
+            <Input
+              label="Sampai"
+              type="date"
+              value={ledTo}
+              onChange={(e) => {
+                setLedTo(e.target.value);
+                setLedPage(1);
+              }}
+              wrapperClassName="w-36"
+            />
           </Card>
 
           <Card padding="none" className="overflow-hidden">
@@ -1320,20 +1246,23 @@ export default function InventoryPage({
                 <EmptyState
                   icon={<ScrollText className="h-6 w-6" />}
                   title="Belum ada mutasi stok"
-                  description="Setiap transaksi penjualan, pembelian, retur, opname, dan penyesuaian tercatat otomatis di sini."
+                  description="Setiap transaksi penjualan, kulakan, retur, cek stok fisik, dan penyesuaian tercatat otomatis di sini."
                 />
               </div>
             ) : (
               <>
-                <TableContainer ariaLabel="Kartu stok dan mutasi barang" className="border-0 rounded-none">
+                <TableContainer
+                  ariaLabel="Kartu stok dan mutasi barang"
+                  className="border-0 rounded-none"
+                >
                   <thead>
                     <tr>
                       <th>Waktu</th>
-                      <th>Produk</th>
+                      <th>Barang</th>
                       <th>Jenis</th>
-                      <th className="text-right">Saldo (Sebelum → Δ → Sesudah)</th>
-                      {canSeeCost && <th className="text-right">HPP</th>}
-                      <th>Referensi</th>
+                      <th className="text-right">Saldo (Sebelum / Ubah / Akhir)</th>
+                      {canSeeCost && <th className="text-right">Harga Modal</th>}
+                      <th>No. Referensi</th>
                       <th>Petugas / Catatan</th>
                     </tr>
                   </thead>
@@ -1347,13 +1276,17 @@ export default function InventoryPage({
                           </td>
                           <td>
                             <p className="text-xs font-bold text-[var(--ink)]">{m.product_name}</p>
-                            <p className="font-mono text-[10px] text-[var(--ink-subtle)]">{m.product_sku}</p>
+                            <p className="font-mono text-[10px] text-[var(--ink-subtle)]">
+                              {m.product_sku}
+                            </p>
                           </td>
                           <td>
                             <Badge tone={badge.tone}>{badge.label}</Badge>
                           </td>
                           <td className="text-right text-xs font-mono tabular-nums whitespace-nowrap">
-                            <span className="text-[var(--ink-muted)]">{formatNumber(m.qty_before)}</span>
+                            <span className="text-[var(--ink-muted)]">
+                              {formatNumber(m.qty_before)}
+                            </span>
                             <span className="mx-1 text-[var(--ink-subtle)]">→</span>
                             <span
                               className={cn(
@@ -1361,7 +1294,9 @@ export default function InventoryPage({
                                 m.qty_delta >= 0 ? 'text-[var(--success)]' : 'text-[var(--danger)]',
                               )}
                             >
-                              {m.qty_delta >= 0 ? `+${formatNumber(m.qty_delta)}` : formatNumber(m.qty_delta)}
+                              {m.qty_delta >= 0
+                                ? `+${formatNumber(m.qty_delta)}`
+                                : formatNumber(m.qty_delta)}
                             </span>
                             <span className="mx-1 text-[var(--ink-subtle)]">→</span>
                             <strong className="text-[var(--ink)]">
@@ -1379,7 +1314,9 @@ export default function InventoryPage({
                           <td className="text-xs">
                             <span className="font-semibold text-[var(--ink)]">{m.user_name}</span>
                             {m.notes && (
-                              <span className="block text-[11px] text-[var(--ink-muted)]">{m.notes}</span>
+                              <span className="block text-[11px] text-[var(--ink-muted)]">
+                                {m.notes}
+                              </span>
                             )}
                           </td>
                         </tr>
@@ -1401,40 +1338,54 @@ export default function InventoryPage({
         </div>
       )}
 
-      {/* ===== TAB 3: STOCK OPNAME ===== */}
+      {/* ===== TAB 3: CEK STOK FISIK (OPNAME) ===== */}
       {tab === 'opname' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Left: Sessions list */}
-          <div className="lg:col-span-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-extrabold text-[var(--ink)]">Sesi Opname</h2>
-              <Button
-                size="sm"
-                leftIcon={<Plus className="h-3.5 w-3.5" />}
-                onClick={() => {
-                  setOpTitle(`Opname ${toIsoDateInput()}`);
-                  setOpNotes('');
-                  setNewOpnameOpen(true);
-                }}
-              >
-                Sesi Baru
-              </Button>
-            </div>
-
-            {opnamesQuery.isLoading ? (
-              <div className="space-y-2">
-                <Skeleton className="h-20" />
-                <Skeleton className="h-20" />
+        opnamesQuery.isLoading ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <Skeleton className="lg:col-span-4 h-48 rounded-2xl" />
+            <Skeleton className="lg:col-span-8 h-64 rounded-2xl" />
+          </div>
+        ) : opnameList.length === 0 ? (
+          <Card className="py-10">
+            <EmptyState
+              icon={<ClipboardCheck className="h-7 w-7" />}
+              title="Belum ada sesi Cek Stok Fisik"
+              description="Mulai sesi untuk mencocokkan stok fisik di rak dengan catatan komputer, baik secara manual maupun scan langsung dari HP."
+              action={
+                <Button
+                  leftIcon={<Plus className="h-4 w-4" />}
+                  onClick={() => {
+                    setOpTitle(`Cek Stok ${toIsoDateInput()}`);
+                    setOpNotes('');
+                    setNewOpnameOpen(true);
+                  }}
+                >
+                  Mulai Sesi Baru
+                </Button>
+              }
+            />
+          </Card>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Left: Sessions list */}
+            <div className="lg:col-span-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-extrabold text-[var(--ink)]">Sesi Cek Stok</h2>
+                <Button
+                  size="sm"
+                  leftIcon={<Plus className="h-3.5 w-3.5" />}
+                  onClick={() => {
+                    setOpTitle(`Cek Stok ${toIsoDateInput()}`);
+                    setOpNotes('');
+                    setNewOpnameOpen(true);
+                  }}
+                >
+                  Sesi Baru
+                </Button>
               </div>
-            ) : (opnamesQuery.data ?? []).length === 0 ? (
-              <EmptyState
-                icon={<ClipboardCheck className="h-6 w-6" />}
-                title="Belum ada sesi opname"
-                description="Mulai sesi untuk mencocokkan stok fisik rak dengan data komputer."
-              />
-            ) : (
+
               <div className="space-y-2">
-                {(opnamesQuery.data ?? []).map((op: StockOpname) => {
+                {opnameList.map((op: StockOpname) => {
                   const selected = activeOpnameId === op.id;
                   return (
                     <button
@@ -1442,7 +1393,7 @@ export default function InventoryPage({
                       type="button"
                       onClick={() => setActiveOpnameId(op.id)}
                       className={cn(
-                        'w-full text-left rounded-xl border p-3 transition-all cursor-pointer',
+                        'w-full text-left rounded-xl border p-3.5 transition-all cursor-pointer',
                         selected
                           ? 'border-[var(--brand)] bg-[var(--brand-soft)]/70 shadow-xs'
                           : 'border-[var(--border)] bg-[var(--surface)] hover:border-[var(--brand)]/60',
@@ -1450,8 +1401,12 @@ export default function InventoryPage({
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <p className="text-xs font-extrabold text-[var(--ink)] truncate">{op.title}</p>
-                          <p className="font-mono text-[10px] text-[var(--ink-subtle)]">{op.opname_no}</p>
+                          <p className="text-xs font-extrabold text-[var(--ink)] truncate">
+                            {op.title}
+                          </p>
+                          <p className="font-mono text-[10px] text-[var(--ink-subtle)]">
+                            {op.opname_no}
+                          </p>
                         </div>
                         <Badge
                           tone={
@@ -1466,11 +1421,11 @@ export default function InventoryPage({
                             ? 'Selesai'
                             : op.status === 'CANCELLED'
                               ? 'Batal'
-                              : 'Draft'}
+                              : 'Berjalan'}
                         </Badge>
                       </div>
                       <div className="mt-2 flex flex-wrap items-center justify-between text-[11px] text-[var(--ink-muted)] tabular-nums">
-                        <span>{op.total_items} item dihitung</span>
+                        <span>{op.total_items} barang dihitung</span>
                         <span
                           className={cn(
                             'font-bold',
@@ -1490,474 +1445,440 @@ export default function InventoryPage({
                   );
                 })}
               </div>
-            )}
-          </div>
+            </div>
 
-          {/* Right: Active Opname Workspace */}
-          <div className="lg:col-span-8">
-            {!activeOpnameId ? (
-              <Card className="py-12">
-                <EmptyState
-                  icon={<ScanLine className="h-7 w-7" />}
-                  title="Pilih atau buat sesi Stock Opname"
-                  description="Anda bisa input manual cepat, scan USB barcode, atau scan langsung dari HP melalui WiFi lokal!"
-                />
-              </Card>
-            ) : activeOpnameQuery.isLoading ? (
-              <Card className="py-14 flex justify-center">
-                <Spinner label="Memuat sesi opname..." />
-              </Card>
-            ) : activeOpname ? (
-              <Card padding="md" className="space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] pb-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="text-base font-extrabold text-[var(--ink)]">
-                        {activeOpname.opname.title}
-                      </h3>
-                      <Badge
-                        tone={
-                          activeOpname.opname.status === 'FINALIZED'
+            {/* Right: Active Opname Workspace */}
+            <div className="lg:col-span-8 space-y-4">
+              {activeOpnameQuery.isLoading ? (
+                <Card className="py-14 flex justify-center">
+                  <Spinner label="Memuat sesi cek stok..." />
+                </Card>
+              ) : activeOpname ? (
+                <>
+                  <MetricStrip
+                    items={[
+                      {
+                        label: 'Barang Dihitung',
+                        value: formatNumber(activeOpname.items.length, 0),
+                        sub: activeOpname.opname.opname_no,
+                      },
+                      {
+                        label: 'Selisih Jumlah',
+                        value: `${activeOpname.opname.total_diff_qty > 0 ? '+' : ''}${formatNumber(activeOpname.opname.total_diff_qty)}`,
+                        tone:
+                          activeOpname.opname.total_diff_qty === 0
                             ? 'success'
-                            : activeOpname.opname.status === 'CANCELLED'
-                              ? 'neutral'
-                              : 'warning'
-                        }
-                      >
-                        {activeOpname.opname.status === 'FINALIZED'
-                          ? 'Sudah Difinalisasi'
-                          : activeOpname.opname.status === 'CANCELLED'
-                            ? 'Dibatalkan'
-                            : 'Draft (Berjalan)'}
-                      </Badge>
-                    </div>
-                    <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                      {activeOpname.opname.opname_no} · {activeOpname.items.length} item · Total selisih qty:{' '}
-                      <strong className="tabular-nums">
-                        {activeOpname.opname.total_diff_qty > 0 ? '+' : ''}
-                        {formatNumber(activeOpname.opname.total_diff_qty)}
-                      </strong>
-                      {canSeeCost && (
-                        <>
-                          {' '}· Nilai selisih:{' '}
-                          <strong className="tabular-nums">
-                            {formatRupiah(activeOpname.opname.total_diff_value)}
-                          </strong>
-                        </>
-                      )}
-                    </p>
-                  </div>
+                            : activeOpname.opname.total_diff_qty < 0
+                              ? 'danger'
+                              : 'brand',
+                      },
+                      ...(canSeeCost
+                        ? [
+                            {
+                              label: 'Nilai Selisih',
+                              value: formatRupiah(activeOpname.opname.total_diff_value),
+                              tone: (
+                                activeOpname.opname.total_diff_value === 0
+                                  ? 'default'
+                                  : activeOpname.opname.total_diff_value < 0
+                                    ? 'danger'
+                                    : 'brand'
+                              ) as MetricStripItem['tone'],
+                            },
+                          ]
+                        : []),
+                    ]}
+                  />
 
-                  {activeOpname.opname.status === 'DRAFT' && (
-                    <div className="flex items-center gap-2">
-                      {wsConnected && (
-                        <Badge tone="info" dot>
-                          Live HP Aktif
+                  <Card padding="md" className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <h3 className="text-base font-extrabold text-[var(--ink)] truncate">
+                          {activeOpname.opname.title}
+                        </h3>
+                        <Badge
+                          tone={
+                            activeOpname.opname.status === 'FINALIZED'
+                              ? 'success'
+                              : activeOpname.opname.status === 'CANCELLED'
+                                ? 'neutral'
+                                : 'warning'
+                          }
+                        >
+                          {activeOpname.opname.status === 'FINALIZED'
+                            ? 'Selesai'
+                            : activeOpname.opname.status === 'CANCELLED'
+                              ? 'Dibatalkan'
+                              : 'Berjalan'}
                         </Badge>
+                      </div>
+
+                      {activeOpname.opname.status === 'DRAFT' && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {wsConnected && (
+                            <Badge tone="info" dot>
+                              Live HP Aktif
+                            </Badge>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setCancelConfirmOpen(true)}
+                            leftIcon={<XCircle className="h-4 w-4 text-[var(--danger)]" />}
+                          >
+                            Batalkan
+                          </Button>
+                          {canManage && (
+                            <Button
+                              size="sm"
+                              variant="success"
+                              onClick={() => setFinalizeConfirmOpen(true)}
+                              disabled={activeOpname.items.length === 0}
+                              leftIcon={<CheckCircle2 className="h-4 w-4" />}
+                            >
+                              Terapkan Selisih Stok
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Fast Input & Barcode Scan Bar (only DRAFT) */}
+                    {activeOpname.opname.status === 'DRAFT' && (
+                      <div className="rounded-xl bg-[var(--surface-muted)]/55 p-3 space-y-2.5">
+                        <form onSubmit={handleOpnameScan} className="flex gap-2">
+                          <Input
+                            value={opScanInput}
+                            onChange={(e) => setOpScanInput(e.target.value)}
+                            placeholder="Scan barcode atau ketik kode barang lalu Enter..."
+                            leftAddon={<ScanLine className="h-4 w-4" />}
+                            wrapperClassName="flex-1"
+                          />
+                          <Button type="submit" variant="secondary">
+                            Cari Barcode
+                          </Button>
+                        </form>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!opPickProductId || opCountVal === '' || opSaving) return;
+                            void handleSaveOpnameCount(
+                              opPickProductId,
+                              parseFloat(opCountVal),
+                              opCountNote,
+                            );
+                          }}
+                          className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
+                        >
+                          <div className="sm:col-span-5">
+                            <ProductSearchPicker
+                              label="Atau Cari Barang"
+                              placeholder="Ketik nama atau kode barang..."
+                              allowClear
+                              selectedProduct={
+                                opPickProductId
+                                  ? { id: opPickProductId, label: opPickProductLabel }
+                                  : null
+                              }
+                              onSelect={(p) => {
+                                if (p) {
+                                  setOpPickProductId(p.id);
+                                  setOpPickProductLabel(
+                                    `${p.name} (Sistem: ${formatNumber(p.stock_qty)} ${p.base_unit})`,
+                                  );
+                                  setOpCountVal(String(p.stock_qty));
+                                  opCountInputRef.current?.focus();
+                                } else {
+                                  setOpPickProductId('');
+                                  setOpPickProductLabel('');
+                                }
+                              }}
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <Input
+                              ref={opCountInputRef}
+                              label="Stok Fisik"
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={opCountVal}
+                              onChange={(e) => setOpCountVal(e.target.value)}
+                              className="tabular-nums font-bold"
+                            />
+                          </div>
+                          <div className="sm:col-span-3">
+                            <Input
+                              label="Catatan"
+                              value={opCountNote}
+                              onChange={(e) => setOpCountNote(e.target.value)}
+                              placeholder="Misal: 2 pcs penyok"
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <Button
+                              type="submit"
+                              className="w-full"
+                              disabled={!opPickProductId || opCountVal === '' || opSaving}
+                            >
+                              Simpan
+                            </Button>
+                          </div>
+                        </form>
+                      </div>
+                    )}
+
+                    {/* Counted Items Table (Auto-save on Enter or Blur) */}
+                    {activeOpname.items.length === 0 ? (
+                      <p className="py-8 text-center text-xs text-[var(--ink-muted)]">
+                        Scan barcode atau cari barang di atas untuk mulai memasukkan stok fisik di rak.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {activeOpname.opname.status === 'DRAFT' && (
+                          <p className="text-[11px] text-[var(--ink-subtle)]">
+                            Tip: Ubah angka pada kolom <strong>Fisik</strong> lalu tekan{' '}
+                            <strong>Enter</strong> atau klik keluar untuk simpan otomatis.
+                          </p>
+                        )}
+                        <TableContainer
+                          ariaLabel="Daftar hasil cek stok fisik"
+                          maxHeightClass="max-h-[420px]"
+                          className="border-0 rounded-none"
+                        >
+                          <thead>
+                            <tr>
+                              <th>Barang</th>
+                              <th className="text-right">Sistem</th>
+                              <th className="text-right">Fisik</th>
+                              <th className="text-right">Selisih</th>
+                              {canSeeCost && <th className="text-right">Selisih Rp</th>}
+                              <th>Petugas</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {activeOpname.items.map((it) => {
+                              const rawVal = opEdits[it.product_id] ?? String(it.counted_qty);
+                              const triggerAutoSave = () => {
+                                const parsed = parseFloat(rawVal);
+                                if (!Number.isFinite(parsed) || parsed < 0) {
+                                  setOpEdits((prev) => ({
+                                    ...prev,
+                                    [it.product_id]: String(it.counted_qty),
+                                  }));
+                                  return;
+                                }
+                                if (parsed !== it.counted_qty) {
+                                  void handleSaveOpnameCount(
+                                    it.product_id,
+                                    parsed,
+                                    it.notes,
+                                    true,
+                                  );
+                                }
+                              };
+                              return (
+                                <tr key={it.id}>
+                                  <td>
+                                    <p className="text-xs font-bold text-[var(--ink)]">
+                                      {it.product_name}
+                                    </p>
+                                    <p className="font-mono text-[10px] text-[var(--ink-subtle)]">
+                                      {it.product_sku}
+                                    </p>
+                                  </td>
+                                  <td className="text-right text-xs tabular-nums text-[var(--ink-muted)]">
+                                    {formatNumber(it.system_qty)} {it.base_unit}
+                                  </td>
+                                  <td className="text-right">
+                                    {activeOpname.opname.status === 'DRAFT' ? (
+                                      <div className="inline-flex items-center gap-1.5">
+                                        <input
+                                          type="number"
+                                          step="any"
+                                          min="0"
+                                          aria-label={`Stok fisik ${it.product_name}`}
+                                          value={rawVal}
+                                          onChange={(e) =>
+                                            setOpEdits((prev) => ({
+                                              ...prev,
+                                              [it.product_id]: e.target.value,
+                                            }))
+                                          }
+                                          onBlur={triggerAutoSave}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              triggerAutoSave();
+                                              (e.currentTarget as HTMLInputElement).blur();
+                                            }
+                                          }}
+                                          className="h-10 w-24 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-right text-xs font-bold tabular-nums"
+                                        />
+                                        {opSavingRowId === it.product_id && (
+                                          <Spinner size="sm" />
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="text-xs font-bold tabular-nums">
+                                        {formatNumber(it.counted_qty)} {it.base_unit}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="text-right">
+                                    <Badge
+                                      tone={
+                                        it.diff_qty === 0
+                                          ? 'success'
+                                          : it.diff_qty > 0
+                                            ? 'info'
+                                            : 'danger'
+                                      }
+                                      className="tabular-nums"
+                                    >
+                                      {it.diff_qty > 0 ? '+' : ''}
+                                      {formatNumber(it.diff_qty)}
+                                    </Badge>
+                                  </td>
+                                  {canSeeCost && (
+                                    <td
+                                      className={cn(
+                                        'text-right text-xs font-bold tabular-nums',
+                                        it.diff_value === 0
+                                          ? 'text-[var(--ink-muted)]'
+                                          : it.diff_value > 0
+                                            ? 'text-[var(--info)]'
+                                            : 'text-[var(--danger)]',
+                                      )}
+                                    >
+                                      {it.diff_value > 0 ? '+' : ''}
+                                      {formatRupiah(it.diff_value)}
+                                    </td>
+                                  )}
+                                  <td className="text-[11px] text-[var(--ink-muted)]">
+                                    {it.updated_by}
+                                    {it.notes && <span className="block italic">{it.notes}</span>}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </TableContainer>
+                      </div>
+                    )}
+                  </Card>
+                </>
+              ) : null}
+            </div>
+          </div>
+        )
+      )}
+
+      {/* ===== TAB 4: SARAN BELANJA ===== */}
+      {tab === 'reorder' && canManage && (
+        <div className="space-y-4">
+          <MetricStrip items={reorderMetrics} />
+
+          {reorderQuery.isLoading ? (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+              <Skeleton className="h-48 rounded-2xl" />
+              <Skeleton className="h-48 rounded-2xl" />
+            </div>
+          ) : (reorderQuery.data ?? []).length === 0 ? (
+            <Card className="py-10">
+              <EmptyState
+                icon={<CheckCircle2 className="h-7 w-7 text-[var(--success)]" />}
+                title="Semua stok barang aman"
+                description="Tidak ada barang yang berada di bawah batas stok minimum saat ini."
+              />
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+              {(reorderQuery.data ?? []).map((group) => (
+                <Card
+                  key={group.supplier_id ?? group.supplier_name}
+                  padding="md"
+                  className="space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-extrabold text-[var(--ink)] truncate">
+                        {group.supplier_name}
+                      </h3>
+                      <p className="text-xs text-[var(--ink-muted)] tabular-nums mt-0.5">
+                        {group.total_items} barang · Perkiraan{' '}
+                        <strong className="text-[var(--brand)]">
+                          {formatRupiah(group.total_estimated_cost)}
+                        </strong>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {Boolean(group.supplier_id) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          leftIcon={
+                            <MessageCircle className="h-3.5 w-3.5 text-[var(--success)]" />
+                          }
+                          onClick={() => {
+                            const url = buildWaShareUrl(
+                              group.supplier_phone,
+                              buildSupplierPoWaText(group),
+                            );
+                            window.open(url, '_blank', 'noopener,noreferrer');
+                          }}
+                        >
+                          Pesan WA
+                        </Button>
                       )}
                       <Button
                         size="sm"
-                        variant="ghost"
-                        onClick={() => setCancelConfirmOpen(true)}
-                        leftIcon={<XCircle className="h-4 w-4 text-[var(--danger)]" />}
+                        variant="primary"
+                        onClick={() => handleLoadSuggestionToPurchase(group)}
                       >
-                        Batalkan
+                        Muat ke Kulakan
                       </Button>
-                      {canManage && (
-                        <Button
-                          size="sm"
-                          variant="success"
-                          onClick={() => setFinalizeConfirmOpen(true)}
-                          disabled={activeOpname.items.length === 0}
-                          leftIcon={<CheckCircle2 className="h-4 w-4" />}
-                        >
-                          Finalisasi & Sesuaikan Stok
-                        </Button>
-                      )}
                     </div>
-                  )}
-                </div>
-
-                {/* Fast Input & Barcode Scan Bar (only DRAFT) */}
-                {activeOpname.opname.status === 'DRAFT' && (
-                  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/45 p-3 space-y-2.5">
-                    <form onSubmit={handleOpnameScan} className="flex gap-2">
-                      <Input
-                        value={opScanInput}
-                        onChange={(e) => setOpScanInput(e.target.value)}
-                        placeholder="Scan barcode atau ketik SKU lalu Enter..."
-                        leftAddon={<ScanLine className="h-4 w-4" />}
-                        wrapperClassName="flex-1"
-                      />
-                      <Button type="submit" variant="secondary">
-                        Cari Barcode
-                      </Button>
-                    </form>
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (!opPickProductId || opCountVal === '' || opSaving) return;
-                        void handleSaveOpnameCount(
-                          opPickProductId,
-                          parseFloat(opCountVal),
-                          opCountNote,
-                        );
-                      }}
-                      className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
-                    >
-                      <div className="sm:col-span-5">
-                        <ProductSearchPicker
-                          label="Atau Cari Barang"
-                          placeholder="Ketik nama atau SKU barang..."
-                          allowClear
-                          selectedProduct={
-                            opPickProductId ? { id: opPickProductId, label: opPickProductLabel } : null
-                          }
-                          onSelect={(p) => {
-                            if (p) {
-                              setOpPickProductId(p.id);
-                              setOpPickProductLabel(
-                                `${p.name} (Sistem: ${formatNumber(p.stock_qty)} ${p.base_unit})`,
-                              );
-                              setOpCountVal(String(p.stock_qty));
-                              opCountInputRef.current?.focus();
-                            } else {
-                              setOpPickProductId('');
-                              setOpPickProductLabel('');
-                            }
-                          }}
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <Input
-                          ref={opCountInputRef}
-                          label="Qty Fisik"
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={opCountVal}
-                          onChange={(e) => setOpCountVal(e.target.value)}
-                          className="tabular-nums font-bold"
-                        />
-                      </div>
-                      <div className="sm:col-span-3">
-                        <Input
-                          label="Catatan"
-                          value={opCountNote}
-                          onChange={(e) => setOpCountNote(e.target.value)}
-                          placeholder="Misal: 2 pcs penyok"
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <Button
-                          type="submit"
-                          className="w-full"
-                          disabled={!opPickProductId || opCountVal === '' || opSaving}
-                        >
-                          Simpan
-                        </Button>
-                      </div>
-                    </form>
                   </div>
-                )}
-
-                {/* Counted Items Table */}
-                {activeOpname.items.length === 0 ? (
-                  <EmptyState
-                    title="Belum ada produk dihitung"
-                    description="Scan barcode atau pilih produk di atas untuk memasukkan jumlah stok fisik di rak."
-                  />
-                ) : (
-                  <TableContainer ariaLabel="Daftar hasil hitung opname" maxHeightClass="max-h-[420px]">
-                    <thead>
-                      <tr>
-                        <th>Produk</th>
-                        <th className="text-right">Sistem</th>
-                        <th className="text-right">Fisik</th>
-                        <th className="text-right">Selisih Qty</th>
-                        {canSeeCost && <th className="text-right">Selisih Rp</th>}
-                        <th>Petugas</th>
-                        {activeOpname.opname.status === 'DRAFT' && <th className="text-right">Aksi</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeOpname.items.map((it) => (
-                        <tr key={it.id}>
-                          <td>
-                            <p className="text-xs font-bold text-[var(--ink)]">{it.product_name}</p>
-                            <p className="font-mono text-[10px] text-[var(--ink-subtle)]">{it.product_sku}</p>
-                          </td>
-                          <td className="text-right text-xs tabular-nums text-[var(--ink-muted)]">
-                            {formatNumber(it.system_qty)} {it.base_unit}
-                          </td>
-                          <td className="text-right">
-                            {activeOpname.opname.status === 'DRAFT' ? (
-                              <input
-                                type="number"
-                                step="any"
-                                min="0"
-                                aria-label={`Qty fisik ${it.product_name}`}
-                                value={opEdits[it.product_id] ?? String(it.counted_qty)}
-                                onChange={(e) =>
-                                  setOpEdits((prev) => ({ ...prev, [it.product_id]: e.target.value }))
-                                }
-                                className="h-8 w-20 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-right text-xs font-bold tabular-nums"
-                              />
-                            ) : (
-                              <span className="text-xs font-bold tabular-nums">
-                                {formatNumber(it.counted_qty)} {it.base_unit}
-                              </span>
-                            )}
-                          </td>
-                          <td className="text-right">
-                            <Badge
-                              tone={
-                                it.diff_qty === 0 ? 'success' : it.diff_qty > 0 ? 'info' : 'danger'
-                              }
-                              className="tabular-nums"
-                            >
-                              {it.diff_qty > 0 ? '+' : ''}
-                              {formatNumber(it.diff_qty)}
-                            </Badge>
-                          </td>
-                          {canSeeCost && (
-                            <td
-                              className={cn(
-                                'text-right text-xs font-bold tabular-nums',
-                                it.diff_value === 0
-                                  ? 'text-[var(--ink-muted)]'
-                                  : it.diff_value > 0
-                                    ? 'text-[var(--info)]'
-                                    : 'text-[var(--danger)]',
-                              )}
-                            >
-                              {it.diff_value > 0 ? '+' : ''}
-                              {formatRupiah(it.diff_value)}
-                            </td>
-                          )}
-                          <td className="text-[11px] text-[var(--ink-muted)]">
-                            {it.updated_by}
-                            {it.notes && <span className="block italic">{it.notes}</span>}
-                          </td>
-                          {activeOpname.opname.status === 'DRAFT' && (
-                            <td className="text-right">
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() =>
-                                  void handleSaveOpnameCount(
-                                    it.product_id,
-                                    Math.max(0, parseFloat(opEdits[it.product_id] ?? String(it.counted_qty)) || 0),
-                                    it.notes,
-                                  )
-                                }
-                              >
-                                Update
-                              </Button>
-                            </td>
-                          )}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </TableContainer>
-                )}
-              </Card>
-            ) : null}
-          </div>
-        </div>
-      )}
-
-      {/* ===== TAB 4: BUKU KAS OPERASIONAL ===== */}
-      {tab === 'cash' && (
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <StatCard
-              label="Pemasukan Lain"
-              value={formatRupiah(cashSummary.income)}
-              sublabel="Pada halaman filter saat ini"
-              icon={<ArrowDownLeft className="h-5 w-5" />}
-              tone="success"
-            />
-            <StatCard
-              label="Pengeluaran Operasional"
-              value={formatRupiah(cashSummary.expense)}
-              sublabel="Listrik, gaji, plastik, sewa, dll"
-              icon={<ArrowUpRight className="h-5 w-5" />}
-              tone="danger"
-            />
-            <StatCard
-              label="Selisih Kas Operasional"
-              value={formatRupiah(cashSummary.net)}
-              icon={<Banknote className="h-5 w-5" />}
-              tone={cashSummary.net >= 0 ? 'brand' : 'warning'}
-            />
-          </div>
-
-          <Card padding="sm" className="flex flex-wrap items-end justify-between gap-3">
-            <div className="flex flex-wrap items-end gap-2.5">
-              <Select
-                label="Jenis Kas"
-                value={cashType}
-                onChange={(e) => {
-                  setCashType(e.target.value);
-                  setCashPage(1);
-                }}
-                wrapperClassName="w-40"
-              >
-                <option value="">Semua</option>
-                <option value="EXPENSE">Pengeluaran</option>
-                <option value="INCOME">Pemasukan Lain</option>
-              </Select>
-              <Input
-                label="Cari Kategori"
-                value={cashCategory}
-                onChange={(e) => {
-                  setCashCategory(e.target.value);
-                  setCashPage(1);
-                }}
-                placeholder="Mis: Listrik"
-                wrapperClassName="w-40"
-              />
-              <Input
-                label="Dari"
-                type="date"
-                value={cashFrom}
-                onChange={(e) => {
-                  setCashFrom(e.target.value);
-                  setCashPage(1);
-                }}
-                wrapperClassName="w-36"
-              />
-              <Input
-                label="Sampai"
-                type="date"
-                value={cashTo}
-                onChange={(e) => {
-                  setCashTo(e.target.value);
-                  setCashPage(1);
-                }}
-                wrapperClassName="w-36"
-              />
-            </div>
-            <Button
-              leftIcon={<Plus className="h-4 w-4" />}
-              onClick={() => {
-                setCashFormType('EXPENSE');
-                setCashFormCat(EXPENSE_CATEGORIES[0] ?? 'Lain-lain');
-                setCashFormDate(toIsoDateInput());
-                setCashModalOpen(true);
-              }}
-            >
-              Catat Kas Baru
-            </Button>
-          </Card>
-
-          <Card padding="none" className="overflow-hidden">
-            {cashQuery.isError ? (
-              <div className="p-6">
-                <EmptyState
-                  icon={<Banknote className="h-6 w-6" />}
-                  title="Gagal memuat buku kas"
-                  description={
-                    cashQuery.error instanceof Error
-                      ? cashQuery.error.message
-                      : 'Periksa koneksi ke server lokal.'
-                  }
-                  action={
-                    <Button variant="secondary" onClick={() => void cashQuery.refetch()}>
-                      Coba Lagi
-                    </Button>
-                  }
-                />
-              </div>
-            ) : cashQuery.isLoading ? (
-              <div className="p-4 space-y-2">
-                {Array.from({ length: 5 }).map((_, i) => (
-                  <Skeleton key={i} className="h-10" />
-                ))}
-              </div>
-            ) : (cashQuery.data?.items ?? []).length === 0 ? (
-              <div className="p-6">
-                <EmptyState
-                  icon={<Banknote className="h-6 w-6" />}
-                  title="Belum ada catatan kas operasional"
-                  description="Catat pengeluaran listrik, plastik, transport, atau pemasukan lain agar Laba Bersih akurat."
-                />
-              </div>
-            ) : (
-              <>
-                <TableContainer ariaLabel="Tabel buku kas operasional" className="border-0 rounded-none">
-                  <thead>
-                    <tr>
-                      <th>Tanggal</th>
-                      <th>Jenis</th>
-                      <th>Kategori</th>
-                      <th>Metode</th>
-                      <th>Keterangan</th>
-                      <th className="text-right">Nominal</th>
-                      <th>Petugas</th>
-                      {canManage && <th className="text-right">Hapus</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(cashQuery.data?.items ?? []).map((e) => (
-                      <tr key={e.id}>
-                        <td className="text-xs whitespace-nowrap">{formatDateIndo(e.entry_date)}</td>
-                        <td>
-                          <Badge tone={e.entry_type === 'INCOME' ? 'success' : 'danger'}>
-                            {e.entry_type === 'INCOME' ? 'Masuk' : 'Keluar'}
-                          </Badge>
-                        </td>
-                        <td className="text-xs font-bold">{e.category}</td>
-                        <td className="text-xs text-[var(--ink-muted)]">{paymentMethodLabel(e.payment_method)}</td>
-                        <td className="text-xs text-[var(--ink-muted)]">{e.description || '-'}</td>
-                        <td
-                          className={cn(
-                            'text-right text-xs font-extrabold tabular-nums whitespace-nowrap',
-                            e.entry_type === 'INCOME' ? 'text-[var(--success)]' : 'text-[var(--danger)]',
-                          )}
-                        >
-                          {e.entry_type === 'INCOME' ? '+' : '-'}
-                          {formatRupiah(e.amount)}
-                        </td>
-                        <td className="text-xs text-[var(--ink-muted)]">{e.user_name}</td>
-                        {canManage && (
-                          <td className="text-right">
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="min-h-8 min-w-8 text-[var(--danger)]"
-                              aria-label="Hapus catatan kas"
-                              onClick={() => setDeleteCashTarget(e)}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
-                          </td>
-                        )}
-                      </tr>
+                  <div className="max-h-72 overflow-y-auto divide-y divide-[var(--border)] text-xs border-t border-[var(--border)] pt-1">
+                    {group.items.map((it) => (
+                      <div
+                        key={it.product_id}
+                        className="py-2 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-semibold text-[var(--ink)] truncate block">
+                            {it.name}
+                          </span>
+                          <span className="text-[11px] text-[var(--ink-subtle)] tabular-nums">
+                            Sisa {formatNumber(it.stock_qty)} / Min {formatNumber(it.min_stock)}{' '}
+                            {it.base_unit}
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums">
+                          <span className="font-bold text-[var(--brand)]">
+                            +{formatNumber(it.suggested_qty)} {it.base_unit}
+                          </span>
+                          <span className="block text-[11px] text-[var(--ink-muted)]">
+                            {formatRupiah(it.estimated_cost)}
+                          </span>
+                        </div>
+                      </div>
                     ))}
-                  </tbody>
-                </TableContainer>
-                <div className="px-4 pb-3 border-t border-[var(--border)]">
-                  <Pagination
-                    page={cashPage}
-                    pageSize={20}
-                    total={cashQuery.data?.total ?? 0}
-                    onPageChange={setCashPage}
-                  />
-                </div>
-              </>
-            )}
-          </Card>
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {/* ===== DIALOG: CREATE PURCHASE ===== */}
+      {/* ===== DIALOG: CATAT KULAKAN / PEMBELIAN ===== */}
       <Dialog
         open={createPurOpen}
         onClose={() => setCreatePurOpen(false)}
-        title="Catat Pembelian / Restock Barang"
-        description="Stok otomatis bertambah dan HPP diperbarui sesuai metode pilihan."
+        title="Catat Kulakan / Pembelian Barang"
+        description="Stok otomatis bertambah dan Harga Modal diperbarui sesuai metode pilihan."
         size="xl"
         footer={
           <>
@@ -1965,7 +1886,7 @@ export default function InventoryPage({
               Batal
             </Button>
             <Button type="submit" form="purchase-form" loading={purSaving}>
-              Simpan Pembelian ({formatRupiah(purTotals.grand)})
+              Simpan Kulakan ({formatRupiah(purTotals.grand)})
             </Button>
           </>
         }
@@ -1977,7 +1898,7 @@ export default function InventoryPage({
               value={purFormSupId}
               onChange={(e) => setPurFormSupId(e.target.value)}
             >
-              <option value="">-- Tanpa Suplier --</option>
+              <option value="">Tanpa Suplier</option>
               {(suppliersQuery.data ?? []).map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -1991,7 +1912,7 @@ export default function InventoryPage({
               placeholder="INV-DIST-001"
             />
             <Select
-              label="Metode HPP"
+              label="Metode Harga Modal"
               value={purHppMethod}
               onChange={(e) => setPurHppMethod(e.target.value as HppMethod)}
             >
@@ -2005,15 +1926,15 @@ export default function InventoryPage({
             >
               <option value="CASH">Tunai (Lunas)</option>
               <option value="TRANSFER">Transfer Bank (Lunas)</option>
-              <option value="DEBT">Hutang / Tempo</option>
+              <option value="DEBT">Utang / Tempo</option>
             </Select>
           </div>
 
           {/* Item picker (live server search, supports >200 products) */}
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-3">
+          <div className="rounded-xl bg-[var(--surface-muted)]/55 p-3">
             <ProductSearchPicker
-              label="Tambah Barang ke Faktur Pembelian"
-              placeholder="Ketik nama barang, SKU, atau barcode lalu klik untuk menambah..."
+              label="Tambah Barang ke Faktur Kulakan"
+              placeholder="Ketik nama barang, kode barang, atau barcode lalu klik untuk menambah..."
               clearOnSelect
               onSelect={(p) => {
                 if (p) void handleAddPurchaseProduct(p.id);
@@ -2023,20 +1944,24 @@ export default function InventoryPage({
 
           {/* Rows */}
           {purRows.length === 0 ? (
-            <EmptyState title="Belum ada barang dipilih" description="Cari dan pilih barang di atas untuk mulai mengisi faktur pembelian." />
+            <p className="py-6 text-center text-xs text-[var(--ink-muted)]">
+              Cari dan pilih barang di atas untuk mulai mengisi faktur kulakan.
+            </p>
           ) : (
             <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
               {purRows.map((row) => (
                 <div
                   key={row.rowId}
-                  className="grid grid-cols-12 gap-2 items-end rounded-xl border border-[var(--border)] p-2.5 text-xs"
+                  className="grid grid-cols-12 gap-2 items-end rounded-xl bg-[var(--surface-muted)]/45 p-2.5 text-xs"
                 >
                   <div className="col-span-12 sm:col-span-3">
                     <p className="font-bold text-[var(--ink)] truncate mb-1">{row.product_name}</p>
                     <select
                       value={row.unit_name}
                       onChange={(e) => {
-                        const chosen = row.unit_options.find((u) => u.unit_name === e.target.value);
+                        const chosen = row.unit_options.find(
+                          (u) => u.unit_name === e.target.value,
+                        );
                         const nextFactor = chosen?.factor ?? 1;
                         setPurRows((prev) =>
                           prev.map((x) => {
@@ -2055,7 +1980,7 @@ export default function InventoryPage({
                           }),
                         );
                       }}
-                      className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-xs"
+                      className="h-10 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-xs"
                     >
                       {row.unit_options.map((u) => (
                         <option key={u.unit_name} value={u.unit_name}>
@@ -2066,16 +1991,18 @@ export default function InventoryPage({
                   </div>
                   <div className="col-span-4 sm:col-span-2">
                     <Input
-                      label="Qty"
+                      label="Jml"
                       type="number"
                       step="any"
                       min="0.001"
                       value={row.qty}
                       onChange={(e) => {
                         const v = Math.max(0, parseFloat(e.target.value) || 0);
-                        setPurRows((prev) => prev.map((x) => (x.rowId === row.rowId ? { ...x, qty: v } : x)));
+                        setPurRows((prev) =>
+                          prev.map((x) => (x.rowId === row.rowId ? { ...x, qty: v } : x)),
+                        );
                       }}
-                      className="tabular-nums min-h-9 h-9"
+                      className="tabular-nums"
                     />
                   </div>
                   <div className="col-span-4 sm:col-span-3">
@@ -2088,7 +2015,6 @@ export default function InventoryPage({
                           prev.map((x) => (x.rowId === row.rowId ? { ...x, unit_cost: v } : x)),
                         );
                       }}
-                      className="min-h-9 h-9"
                     />
                   </div>
                   <div className="col-span-3 sm:col-span-2">
@@ -2102,17 +2028,17 @@ export default function InventoryPage({
                           prev.map((x) => (x.rowId === row.rowId ? { ...x, expired_date: v } : x)),
                         );
                       }}
-                      className="min-h-9 h-9 text-[11px]"
+                      className="text-[11px]"
                     />
                   </div>
-                  <div className="col-span-1 sm:col-span-2 flex items-center justify-end gap-1 h-9">
+                  <div className="col-span-1 sm:col-span-2 flex items-center justify-end gap-1 h-10">
                     <span className="hidden sm:inline font-bold tabular-nums">
                       {formatRupiah(Math.round(row.qty * row.unit_cost))}
                     </span>
                     <button
                       type="button"
                       onClick={() => setPurRows((prev) => prev.filter((x) => x.rowId !== row.rowId))}
-                      className="p-1 text-[var(--danger)] hover:bg-[var(--danger-soft)] rounded cursor-pointer"
+                      className="h-10 w-10 inline-flex items-center justify-center text-[var(--danger)] hover:bg-[var(--danger-soft)] rounded-lg cursor-pointer"
                       aria-label="Hapus baris"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -2159,16 +2085,16 @@ export default function InventoryPage({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--brand-soft)] border border-[var(--brand)]/25 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--brand-soft)] p-3">
             <Input
-              placeholder="Catatan pembelian (opsional)..."
+              placeholder="Catatan kulakan (opsional)..."
               value={purNotes}
               onChange={(e) => setPurNotes(e.target.value)}
               wrapperClassName="flex-1 min-w-[200px]"
             />
             <div className="text-right">
               <p className="text-xs text-[var(--ink-muted)]">
-                Total Pembelian {purTotals.debt > 0 ? `· Hutang ${formatRupiah(purTotals.debt)}` : ''}
+                Total Kulakan {purTotals.debt > 0 ? `· Utang ${formatRupiah(purTotals.debt)}` : ''}
               </p>
               <p className="text-2xl font-black text-[var(--brand)] tabular-nums">
                 {formatRupiah(purTotals.grand)}
@@ -2178,11 +2104,11 @@ export default function InventoryPage({
         </form>
       </Dialog>
 
-      {/* ===== DIALOG: DETAIL PEMBELIAN ===== */}
+      {/* ===== DIALOG: DETAIL KULAKAN ===== */}
       <Dialog
         open={Boolean(purDetailId)}
         onClose={() => setPurDetailId(null)}
-        title={`Detail Pembelian ${purchaseDetailQuery.data?.purchase.purchase_no ?? ''}`}
+        title={`Detail Kulakan ${purchaseDetailQuery.data?.purchase.purchase_no ?? ''}`}
         size="lg"
       >
         {purchaseDetailQuery.isLoading ? (
@@ -2191,14 +2117,18 @@ export default function InventoryPage({
           </div>
         ) : purchaseDetailQuery.data ? (
           <div className="space-y-3">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs rounded-xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs rounded-xl bg-[var(--surface-muted)]/60 p-3">
               <div>
                 <span className="text-[var(--ink-subtle)] block">Suplier</span>
                 <strong>{purchaseDetailQuery.data.purchase.supplier_name || '-'}</strong>
               </div>
               <div>
-                <span className="text-[var(--ink-subtle)] block">Metode HPP</span>
-                <strong>{purchaseDetailQuery.data.purchase.hpp_method}</strong>
+                <span className="text-[var(--ink-subtle)] block">Metode Modal</span>
+                <strong>
+                  {purchaseDetailQuery.data.purchase.hpp_method === 'AVERAGE'
+                    ? 'Rata-rata'
+                    : 'Terakhir'}
+                </strong>
               </div>
               <div>
                 <span className="text-[var(--ink-subtle)] block">Total</span>
@@ -2207,19 +2137,19 @@ export default function InventoryPage({
                 </strong>
               </div>
               <div>
-                <span className="text-[var(--ink-subtle)] block">Sisa Hutang</span>
+                <span className="text-[var(--ink-subtle)] block">Sisa Utang</span>
                 <strong className="tabular-nums text-[var(--warning)]">
                   {formatRupiah(purchaseDetailQuery.data.purchase.debt_amount)}
                 </strong>
               </div>
             </div>
-            <TableContainer ariaLabel="Item faktur pembelian">
+            <TableContainer ariaLabel="Barang faktur kulakan">
               <thead>
                 <tr>
-                  <th>Produk</th>
-                  <th className="text-right">Qty</th>
+                  <th>Barang</th>
+                  <th className="text-right">Jml</th>
                   <th className="text-right">Harga Beli</th>
-                  <th className="text-right">HPP Dasar</th>
+                  <th className="text-right">Modal Dasar</th>
                   <th className="text-right">Subtotal</th>
                 </tr>
               </thead>
@@ -2230,11 +2160,15 @@ export default function InventoryPage({
                     <td className="text-right text-xs tabular-nums">
                       {formatNumber(it.qty)} {it.unit_name}
                     </td>
-                    <td className="text-right text-xs tabular-nums">{formatRupiah(it.unit_cost)}</td>
+                    <td className="text-right text-xs tabular-nums">
+                      {formatRupiah(it.unit_cost)}
+                    </td>
                     <td className="text-right text-xs tabular-nums text-[var(--ink-muted)]">
                       {formatRupiah(it.base_unit_cost)}
                     </td>
-                    <td className="text-right text-xs font-bold tabular-nums">{formatRupiah(it.line_total)}</td>
+                    <td className="text-right text-xs font-bold tabular-nums">
+                      {formatRupiah(it.line_total)}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -2243,7 +2177,7 @@ export default function InventoryPage({
         ) : null}
       </Dialog>
 
-      {/* ===== DIALOG: PENYESUAIAN STOK MANUAL ===== */}
+      {/* ===== DIALOG: SESUAIKAN STOK MANUAL ===== */}
       <Dialog
         open={adjustOpen}
         onClose={() => setAdjustOpen(false)}
@@ -2264,7 +2198,7 @@ export default function InventoryPage({
         <form id="adjust-form" onSubmit={handleAdjustStock} className="space-y-3">
           <ProductSearchPicker
             label="Pilih Barang"
-            placeholder="Ketik nama atau SKU barang..."
+            placeholder="Ketik nama atau kode barang..."
             allowClear
             selectedProduct={adjProductId ? { id: adjProductId, label: adjProductLabel } : null}
             onSelect={(p) => {
@@ -2276,16 +2210,18 @@ export default function InventoryPage({
           />
           <div className="grid grid-cols-2 gap-2">
             <Button
+              type="button"
               variant={adjDirection === 'IN' ? 'success' : 'outline'}
               onClick={() => setAdjDirection('IN')}
             >
               + Tambah Stok
             </Button>
             <Button
+              type="button"
               variant={adjDirection === 'OUT' ? 'danger' : 'outline'}
               onClick={() => setAdjDirection('OUT')}
             >
-              − Kurangi Stok
+              - Kurangi Stok
             </Button>
           </div>
           <Input
@@ -2300,12 +2236,12 @@ export default function InventoryPage({
           />
           {canSeeCost && adjDirection === 'IN' && (
             <RupiahInput
-              label="HPP Satuan (opsional)"
+              label="Harga Modal Satuan (opsional)"
               leftAddon="Rp"
               allowEmpty
               value={adjCost}
               onValueChange={(_, digits) => setAdjCost(digits)}
-              placeholder="Kosongkan untuk pakai HPP saat ini"
+              placeholder="Kosongkan untuk pakai modal saat ini"
             />
           )}
           <Input
@@ -2318,11 +2254,11 @@ export default function InventoryPage({
         </form>
       </Dialog>
 
-      {/* ===== DIALOG: BUAT SESI OPNAME ===== */}
+      {/* ===== DIALOG: BUAT SESI CEK STOK FISIK ===== */}
       <Dialog
         open={newOpnameOpen}
         onClose={() => setNewOpnameOpen(false)}
-        title="Mulai Sesi Stock Opname Baru"
+        title="Mulai Sesi Cek Stok Fisik"
         size="sm"
         footer={
           <>
@@ -2337,11 +2273,11 @@ export default function InventoryPage({
       >
         <form id="new-opname-form" onSubmit={handleCreateOpname} className="space-y-3">
           <Input
-            label="Judul Sesi Opname"
+            label="Judul Sesi"
             required
             value={opTitle}
             onChange={(e) => setOpTitle(e.target.value)}
-            placeholder="Misal: Opname Bulanan Rak Sembako"
+            placeholder="Misal: Cek Stok Bulanan Rak Sembako"
             autoFocus
           />
           <Input
@@ -2359,111 +2295,18 @@ export default function InventoryPage({
         onConfirm={handleFinalizeOpname}
         loading={opSaving}
         tone="primary"
-        title="Finalisasi Stock Opname?"
-        description="Stok sistem seluruh barang yang tercatat akan disesuaikan sekaligus sesuai hasil hitung fisik dan dicatat permanen ke Kartu Stok."
-        confirmLabel="Ya, Finalisasi Sekarang"
+        title="Terapkan selisih Cek Stok Fisik?"
+        description="Stok sistem seluruh barang yang dihitung akan disesuaikan sekaligus sesuai hasil fisik dan dicatat permanen ke Kartu Stok."
+        confirmLabel="Ya, Terapkan Sekarang"
       />
       <ConfirmDialog
         open={cancelConfirmOpen}
         onClose={() => setCancelConfirmOpen(false)}
         onConfirm={handleCancelOpname}
         loading={opSaving}
-        title="Batalkan sesi opname?"
+        title="Batalkan sesi Cek Stok Fisik?"
         description="Perubahan stok tidak akan diterapkan."
         confirmLabel="Ya, Batalkan Sesi"
-      />
-
-      {/* ===== DIALOG: CATAT KAS OPERASIONAL ===== */}
-      <Dialog
-        open={cashModalOpen}
-        onClose={() => setCashModalOpen(false)}
-        title="Catat Buku Kas Operasional"
-        size="sm"
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setCashModalOpen(false)}>
-              Batal
-            </Button>
-            <Button type="submit" form="cash-form" loading={cashSaving}>
-              Simpan Catatan
-            </Button>
-          </>
-        }
-      >
-        <form id="cash-form" onSubmit={handleSaveCashEntry} className="space-y-3">
-          <div className="grid grid-cols-2 gap-2">
-            <Button
-              variant={cashFormType === 'EXPENSE' ? 'danger' : 'outline'}
-              onClick={() => {
-                setCashFormType('EXPENSE');
-                setCashFormCat(EXPENSE_CATEGORIES[0] ?? 'Lain-lain');
-              }}
-            >
-              Pengeluaran
-            </Button>
-            <Button
-              variant={cashFormType === 'INCOME' ? 'success' : 'outline'}
-              onClick={() => {
-                setCashFormType('INCOME');
-                setCashFormCat(INCOME_CATEGORIES[0] ?? 'Lain-lain');
-              }}
-            >
-              Pemasukan Lain
-            </Button>
-          </div>
-          <Select
-            label="Kategori"
-            value={cashFormCat}
-            onChange={(e) => setCashFormCat(e.target.value)}
-          >
-            {(cashFormType === 'EXPENSE' ? EXPENSE_CATEGORIES : INCOME_CATEGORIES).map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </Select>
-          <RupiahInput
-            label="Nominal"
-            leftAddon="Rp"
-            required
-            value={cashFormAmount}
-            onValueChange={(_, digits) => setCashFormAmount(digits)}
-            className="text-lg font-black"
-            autoFocus
-          />
-          <div className="grid grid-cols-2 gap-2.5">
-            <Select
-              label="Metode"
-              value={cashFormMethod}
-              onChange={(e) => setCashFormMethod(e.target.value as 'CASH' | 'TRANSFER' | 'QRIS')}
-            >
-              <option value="CASH">Tunai (Kasir)</option>
-              <option value="TRANSFER">Transfer</option>
-              <option value="QRIS">QRIS</option>
-            </Select>
-            <Input
-              label="Tanggal"
-              type="date"
-              value={cashFormDate}
-              onChange={(e) => setCashFormDate(e.target.value)}
-            />
-          </div>
-          <Input
-            label="Keterangan"
-            value={cashFormDesc}
-            onChange={(e) => setCashFormDesc(e.target.value)}
-            placeholder="Misal: Token listrik 200rb / beli kresek"
-          />
-        </form>
-      </Dialog>
-
-      <ConfirmDialog
-        open={Boolean(deleteCashTarget)}
-        onClose={() => setDeleteCashTarget(null)}
-        onConfirm={handleConfirmDeleteCash}
-        title="Hapus catatan kas?"
-        description={`Catatan "${deleteCashTarget?.category}" sebesar ${formatRupiah(deleteCashTarget?.amount)} akan dihapus.`}
-        confirmLabel="Ya, Hapus"
       />
     </div>
   );

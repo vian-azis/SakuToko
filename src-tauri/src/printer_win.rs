@@ -184,7 +184,7 @@ mod win {
             return Err("Nama printer belum diatur di Pengaturan > Struk & Printer.".to_string());
         }
         if data.is_empty() {
-            return Err("Data cetak ESC/POS kosong.".to_string());
+            return Err("Data struk yang akan dicetak kosong.".to_string());
         }
 
         let wide_printer = to_wide(trimmed_name);
@@ -197,8 +197,13 @@ mod win {
                 || handle.is_null()
             {
                 let err_code = GetLastError();
+                tracing::error!(
+                    printer = trimmed_name,
+                    win32_error = err_code,
+                    "OpenPrinterW gagal"
+                );
                 return Err(format!(
-                    "Tidak dapat membuka printer \"{trimmed_name}\" (kode Windows {err_code}). Periksa nama dan status printer di Windows."
+                    "Printer \"{trimmed_name}\" tidak dapat dihubungi. Pastikan printer menyala, kabel terpasang, dan nama printer sudah sesuai."
                 ));
             }
 
@@ -217,16 +222,26 @@ mod win {
             let job_id = StartDocPrinterW(guard.handle, 1, &doc_info);
             if job_id == 0 {
                 let err_code = GetLastError();
+                tracing::error!(
+                    printer = trimmed_name,
+                    win32_error = err_code,
+                    "StartDocPrinterW gagal"
+                );
                 return Err(format!(
-                    "Gagal memulai dokumen cetak pada \"{trimmed_name}\" (kode Windows {err_code})."
+                    "Gagal memulai cetak pada printer \"{trimmed_name}\". Periksa status kertas dan sambungan printer."
                 ));
             }
             guard.doc_started = true;
 
             if StartPagePrinter(guard.handle) == 0 {
                 let err_code = GetLastError();
+                tracing::error!(
+                    printer = trimmed_name,
+                    win32_error = err_code,
+                    "StartPagePrinter gagal"
+                );
                 return Err(format!(
-                    "Gagal memulai halaman cetak pada \"{trimmed_name}\" (kode Windows {err_code})."
+                    "Gagal menyiapkan halaman cetak pada printer \"{trimmed_name}\"."
                 ));
             }
             guard.page_started = true;
@@ -244,8 +259,13 @@ mod win {
                 );
                 if ok == 0 || written == 0 {
                     let err_code = GetLastError();
+                    tracing::error!(
+                        printer = trimmed_name,
+                        win32_error = err_code,
+                        "WritePrinter gagal"
+                    );
                     return Err(format!(
-                        "Gagal mengirim data ESC/POS ke \"{trimmed_name}\" (kode Windows {err_code})."
+                        "Gagal mengirim struk ke printer \"{trimmed_name}\". Pastikan printer siap digunakan."
                     ));
                 }
                 total_written += written as usize;
@@ -255,9 +275,7 @@ mod win {
                 sent: true,
                 bytes_written: total_written,
                 printer_name: trimmed_name.to_string(),
-                message: format!(
-                    "Berhasil mengirim {total_written} byte ke printer \"{trimmed_name}\"."
-                ),
+                message: format!("Struk berhasil dikirim ke printer \"{trimmed_name}\"."),
             })
         }
     }
@@ -292,7 +310,7 @@ pub fn send_raw_escpos(
         sent: false,
         bytes_written: data.len(),
         printer_name: printer_name.to_string(),
-        message: "Cetak raw ESC/POS langsung hanya tersedia di Windows (winspool.drv). Gunakan pratinjau cetak browser atau unduh data ESC/POS.".to_string(),
+        message: "Cetak langsung ke printer struk hanya tersedia di Windows. Gunakan cetak lewat browser untuk sementara.".to_string(),
     })
 }
 

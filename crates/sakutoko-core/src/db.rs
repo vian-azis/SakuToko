@@ -191,15 +191,13 @@ impl Database {
         let mut fallback_dir_used = false;
         let mut notices: Vec<String> = Vec::new();
 
-        if let Err(dir_err) = probe_writable_dir(&dir) {
+        if probe_writable_dir(&dir).is_err() {
             let fallback = resolve_fallback_data_dir();
             if probe_writable_dir(&fallback).is_ok() {
-                notices.push(format!(
-                    "Folder data utama ({}) tidak dapat ditulis ({}). Data dialihkan sementara ke {}.",
-                    dir.display(),
-                    dir_err,
-                    fallback.display()
-                ));
+                notices.push(
+                    "Folder penyimpanan utama belum bisa ditulis saat ini. Data toko dialihkan sementara ke folder cadangan agar aplikasi tetap bisa dipakai."
+                        .to_string(),
+                );
                 dir = fallback;
                 portable_mode = false;
                 fallback_dir_used = true;
@@ -235,15 +233,15 @@ impl Database {
                 Self::recover_corrupt_db(&dir, portable_mode, fallback_dir_used, notices)
             }
             Err(err) => {
-                // Upaya terakhir jika folder awal bermasalah saat membuka SQLite (mis. file lock/izin)
+                // Upaya terakhir jika folder awal bermasalah saat membuka penyimpanan (mis. file lock/izin)
                 if !fallback_dir_used {
                     let fallback = resolve_fallback_data_dir();
                     if probe_writable_dir(&fallback).is_ok() {
                         if let Ok(db) = Self::open_internal(&fallback, false) {
-                            notices.push(format!(
-                                "Folder data sebelumnya tidak bisa diakses ({err}). Aplikasi tetap dibuka menggunakan folder cadangan {}.",
-                                fallback.display()
-                            ));
+                            notices.push(
+                                "Folder penyimpanan sebelumnya sedang tidak bisa diakses. Aplikasi tetap dibuka menggunakan folder cadangan agar toko tetap berjalan."
+                                    .to_string(),
+                            );
                             return Ok(DatabaseOpenOutcome {
                                 db,
                                 notice: Some(notices.join(" ")),
@@ -297,7 +295,7 @@ impl Database {
         let db = Self::open_internal(dir, portable_mode)?;
         if let Some(backup_file) = restored_name {
             notices.push(format!(
-                "Database sebelumnya mengalami kerusakan sehingga diamankan sebagai {quarantine_name} dan dipulihkan otomatis dari backup {backup_file}."
+                "Data toko sebelumnya sempat mengalami gangguan, sudah diamankan otomatis, dan dipulihkan dari backup terbaru ({backup_file})."
             ));
             Ok(DatabaseOpenOutcome {
                 db,
@@ -306,9 +304,10 @@ impl Database {
                 fallback_dir_used,
             })
         } else {
-            notices.push(format!(
-                "Database sebelumnya rusak dan diamankan sebagai {quarantine_name}. Database baru yang bersih telah disiapkan; Anda dapat memulihkan arsip backup dari menu Pengaturan."
-            ));
+            notices.push(
+                "Data toko sebelumnya sempat mengalami gangguan dan sudah diamankan otomatis. Data baru yang bersih telah disiapkan; Anda dapat memulihkan arsip backup dari menu Pengaturan."
+                    .to_string(),
+            );
             Ok(DatabaseOpenOutcome {
                 db,
                 notice: Some(notices.join(" ")),
@@ -466,9 +465,9 @@ impl Database {
             if result.eq_ignore_ascii_case("ok") {
                 Ok(result)
             } else {
-                Err(AppError::Database(format!(
-                    "Pemeriksaan integritas database gagal: {result}"
-                )))
+                Err(AppError::Database(
+                    "Pemeriksaan keutuhan data toko menemukan masalah.".to_string(),
+                ))
             }
         })
     }
@@ -890,16 +889,16 @@ fn is_sqlite_corruption_error(err: &AppError) -> bool {
 fn extract_db_from_backup_zip(zip_path: &Path, target_db: &Path) -> AppResult<()> {
     let file = fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| AppError::Io(format!("Gagal membaca arsip backup: {e}")))?;
+        .map_err(|_| AppError::Io("Gagal membaca arsip backup.".to_string()))?;
     let entry_name = ["database.db", "sakutoko.db", "tokoloka.db"]
         .into_iter()
         .find(|name| archive.by_name(name).is_ok())
         .ok_or_else(|| {
-            AppError::Io("Berkas database tidak ditemukan di dalam arsip backup.".to_string())
+            AppError::Io("Data utama toko tidak ditemukan di dalam arsip backup.".to_string())
         })?;
     let mut entry = archive
         .by_name(entry_name)
-        .map_err(|e| AppError::Io(format!("Gagal membaca {entry_name} di backup: {e}")))?;
+        .map_err(|_| AppError::Io("Gagal membaca data toko dari arsip backup.".to_string()))?;
     let mut out = fs::File::create(target_db)?;
     std::io::copy(&mut entry, &mut out)?;
     Ok(())

@@ -15,8 +15,8 @@
   --color-brand-900: #134e4a;
   --color-brand-950: #042f2e;
 
-  --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --radius-card: 1rem;
   --radius-control: 0.625rem;
@@ -428,8 +428,7 @@ body {
   }
 
   dialog.tl-dialog::backdrop {
-    background-color: rgb(4 15 14 / 0.56);
-    backdrop-filter: blur(3px);
+    background-color: rgb(4 15 14 / 0.54);
     overflow: hidden;
     overscroll-behavior: contain;
   }
@@ -477,8 +476,7 @@ body {
   }
 
   dialog.tl-drawer::backdrop {
-    background-color: rgb(4 15 14 / 0.55);
-    backdrop-filter: blur(2px);
+    background-color: rgb(4 15 14 / 0.52);
     overflow: hidden;
     overscroll-behavior: contain;
   }
@@ -604,7 +602,7 @@ body {
   }
 
   .tl-touch {
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 

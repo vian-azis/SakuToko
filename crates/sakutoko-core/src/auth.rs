@@ -20,7 +20,7 @@ use crate::models::{
 fn argon2_instance() -> AppResult<Argon2<'static>> {
     // Parameter aman & cepat (~19 MiB, 2 iterasi) agar tetap responsif di PC kasir Windows kelas ringan.
     let params = Params::new(19 * 1024, 2, 1, None)
-        .map_err(|e| AppError::Internal(format!("Gagal menginisialisasi Argon2id: {e}")))?;
+        .map_err(|_| AppError::Internal("Gagal menyiapkan keamanan kata sandi.".to_string()))?;
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
@@ -35,7 +35,7 @@ pub fn hash_password(plain: &str) -> AppResult<String> {
     argon2
         .hash_password(plain.as_bytes(), &salt)
         .map(|h| h.to_string())
-        .map_err(|e| AppError::Internal(format!("Gagal mengenkripsi kata sandi: {e}")))
+        .map_err(|_| AppError::Internal("Gagal mengamankan kata sandi.".to_string()))
 }
 
 pub fn verify_password(plain: &str, hash: &str) -> bool {
@@ -1276,10 +1276,76 @@ pub fn seed_demo_data(db: &Database, actor: &AuthContext) -> AppResult<usize> {
             "SEED_DEMO",
             "products",
             None,
-            &format!("Memuat {} produk contoh Toko Sembako & Pertanian", product_refs.len()),
+            &format!("Memuat {} barang contoh Toko Sembako & Pertanian", product_refs.len()),
             None,
         )?;
 
         Ok(product_refs.len())
+    })
+}
+
+/// Menghapus seluruh data contoh/transaksional & katalog dalam satu transaksi atomik
+/// (hanya untuk Pemilik), sambil mempertahankan profil toko, akun pengguna, rekening toko,
+/// perangkat HP terhubung, pengaturan aplikasi (`app_kv`), dan riwayat aktivitas (`audit_logs`).
+pub fn clear_demo_data(db: &Database, actor: &AuthContext) -> AppResult<()> {
+    if !actor.role.is_owner() {
+        return Err(AppError::Forbidden(
+            "Hanya Pemilik yang dapat membersihkan data contoh.".to_string(),
+        ));
+    }
+
+    db.with_tx(|tx| {
+        // Lepas sementara trigger anti-hapus pada stock_movements di dalam transaksi atomik ini,
+        // lalu pasang kembali tepat setelah pembersihan selesai agar integritas kartu stok tetap terjaga.
+        tx.execute_batch("DROP TRIGGER IF EXISTS trg_stock_movements_no_delete;")?;
+
+        const TABLES_TO_CLEAR: &[&str] = &[
+            "sale_return_items",
+            "sale_returns",
+            "sale_payments",
+            "sale_items",
+            "sales",
+            "purchase_items",
+            "purchases",
+            "stock_opname_items",
+            "stock_opnames",
+            "stock_movements",
+            "debt_payments",
+            "cash_entries",
+            "point_transactions",
+            "cashier_shifts",
+            "product_bundles",
+            "price_tiers",
+            "product_units",
+            "products",
+            "categories",
+            "suppliers",
+            "customers",
+            "doc_sequences",
+        ];
+
+        for table in TABLES_TO_CLEAR {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_stock_movements_no_delete
+             BEFORE DELETE ON stock_movements
+             BEGIN
+                 SELECT RAISE(ABORT, 'Kartu stok bersifat permanen dan tidak dapat dihapus');
+             END;",
+        )?;
+
+        write_audit(
+            tx,
+            actor,
+            "CLEAR_DEMO_DATA",
+            "store_profile",
+            Some("1"),
+            "Membersihkan seluruh data contoh (barang, transaksi, dan relasi) untuk mulai dari awal",
+            None,
+        )?;
+
+        Ok(())
     })
 }

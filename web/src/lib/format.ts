@@ -255,6 +255,8 @@ export function paymentMethodLabel(method: string | undefined): string {
       return 'Transfer';
     case 'DEBT':
       return 'Kasbon';
+    case 'DEBT_REDUCE':
+      return 'Potong Kasbon';
     default:
       return method || '-';
   }
@@ -280,14 +282,74 @@ export function permissionLabel(perm: string): string {
     case 'stock_view':
       return 'Cek Stok';
     case 'stock_opname':
-      return 'Stock Opname';
+      return 'Cek Stok Fisik';
     case 'mobile_pos':
-      return 'Kasir Mobile';
+      return 'Kasir HP';
     case 'customer_display':
       return 'Layar Pembeli';
     default:
       return perm;
   }
+}
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  ONBOARDING_COMPLETE: 'Pengaturan Awal',
+  LOGIN: 'Masuk Akun',
+  LOGIN_PIN: 'Masuk dengan PIN',
+  LOGOUT: 'Keluar Akun',
+  USER_CREATE: 'Tambah Staf',
+  USER_UPDATE: 'Ubah Data Staf',
+  DEVICE_PAIR: 'Sambung HP',
+  DEVICE_REVOKE: 'Cabut Akses HP',
+  SEED_DEMO: 'Muat Data Contoh',
+  CLEAR_DEMO_DATA: 'Bersihkan Data Contoh',
+  EXCEL_IMPORT: 'Import Excel',
+  PURCHASE_CREATE: 'Catat Kulakan',
+  STOCK_ADJUST: 'Sesuaikan Stok',
+  OPNAME_CREATE: 'Mulai Cek Stok Fisik',
+  OPNAME_FINALIZE: 'Selesai Cek Stok Fisik',
+  OPNAME_CANCEL: 'Batalkan Cek Stok Fisik',
+  DEBT_PAYMENT: 'Bayar Kasbon / Utang',
+  CASH_ENTRY_CREATE: 'Catat Kas / Pengeluaran',
+  CASH_ENTRY_DELETE: 'Hapus Catatan Kas',
+  PRODUCT_CREATE: 'Tambah Barang',
+  PRODUCT_UPDATE: 'Ubah Barang',
+  PRODUCT_DELETE: 'Hapus Barang',
+  PRICE_CHANGE: 'Ubah Harga Barang',
+  SHIFT_OPEN: 'Buka Shift',
+  SHIFT_CLOSE: 'Tutup Shift',
+  SALE_CREATE: 'Transaksi',
+  SALE_HOLD: 'Tahan Pesanan',
+  SALE_VOID: 'Batalkan Transaksi',
+  SALE_RETURN: 'Retur Barang',
+  STORE_UPDATE: 'Ubah Profil Toko',
+  STORE_QRIS_UPDATE: 'Ubah QRIS Toko',
+  STORE_QRIS_CLEAR: 'Hapus Gambar QRIS',
+  BANK_ACCOUNT_CREATE: 'Tambah Rekening',
+  BANK_ACCOUNT_UPDATE: 'Ubah Rekening',
+  BANK_ACCOUNT_DELETE: 'Hapus Rekening',
+  CATEGORY_CREATE: 'Tambah Kategori',
+  CATEGORY_UPDATE: 'Ubah Kategori',
+  CATEGORY_DELETE: 'Hapus Kategori',
+  SUPPLIER_CREATE: 'Tambah Suplier',
+  SUPPLIER_UPDATE: 'Ubah Suplier',
+  CUSTOMER_CREATE: 'Tambah Pelanggan',
+  CUSTOMER_UPDATE: 'Ubah Pelanggan',
+  LOYALTY_SETTINGS_UPDATE: 'Ubah Poin Pelanggan',
+  BACKUP_CREATE: 'Buat Backup',
+  BACKUP_RESTORE: 'Pulihkan Backup',
+};
+
+export function auditActionLabel(action: string | undefined): string {
+  const key = (action ?? '').trim().toUpperCase();
+  if (!key) return '-';
+  if (AUDIT_ACTION_LABELS[key]) return AUDIT_ACTION_LABELS[key];
+  return key
+    .toLowerCase()
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
 }
 
 /**

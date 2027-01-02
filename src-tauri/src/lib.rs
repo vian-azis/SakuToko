@@ -140,6 +140,27 @@ fn complete_onboarding(
 }
 
 #[tauri::command]
+fn onboarding_restore_backup(
+    state: State<'_, DesktopState>,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<BackupManifest, String> {
+    let status = auth::onboarding_status(&state.db).map_err(err_str)?;
+    if status.onboarding_completed {
+        return Err(
+            "Toko sudah selesai disiapkan. Gunakan menu Pengaturan untuk memulihkan backup."
+                .to_string(),
+        );
+    }
+    if !file_name.trim().is_empty() && !file_name.to_ascii_lowercase().ends_with(".zip") {
+        return Err("Berkas backup yang diunggah harus berformat .zip.".to_string());
+    }
+    let manifest = backup::save_and_restore_uploaded_backup(&state.db, &bytes).map_err(err_str)?;
+    state.wifi.state().on_database_restored();
+    Ok(manifest)
+}
+
+#[tauri::command]
 fn login_password(
     state: State<'_, DesktopState>,
     req: LoginPasswordRequest,
@@ -199,6 +220,17 @@ fn seed_demo_data(state: State<'_, DesktopState>) -> Result<serde_json::Value, S
         serde_json::json!({ "reason": "seed_demo" }),
     );
     Ok(serde_json::json!({ "ok": true, "seeded_products": count }))
+}
+
+#[tauri::command]
+fn clear_demo_data(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
+    let actor = state.require_role(&[UserRole::Owner])?;
+    auth::clear_demo_data(&state.db, &actor).map_err(err_str)?;
+    state.wifi.state().broadcast_event(
+        "stock_updated",
+        serde_json::json!({ "reason": "clear_demo" }),
+    );
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1593,9 +1625,10 @@ pub fn run() {
                 Database::open_in_memory().expect("Gagal menyiapkan database darurat di memori");
             (
                 fallback_db,
-                Some(format!(
-                    "Folder penyimpanan tidak bisa diakses ({err}). SakuToko dibuka dalam mode sementara agar Anda tetap dapat memeriksa atau memulihkan backup."
-                )),
+                Some(
+                    "Folder penyimpanan belum bisa diakses saat ini. SakuToko dibuka dalam mode sementara agar Anda tetap dapat memeriksa atau memulihkan backup."
+                        .to_string(),
+                ),
             )
         }
     };
@@ -1636,11 +1669,12 @@ pub fn run() {
                     tracing::info!("Server WiFi lokal SakuToko aktif di {}", st.url);
                 }
                 Err(err) => {
-                    tracing::warn!("Server WiFi lokal tidak bisa dibuka otomatis: {err}");
+                    tracing::error!("Server WiFi lokal tidak bisa dibuka otomatis: {err}");
                     if wifi_boot.state().get_startup_notice().is_none() {
-                        wifi_boot.set_startup_notice(Some(format!(
-                            "Server WiFi lokal belum dapat aktif otomatis ({err}). Anda bisa mencobanya lagi di menu Kasir HP (WiFi)."
-                        )));
+                        wifi_boot.set_startup_notice(Some(
+                            "Sambungan Kasir HP (WiFi) belum aktif otomatis. Anda bisa mencobanya lagi di menu Kasir HP (WiFi)."
+                                .to_string(),
+                        ));
                     }
                 }
             }
@@ -1650,12 +1684,14 @@ pub fn run() {
             health_check,
             onboarding_status,
             complete_onboarding,
+            onboarding_restore_backup,
             login_password,
             login_pin,
             logout,
             get_current_user,
             verify_supervisor_pin,
             seed_demo_data,
+            clear_demo_data,
             get_store_profile,
             update_store_profile,
             clear_store_qris_image,
